@@ -1,0 +1,415 @@
+// src/kernels/cuda/fast.hpp - the glm5-next FAST decode kernels (one token, fused).
+//
+// The correctness-first kernels (hc / kda / dsa / router_sigmoid / native_expert_grouped)
+// stay the parity reference; this family is what the decode path runs.  Same arithmetic, fused so
+// a layer is ~11 launches instead of ~60, every reduction parallel, and every per-token plan read
+// from DEVICE memory (the grouped expert path used to read its plan over PCIe from host-mapped
+// memory - every block, every layer - which was most of its 0.4 ms per call).
+//
+// Weights: ggml quant types are dotted against a q8_1 activation (llama.cpp's vecdotq, the same
+// expressions as iq_kernels.cu / native_mmvq.cu); the pack's big BF16 rows stay BF16 on the device
+// (dense.bin stores them as BF16, so keeping them is lossless and halves their bytes); small
+// parameters are F32.
+#pragma once
+
+#include <cstdint>
+#include <cuda_runtime.h>
+
+namespace mantic::kernels::fast {
+
+constexpr int kTypeF32 = 0;
+constexpr int kTypeBF16 = 30;
+
+/// y[r] = alpha * (W_r . x) + (bias ? bias[r] : 0) for r in [0, n_out).  Quantized types read
+/// `xq` (q8_1, n_in / 32 blocks); F32 / BF16 weights read `xf`.
+struct MvJob {
+    const void* w = nullptr;
+    const void* xq = nullptr;
+    const float* xf = nullptr;
+    float* y = nullptr;
+    const float* bias = nullptr;
+    float alpha = 1.0f;
+    int type = 0;
+    int n_in = 0, n_out = 0;
+    int xs = 0, ys = 0;   // mvn: column strides of the activations (q8_1 blocks, or floats for BF16 / F32) and the
+                          // outputs (floats); 0 = contiguous columns (n_in / 32 blocks or n_in floats, n_out floats)
+};
+constexpr int kMaxMvJobs = 8;
+/// One launch for up to kMaxMvJobs independent GEMVs (they share nothing but the launch).
+bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// The per-GPU choices mv() makes (fast.cu's mv_tune) - for abyss_gpu_tune: the current device's Q6_K split (the
+/// table's or MANTIC_MV_Q6K_SPLIT's), and a forced one for the calls that follow (1 / 0; -1 = back to the choice)
+bool mv_q6k_split_choice();
+void mv_force_q6k_split(int split4);
+/// mv() for nc activation columns at once (1..8 a launch, wider calls in runs) - a verify window's tokens, the DSpark
+/// drafter's block: the weight rows are read once. Column c
+/// of a job reads xq + c * n_in / 32 (q8_1 blocks) or xf + c * n_in (BF16 / F32) and writes y + c * n_out.
+bool mvn(const MvJob* jobs, int n, int nc, cudaStream_t s);
+bool mvn_supported(int type);
+/// Whether mv() serves this weight type.
+bool mv_supported(int type);
+/// Whether moe_gate_up() / moe_down() serve routed experts of this type.
+bool moe_supported(int type);
+/// Kernel launches of this family that failed since the process started (each is also printed); the forward
+/// that sees the count grow reports an error instead of computing on.
+int launch_errors();
+// Optional helper launches report errors to their own service thread, without poisoning the primary.
+void helper_launch_begin();
+cudaError_t helper_launch_end();
+/// Bytes of one row of `type` with n_in values (0 when unsupported).
+size_t row_bytes(int type, int64_t n_in);
+
+/// q8_1 of n floats (n % 32 == 0).
+void quantize_q8_1(const float* x, void* xq, int n, cudaStream_t s);
+
+/// The mHC read half, fused with the previous block's write half:
+///   block_out != nullptr: R_new = post_in (x) block_out + comb_in . R_old  (hc_post), then
+///   always:               pre/post/comb from R_new (hc_pre incl. the Sinkhorn), mixed =
+///                         sum_s pre_s R_new_s, x = rms_norm(mixed) * norm_w, xq = q8_1(x).
+/// block_out == nullptr reads R_old as the residual (R_new is ignored).  post/comb may alias
+/// post_in/comb_in (they are overwritten only after every block has read them).
+struct HcArgs {
+    const float* block_out = nullptr;
+    const float* R_old = nullptr;
+    float* R_new = nullptr;
+    const float* post_in = nullptr;
+    const float* comb_in = nullptr;
+    float* pre = nullptr;
+    float* post = nullptr;
+    float* comb = nullptr;
+    const uint16_t* w_fn = nullptr;   // BF16 [hc_mix_dim][hc * n_embd]
+    const float* w_scale = nullptr;   // 3
+    const float* w_base = nullptr;    // hc_mix_dim
+    const float* norm_w = nullptr;    // n_embd
+    float norm_eps = 1e-5f, hc_eps = 1e-6f;
+    int iters = 20, n_embd = 4096;
+    float* x = nullptr;               // n_embd f32
+    void* xq = nullptr;               // n_embd / 32 q8_1 blocks
+    float* part = nullptr;            // scratch: (hc*n_embd / 512) * 36 floats (25 partials + 10 Gram + a spare row)
+    unsigned int* counter = nullptr;  // zero-initialised; the kernel leaves it zero
+    int gram = 0;                     // hc3: 1 = the mixed vector's norm from the streams' Gram partials (no second
+                                      // grid barrier; set by hc() from MANTIC_HC_GRAM, default on)
+    const float* pre_use = nullptr;   // deepseek41: the collapse weights (the PREVIOUS sublayer's pre, 4 floats); null =
+                                      // this sublayer's own pre.  pre still receives the new one (another buffer)
+    const unsigned int* cpu_seq = nullptr;   // the CPU LANE's answer for the last route (MoeDev::cpu_seq[0], 0 = none):
+    const void* cpu_ans = nullptr;           // added into block_out first (MoeDev::cpu_ans) - moe_cpu_wait, fused
+};
+void hc(const HcArgs& a, cudaStream_t s);
+/// hc() runs hc3 for this width (the kernel that can take HcArgs::cpu_seq itself; the others wait in moe_cpu_wait's
+/// kernel first)
+bool hc_fuses_cpu(int n_embd);
+/// (tests, A/B) hc() with a given kernel: generation 2 = hc2, 3 = hc3 (HcArgs::gram as given).  False: that kernel
+/// does not serve this width or device (nothing was launched).  hc() itself picks hc3 for n_embd 4096 and, with
+/// MANTIC_HC3_V41=1 (the default in a HIP build), for DeepSeek V4.1's 5120; the two agree to rounding, not bit
+/// for bit.
+bool hc_as(const HcArgs& a, int generation, cudaStream_t s);
+/// How far column c + 1's buffers lie past column c's in a verify window (hc_cols): elements of each buffer's own
+/// type - floats, xq in bytes, counter in unsigned ints.  R is R_old's and R_new's, post is post_in's and post's,
+/// comb is comb_in's and comb's, pre is pre's and pre_use's; block_out's is ignored when HcArgs::block_out is null.
+struct HcColStrides {
+    size_t block_out = 0, R = 0, post = 0, comb = 0, pre = 0, x = 0, xq = 0, part = 0, counter = 0;
+};
+/// hc() for the nc columns of a verify window in one launch: `a` is column 0's arguments, column c's buffers lie
+/// c * cs.* past them, and the weights, the norm and the constants are shared.  The grid is the blocks nc launches
+/// would run, a column each - every column's sums are hc()'s, bit for bit (tests/ds41_hc_cols_test.cu) - so a window
+/// pays one launch a read instead of nc (a few when the device cannot hold every column's blocks at once).  False:
+/// not served here (a column carries a CPU-lane answer, the kernel is not the grid-barrier one for this width, or
+/// the device cannot hold two columns' blocks together): nothing was launched and the caller runs hc() a column.
+bool hc_cols(const HcArgs& a, const HcColStrides& cs, int nc, cudaStream_t s);
+/// The write half alone (the split boundary / the head): R_new = post (x) block_out + comb . R_old.
+void hc_post(const float* block_out, const float* R_old, const float* post, const float* comb, int n_embd,
+             float* R_new, cudaStream_t s);
+/// The head's prologue: mean over the 4 streams of R, rms_norm * norm_w -> x (f32) and xq (q8_1).
+void head_prep(const float* R, const float* norm_w, float eps, int n_embd, float* x, void* xq, cudaStream_t s);
+/// R[s][e] = emb[e] for the 4 streams.
+void embed_streams(const float* emb, float* R, int n_embd, cudaStream_t s);
+// rows of x (n floats each, ld apart): x -= s Q (Q^T x), Q [n][r] row-major on the device, r <= 4 (MANTIC_ABL /
+// --uncensor); a no-op while the device flag `on` (if given) is 0 - the per-request switch, read on the device so a
+// captured graph follows it too
+void abl_project(float* x, int rows, int ld, int n, const float* q, int r, float s, cudaStream_t st,
+                 const int* on = nullptr);
+// rows x ([rows][n], ld apart) into cap [rows][n] (the residual's capture for --abl-build): the mean of `streams`
+// consecutive n-float streams of each row
+void abl_capture(const float* x, int rows, int ld, int n, int streams, float* cap, cudaStream_t st);
+// out[t] = the token_embd row of toks[t] (ids read on the device; the table may be host-mapped), t < T; Q8_0 and
+// Q5_K rows (false: another type)
+bool embed_rows_q(int ggml_type, const void* table, const int* toks, int T, int n_embd, float* out, cudaStream_t s);
+bool embed_rows_q_supported(int ggml_type, int n_embd);
+
+/// KDA, after the projections: the three causal convs (+SiLU, + the history slide), the q/k l2
+/// norms, and the two gate GEMVs (f_b with dt bias and the lower-bound squash -> g1; g_b -> g2).
+struct KdaPrepArgs {
+    const float* proj[3] = {nullptr, nullptr, nullptr};     // q, k, v projections (d_inner)
+    const float* conv_w[3] = {nullptr, nullptr, nullptr};   // [d_inner][d_conv] f32
+    float* conv_state = nullptr;                            // 3 x d_inner x (d_conv-1), this layer
+    float* out[3] = {nullptr, nullptr, nullptr};
+    const float* fa = nullptr;                              // head_dim (f_a output)
+    const float* ga = nullptr;                              // head_dim (g_a output)
+    const uint16_t* f_b = nullptr;                          // BF16 [d_inner][head_dim]
+    const uint16_t* g_b = nullptr;
+    const float* dt_bias = nullptr;                         // d_inner
+    const float* ssm_a = nullptr;                           // n_head
+    float lower_bound = -5.0f;
+    float* g1 = nullptr;                                    // d_inner
+    float* g2 = nullptr;                                    // d_inner
+    int n_head = 64, head_dim = 128, d_conv = 4;
+};
+void kda_prep(const KdaPrepArgs& a, cudaStream_t s);
+/// The gated delta recurrence (one token) + the output gate (rms over head_dim * norm_w *
+/// sigmoid(g2)) + q8_1 of the gated output (the attn_output GEMV's input).
+void kda_rec(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
+             float* state, const float* g2, const float* norm_w, float eps, int n_head, int head_dim,
+             void* out_q8_1, cudaStream_t s);
+
+/// DSA, after the first projections: q_a norm (-> qr f32 + q8_1), kv_a norm into the latent cache
+/// at position p, the indexer key's layer norm into its cache, the compressor gate into its cache,
+/// and the completed pool's pooled key when (p + 1) % kpool == 0.
+struct DsaPrepArgs {
+    const float* qr_raw = nullptr; const float* q_a_norm = nullptr; float* qr = nullptr; void* qr_q = nullptr;
+    int q_lora = 1536;
+    const float* kv_raw = nullptr; const float* kv_norm = nullptr; uint16_t* lat = nullptr; int kv_lora = 512;
+    int lat_q8 = 0;   // the latent cache holds INT8 records (lat8_rec_bytes each) instead of FP16 rows
+    const float* ik_raw = nullptr; const float* k_norm_w = nullptr; const float* k_norm_b = nullptr;
+    float* ik_cache = nullptr;
+    const float* ig_raw = nullptr; float* ig_cache = nullptr;
+    const float* ape = nullptr; float* pooled = nullptr;
+    int idx_key = 128, kpool = 4;
+    int ring = 1 << 30;   // the ik / ig caches hold positions modulo ring (a multiple of kpool)
+    int p = 0;
+    float eps = 1e-5f;
+};
+void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
+/// score[p] = sum_h relu(iq_h . pooled_p) * iw_h for the n_pools completed pools.
+void dsa_score(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
+               float* score, cudaStream_t s);
+/// The stable top-k of the pools (ties by lower index) expanded to cells, then the tail cells.
+void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
+                cudaStream_t s);
+/// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
+/// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
+/// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.
+void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
+         int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8 = false);
+/// The INT8 latent cache (MANTIC_KV_INT8): per position kv_lora int8 codes, then one FP16 scale per 32 values
+/// (symmetric, absmax / 127) - 544 bytes at kv_lora 512 against the FP16 row's 1024.
+__host__ __device__ constexpr inline int lat8_rec_bytes(int kv_lora) { return kv_lora + kv_lora / 16; }
+
+/// SwiGLU with GLM's clamp (gate above, up both sides) and the q8_1 of h, n values.
+void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq, cudaStream_t s);
+
+// ---------------------------------------------------------------- the routed experts
+//
+// Three tiers, decided ON THE DEVICE per routed expert: tab[key] != 0 -> resident in VRAM (a hit);
+// else rtab[key] != 0 -> resident in the pinned RAM tier: the fetch kernel pulls it over PCIe (11.5 GB/s,
+// measured) into one of the layer's SPARE slots (it is then resident: the device writes tab itself) or,
+// with no spare left, into a scratch slot; else it is only on disk: the host reads it (the one case the
+// device waits for).  key = layer * n_expert + expert.  tab, rtab and the spare table are ONE device
+// array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
+// kernel applies the host's between-token edits.
+constexpr int kSpares = 3;
+/// The most routed experts a token uses (n_exp_used): the request / plan / answer records hold this many slots.
+/// 16 since qwen4exp (Qwen3.8-Flash-Next: top-10); the masks below are 32-bit, one bit a slot.
+constexpr int kMaxK = 16;
+/// The per-device routing state (device memory unless noted).
+struct MoeDev {
+    const uint8_t* helper_owned = nullptr; // Decode only; null on the prompt and default paths
+    unsigned long long* tab = nullptr;         // [3 tables, see above]
+    int n_keys = 0;                            // N = n_layers * n_expert
+    unsigned long long* scratch = nullptr;     // [kMaxK] VRAM slots for fetched experts that could not be promoted
+    unsigned long long* plan_ptr = nullptr;    // [kMaxK]
+    float* plan_w = nullptr;                   // [kMaxK]
+    int* plan_id = nullptr;                    // [kMaxK]
+    unsigned long long* fetch_src = nullptr;   // [kMaxK] host-mapped source (0 = nothing to fetch for entry i)
+    unsigned long long* pf_src = nullptr;      // [kMaxK] the NEXT layer's predicted experts being prefetched: source,
+    unsigned long long* pf_dst = nullptr;      // [kMaxK] ... their (claimed spare) slot,
+    int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)
+    unsigned int* seq = nullptr;               // the device's request counter
+    unsigned int* wait_seq = nullptr;          // the seq the wait kernel must see answered (0 = none); [1] the last
+                                               // one moe_wait_fetch's block 0 applied (the other blocks wait on it)
+    void* ring = nullptr;                      // host-mapped request ring (device pointer)
+    const void* resp = nullptr;                // host-mapped response (device pointer)
+    float* cpu_part = nullptr;                 // n_embd: the host's contribution (misses computed off-GPU)
+    int* cpu_flag = nullptr;                   // 1 when cpu_part holds this layer's contribution
+    unsigned int* cpu_seq = nullptr;           // the CPU LANE: [0] the seq whose answer moe_cpu_wait must see (0 = none),
+                                               // [1] the route before's (expert deferral), [2] the last answer
+                                               // the waits' polling block saw (the other blocks wait on it)
+    const void* cpu_ans = nullptr;             // ... host-mapped CpuAnswer (device pointer)
+    unsigned int* dcnt = nullptr;              // ... [n_keys] routes per key (halved every 4096 routes): the coldest
+                                               //     RAM-tier experts go to the host, the hot ones are promoted
+    volatile int* route_error = nullptr;       // host-mapped, first invalid route: 4 * layer + kind (1..3)
+    int* route_error_d = nullptr;              // ... its device copy, which the route reads (a host-mapped read
+                                               //     waits behind the copy engine's PCIe traffic: 16 -> 133 us)
+    // MANTIC_EXPERT_HELPER_PROMOTE (#24): a helper-owned expert whose route count reached this is fetched into a
+    // free spare (promoted into VRAM) instead of going to the helper, at most one a route; 0 = never (helper only)
+    unsigned int helper_promote = 0;
+};
+/// The host's answers to routes - the CPU LANE's (CpuAnswer) and the disk misses' (MoeResponse, with its pinned
+/// staging): kCpuAnswers of each, the route `seq`'s at index seq % kCpuAnswers - a verify window has several routes
+/// of a layer in flight, and the host answers them in order before the device reads them.  16: a window of 8
+/// columns' answers of two layers at once (expert deferral reads layer l's answers after layer l + 1's routes).
+constexpr int kCpuAnswers = 16;
+/// The widest n_embd the host-mapped route / answer records hold (DeepSeek V4.1 Flash: 5120).
+constexpr int kMaxEmbd = 5120;
+/// The CPU LANE's answer: the weighted sum of the RAM-tier experts the host computed for route `seq`.
+struct CpuAnswer {
+    volatile unsigned int seq;
+    unsigned int pad[3];
+    float part[kMaxEmbd];
+};
+constexpr int kRingSize = 64;
+/// LOOKAHEAD: a route may also carry the top-k of the next (up to) kAhead layers' routers applied to its FFN input.
+constexpr int kAhead = 4;
+/// One routing request, written by the device into host-mapped memory.
+struct MoeRequest {
+    volatile unsigned int seq;   // written LAST (after a system fence)
+    int layer;
+    int error;                   // invalid route: no experts or table edits; the host still retires its sequence
+    unsigned int miss_mask;      // experts the host must provide (only on disk) - the device waits for these
+    unsigned int fetch_mask;     // experts fetched from the RAM tier
+    unsigned int promo_mask;     // ... of which promoted into a spare slot: promo_ptr[i] is the slot
+    int ids[kMaxK];
+    float w[kMaxK];
+    unsigned long long promo_ptr[kMaxK];
+    int pred[kMaxK];                 // the NEXT layer's router applied to this layer's FFN input (-1: none)
+    int pf_n;                    // of which prefetched into the next layer's spares: pf_ids / pf_ptr (slot)
+    int pf_ids[kMaxK];
+    unsigned long long pf_ptr[kMaxK];
+    short ahead[kAhead][kMaxK];      // layer + 1 + d's router on this layer's FFN input: its top-k (-1: none)
+    unsigned int cpu_mask;       // the CPU LANE: RAM-tier experts the host computes (the device skips them) ...
+    unsigned long long cpu_src[kMaxK];   // ... their RAM-tier blobs
+    alignas(16) float x[kMaxEmbd];   // the FFN input (16-byte stores; written at the kernel's start, or only when
+                                 // cpu_mask != 0 with MANTIC_ROUTE_EARLY=0)
+    int xq_ok;                   // xq holds x's q8_1 (the device's own, written with x): the iGPU lane skips its quantize
+    alignas(16) unsigned char xq[kMaxEmbd / 32 * 36];
+    int win_more;                // a batched verify window's column: this many more routes of the same layer follow
+                                 // at once (the CPU lane answers the columns together); 0 otherwise
+};
+/// The host's answer to a request with misses.
+struct MoeResponse {
+    volatile unsigned int seq;
+    unsigned int ptr_mask;            // plan entries the host made resident: ptr[i] valid
+    unsigned int host_mask;           // plan entries the host COMPUTED (their sum is in cpu_part): skipped on the device
+    unsigned int stream_mask;         // STREAMED entries: posted before their disk reads finished; ready[i] collects the
+    unsigned int ready[kMaxK];            // chunks that landed (bit part * n_chunks + chunk), the fetch copies them as they do
+    unsigned long long ptr[kMaxK];
+    int n_upd;                        // table updates: tab[key] = val
+    int upd_key[64];
+    unsigned long long upd_val[64];
+    int cpu;                          // 1: cpu_part (host-mapped, below) holds the missed experts' weighted sum
+    float cpu_part[kMaxEmbd];
+};
+/// Router (sigmoid + bias, stable top-k, normalised weights - router_sigmoid's arithmetic; gating 1: deepseek4's
+/// sqrt(softplus) probabilities, hash_ids: the k ids of a hash-routed layer instead of a selection), the plan
+/// lookup in `tab`, the request publish, and the shared expert's swiglu + q8_1.
+void moe_route(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
+               int layer, const float* x, int n_embd, const MoeDev& d, const float* sh_gate, const float* sh_up,
+               float sh_limit, int n_ff_sh, void* sh_hq, cudaStream_t s, const float* pred_logits = nullptr,
+               const float* pred_bias = nullptr, int max_prefetch = 0, const float* ahead_logits = nullptr,
+               const float* const* ahead_bias = nullptr, int n_ahead = 0, unsigned long long cpu_plan = 0,
+               int promote_min = 0, int pf_rank = 0, int gating = 0, const int* hash_ids = nullptr,
+               const void* xq = nullptr, int win_more = 0);
+/// The shared expert's swiglu + q8_1 alone (what moe_route's extra blocks do when it is given sh_gate / sh_up): for
+/// the token path's late shared expert, whose gate/up GEMV runs after the route (MANTIC_SH_LATE).
+void sh_swiglu(const float* sh_gate, const float* sh_up, float sh_limit, int n_ff_sh, void* sh_hq, cudaStream_t s);
+/// The CPU LANE's split: of f RAM-tier experts in a route, cpu_take(plan, f) go to the host (4 bits per f, f = 0..15:
+/// a top-k above 15 uses f = 15's entry for more).
+inline int cpu_take(unsigned long long plan, int f) { return (int) ((plan >> (4 * (f < 15 ? f : 15))) & 15ull); }
+/// Waits (on the device) for the host's CPU-lane answer of the last route when it had CPU experts, then adds it to
+/// `out` (the layer's FFN output, which moe_down wrote first - its work runs while the CPU computes).
+void moe_cpu_wait(const MoeDev& d, int n_embd, float* out, cudaStream_t s, int mode = 1);
+/// The most columns a verify window's per-column work takes in one grid (at least Ds41Model::kVerifyMax).
+constexpr int kMaxWinCols = 16;
+/// Each window column's MoeDev::cpu_seq: the seq of its own route, whose CPU-lane answer it waits for.
+struct CpuWaitCols {
+    const unsigned int* cpu_seq[kMaxWinCols] = {};
+};
+/// moe_cpu_wait for a verify window's nc columns in one launch: column c waits for its route's answer and adds it to
+/// out + c * out_cs floats (a column without CPU-lane experts returns at once, as its own launch would).  The same
+/// float adds as nc launches; the answers - 20 KB a column, read over PCIe - cross together instead of one launch
+/// after another.  False: not served here (HIP keeps the one-column kernel's polling protocol, or nc is out of
+/// range): nothing was launched and the caller runs moe_cpu_wait a column.
+bool moe_cpu_wait_cols(const CpuWaitCols& cols, int nc, const void* cpu_ans, int n_embd, float* out, size_t out_cs,
+                       cudaStream_t s);
+/// moe_route for a verify window's n_cols columns in one launch (a block a column): column c routes logits +
+/// c * n_expert with x + c * col_x floats (xq + c * col_xq bytes, nullptr: none) into cols[c]'s plan, win_more =
+/// n_cols - 1 - c.  The scores and top-k of the columns run side by side; the part that reads and moves the state the
+/// routes share (the tier tables and spares, the route counts, the request counter) runs a column at a time in column
+/// order, handed on through `turn` (a device word, 0 between launches) - so the plans, table edits and requests are
+/// those of n_cols moe_route launches in order, and only the requests' stores overlap.  No shared expert, prediction,
+/// lookahead or hash route.  False: not served here (HIP, an expert helper, n_cols out of range, or columns that
+/// do not share their tables): nothing was launched and the caller runs moe_route a column.
+bool moe_route_cols(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w, int layer,
+                    const float* x, size_t col_x, int n_embd, const MoeDev* cols, int n_cols, unsigned int* turn,
+                    cudaStream_t s, unsigned long long cpu_plan, int promote_min, int gating, const void* xq,
+                    size_t col_xq);
+/// Expert deferral: the last route's CPU-lane part into the 4 hyper-connection streams R with the write weights post
+/// (4 floats, device): R[d][e] += post[d] * part[e].  Spins for the answer like moe_cpu_wait.
+void hc_defer_add(const MoeDev& d, const float* post, int n_embd, float* R, cudaStream_t s);
+/// dst[0..n) = src[0..n) by a kernel (no copy engine: those queue behind the expert moves' DMAs)
+void copy_floats(float* dst, const float* src, int n, cudaStream_t s);
+/// The side stream's copy of the prefetch list (pf_src -> pf_dst, pf_n entries of blob_bytes each).
+void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s);
+/// Waits (on the device) for the host's response when the last route had misses, then applies it.
+void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
+/// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
+/// The disk-landed experts into their planned slots: whole blobs, or - for the response's streamed entries - chunk by
+/// chunk as the host's reads land (gu_bytes / dn_bytes / n_chunks: the layout of fast_read_part's chunks)
+void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s, size_t gu_bytes = 0, size_t dn_bytes = 0,
+               int n_chunks = 0);
+/// moe_wait then moe_fetch in one launch (the same work; a route without misses skips the wait)
+void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s, size_t gu_bytes = 0,
+                    size_t dn_bytes = 0, int n_chunks = 0);
+/// One host-mapped blob copied into VRAM the way moe_fetch copies a RAM-tier expert (SMs reading over PCIe, not the
+/// copy engine): the CPU lane's calibration times the decode's own PCIe path with it.
+void zero_copy(const void* src, void* dst, size_t bytes, cudaStream_t s);
+/// The routed gate/up rows of the planned (resident) experts, the clamped swiglu, the q8_1 of h; and (sh_down and
+/// sh_out given) the shared expert's down rows over its h in sh_hq into sh_out, by extra blocks of the same launch.
+void moe_gate_up(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
+                 const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s);
+/// out[r] = (sum_i w_i * down_i(r) . h_i over the resident experts) [+ cpu_part[r]] + sh_out[r] (when given).
+/// down_off = the byte offset of the down rows inside an expert blob ([gate | up | down]).
+void moe_down(int d_type, const MoeDev& d, int k, int n_embd, int n_ff, size_t down_off, const void* hq,
+              const float* sh_out, float* out, cudaStream_t s);
+/// What differs between a verify window's columns in one expert launch: each column's own route plan and CPU-lane
+/// part (MoeDev's plan_ptr / plan_w / cpu_flag / cpu_part).
+struct MoeColArgs {
+    const unsigned long long* plan_ptr = nullptr;
+    const float* plan_w = nullptr;
+    const int* cpu_flag = nullptr;
+    const float* cpu_part = nullptr;
+};
+/// moe_gate_up / moe_down for nc columns in one grid (cols: nc entries in device memory): column c's xq at
+/// xq + c * xq_cs bytes, hq + c * hq_cs bytes, sh_hq + c * sh_hq_cs bytes, sh_out / out + c * out_cs floats - the
+/// blocks nc launches would run (the same sums), at once: a window column's ~4 resident experts a layer left the GPU
+/// half idle (83 us a launch against 76 for 8 experts).
+void moe_gate_up_cols(int gu_type, const MoeColArgs* cols, int nc, int k, int n_embd, int n_ff, float limit,
+                      const void* xq, size_t xq_cs, void* hq, size_t hq_cs, const void* sh_down, int sh_type,
+                      const void* sh_hq, size_t sh_hq_cs, int n_ff_sh, float* sh_out, size_t out_cs, cudaStream_t s);
+void moe_down_cols(int d_type, const MoeColArgs* cols, int nc, int k, int n_embd, int n_ff, size_t down_off,
+                   const void* hq, size_t hq_cs, const float* sh_out, float* out, size_t out_cs, cudaStream_t s);
+
+/// The prompt path's LIGHTLY routed experts (a few rows each - MMQ's 64-128-token tiles would be mostly empty):
+/// light[3 i .. 3 i + 2] = {slot, r0, nr} (device): expert i is the blob at base + slot * stride, its rows are
+/// [r0, r0 + nr) of the sorted rows (token row_tok[r]), all inside [rlo, rhi).  x: the chunk's n_tok token rows
+/// (n_embd floats).  Gate/up then swiglu (limit) then down, the down rows into out rows (ld floats apart; out also
+/// holds the gate/up rows in between).  Scratch: xq for n_tok x n_embd q8_1, hq for (rhi - rlo) x n_ff q8_1.
+/// ptrs (device, n entries): expert i's blob address instead of base + slot * stride (the iGPU lane's RAM tier).
+/// False: a type without the light kernels (the caller keeps MMQ for them).
+bool rows_experts(int gu_type, int d_type, const uint8_t* base, size_t stride, size_t down_off, const int* light, int n,
+                  const int* row_tok, const float* x, int n_tok, int n_embd, int n_ff, float limit, int rlo, int rhi,
+                  void* xq_scratch, void* hq_scratch, float* out, int ld, cudaStream_t s,
+                  const unsigned long long* ptrs = nullptr);
+
+/// tab[keys[i]] = vals[i] for i < n (the expert-table edits the host queues between tokens).
+void tab_update(unsigned long long* tab, const int* keys, const unsigned long long* vals, int n, cudaStream_t s);
+
+/// The NextN block's input: cat = [rms(emb) * enorm, rms(h) * hnorm] (2 n values) as q8_1.  n <= 4096.
+void mtp_in(const float* emb, const float* h, const float* enorm, const float* hnorm, float eps, int n, void* cat_q8_1,
+            cudaStream_t s);
+/// h += add (add may be null), then x = rms(h) * w and its q8_1 (a plain pre-norm residual step).  n <= 4096.
+void rms_q8(float* h, const float* add, const float* w, float eps, int n, float* x, void* xq, cudaStream_t s);
+
+/// argmax over n floats -> *out (device int).  Ties: lowest index.
+void argmax(const float* x, int n, int* out, cudaStream_t s);
+
+}  // namespace mantic::kernels::fast

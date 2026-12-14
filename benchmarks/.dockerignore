@@ -1,0 +1,6 @@
+*
+!Containerfile.cwe
+!requirements-cwe.lock
+!Containerfile.swe
+!requirements-swe.lock
+!Containerfile.ale

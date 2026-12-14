@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {"major": 3, "minor": 24, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "hardware",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "MANTIC_IGPU_ARCH": "gfx1151",
+        "MANTIC_ENABLE_CUDA": "ON",
+        "MANTIC_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "host",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-host",
+      "cacheVariables": {"MANTIC_ENABLE_CUDA": "OFF", "MANTIC_BUILD_TESTS": "ON"}
+    }
+  ],
+  "buildPresets": [
+    {"name": "hardware", "configurePreset": "hardware", "targets": ["mantic", "mantic_igpu"], "jobs": 3},
+    {"name": "host", "configurePreset": "host", "jobs": 3}
+  ]
+}

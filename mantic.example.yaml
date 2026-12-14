@@ -1,0 +1,59 @@
+# Relative asset paths start in the directory containing this file.
+model_dir: models/ds41
+draft_dir: models/dspark
+overlay_file: models/overlay/attention.gguf
+# Optional: pictures. The checkpoint's own vision encoder (ISTA's mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf, one file
+# for the base, --small and --coder builds; config/models.lock.yaml pins it). With it, requests may carry JPEG and PNG
+# pictures as base64 data: URLs (docs/REFERENCE.md, "Images"); without it the service reads text only.
+# mmproj_file: models/ds41/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
+# Optional: other quants of the same checkpoint, each a name and the folder with its shards (docs/REFERENCE.md, "Other quants").
+# `./mantic serve --model <name>` serves one; ./mantic.sh lists them, adds a folder (`a`) and sets a new one up.
+# models:
+#   ud-iq1_m: models/DeepSeek-V4.1-Flash-1017-UD/UD-IQ1_M
+# Optional: other Engram tables than the checkpoint's own IQ4_NL file (`iq4_nl`), each a name and the folder or file
+# that holds them, and the one a start reads (docs/REFERENCE.md, "Other Engram tables"). `--engram <name>` names another for a
+# run; ./mantic.sh asks which when there is a choice and adds a folder of tables (`e`).
+# engrams:
+#   q6_k: models/DeepSeek-V4.1-Flash-1017-GGUF/Engram-Q6_K
+# engram: q6_k
+model_name: ds41
+host: 127.0.0.1
+port: 18030
+# Optional 1M context: 1048576. Prompt + output + 8 reserved tokens must fit.
+max_context: 262144
+# Optional: the tokens the engine's conversations hold together. It keeps up to four conversations at once and runs
+# their requests side by side (docs/REFERENCE.md, "Concurrent sessions"); one conversation is bounded by max_context, all of
+# them by this. Their memory is reserved when the engine loads and costs VRAM the expert pool then does not have -
+# about 3 KB a token, 1.6 GB for another 524,288. Default: max_context, so they share what one may use.
+# context_pool: 1048576
+# Optional: true reserves nothing instead - a conversation takes VRAM from the expert pool as it grows and gives it
+# back when it leaves, and every conversation may reach max_context (context_pool is not used then). The expert
+# pool is at its largest while the conversations are short and shrinks, with the prompt chunk, as they fill.
+# dynamic_pool: true
+engine_ready_s: 900
+# Optional: the engine container's memory limit in GiB (default 119). It must hold the expert RAM tier
+# (MANTIC_RAM_GB, default 100) plus 18 GiB for the engine's other host memory and page cache.
+# container_memory_gb: 119
+# There is no pack to choose here: `./mantic serve` runs the base pack, the checkpoint as converted (`--ablate`: its
+# overlay pack).
+# The sampling a request gets for what it leaves out: DeepSeek's recommended sampling for V4.1-Flash-1017 (its model
+# card) - temperature 1.0, top_p 1.0 (no nucleus), no top-k (top_k 0: the whole vocabulary) and an output budget of at
+# least 256K tokens; a max_tokens larger than a prompt leaves room for is served as that room (docs/REFERENCE.md, "Sampling").
+sampling:
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0
+  max_tokens: 262144
+
+# There are no engine switches here. The engine's profile for this hardware is code (mantic_config.py: ENGINE_ENV);
+# the loader refuses its names in this file, so an edit cannot make the service slower or change what it computes.
+# The only things `env` may hold are this machine's sizing - the defaults are the measured best of an RTX 3090 beside
+# a 128 GB Ryzen AI Max+ 395, so most files need no `env` at all:
+# env:
+#   MANTIC_RAM_GB: '100'            # the expert RAM tier (needs container_memory_gb >= this + 18)
+#   MANTIC_RESERVE_MB: '2048'       # VRAM kept free
+#   MANTIC_CPU_LANE: '12'           # CPU-lane threads
+#   MANTIC_DISK_READERS: '8'
+#   MANTIC_DS41_ENGRAM_CACHE_MB: '2048'
+#   MANTIC_DS41_ENGRAM_GPU_MB: '320'
+#   MANTIC_DS41_PARK_MB: '2048'         # host memory for idle conversations that left their session (3 KB a token)

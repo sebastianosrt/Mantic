@@ -1,0 +1,12 @@
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054 AS hip
+RUN apt-get update && if [ -d /mantic-apt-cache ]; then cp /mantic-apt-cache/*.deb /var/cache/apt/archives/; fi && apt-get install -y --no-install-recommends hipblas-dev hipblaslt-dev rocblas-dev hipcub-dev && rm -rf /var/lib/apt/lists/*
+FROM docker.io/nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ git python3 python3-venv libnuma1 libdrm2 libelf1 libcurl4-openssl-dev libssl-dev libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=hip /opt/rocm /opt/rocm
+RUN python3 -m venv /venv && /venv/bin/pip install 'tokenizers==0.23.3' 'jinja2==3.1.6' 'numpy==2.3.4' 'requests==2.32.5' 'pytest==8.4.2'
+RUN apt-get update && apt-get install -y --no-install-recommends libdrm-amdgpu1 && rm -rf /var/lib/apt/lists/*
+RUN /venv/bin/pip install 'regex==2025.11.3' 'pyyaml==6.0.3' 'psutil==7.2.2' 'tqdm==4.67.1'
+ENV PATH="/venv/bin:/opt/rocm/bin:${PATH}" ROCM_PATH=/opt/rocm
+ENV LD_LIBRARY_PATH="/opt/rocm/lib:/usr/local/cuda/lib64"
+RUN apt-get update && apt-get install -y --no-install-recommends libdw1t64 && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace

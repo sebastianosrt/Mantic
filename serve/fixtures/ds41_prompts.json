@@ -1,0 +1,2182 @@
+{
+ "about": "Prompts written by DeepSeek's encoder (deepseek-ai/DeepSeek-V4.1-Flash-1017, encoding/encoding.py, MIT) for the requests of tools/make_ds41_prompt_fixtures.py, which wrote this file.",
+ "encoding_sha256": "21452e34c282aad31aea0f825d59ab1040e7fe895f275d192a387ae202126961",
+ "cases": [
+  {
+   "name": "agent-in-order",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "agent-default-effort",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "agent-low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>"
+  },
+  {
+   "name": "agent-thinking-off",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>You are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜></think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜></think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜></think>"
+  },
+  {
+   "name": "chat-without-tools",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "Hi"
+     },
+     {
+      "role": "assistant",
+      "content": "Hello.",
+      "reasoning_content": "Greet."
+     },
+     {
+      "role": "user",
+      "content": "Bye"
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe brief.<｜User｜>Hi<｜Assistant｜></think>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜><think>"
+  },
+  {
+   "name": "system-in-parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "You are opencode."
+       },
+       {
+        "type": "text",
+        "text": "Env: /tmp/x"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode.\n\nEnv: /tmp/x\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "user-in-parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a page."
+       },
+       {
+        "type": "text",
+        "text": "<system-reminder>Plan first.</system-reminder>"
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a page.\n\n<system-reminder>Plan first.</system-reminder><｜Assistant｜><think>"
+  },
+  {
+   "name": "tool-result-in-parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": [
+       {
+        "type": "text",
+        "text": "total 0"
+       },
+       {
+        "type": "text",
+        "text": "(exit 0)"
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n\n(exit 0)</tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "two-system-messages",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "system",
+      "content": "Environment:\n  cwd /tmp/x"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜System｜>Environment:\n  cwd /tmp/x<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "late-system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     },
+     {
+      "role": "system",
+      "content": "Reminder: be brief."
+     },
+     {
+      "role": "user",
+      "content": "go on"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜System｜>Reminder: be brief.<｜User｜>go on<｜Assistant｜><think>"
+  },
+  {
+   "name": "late-system-last",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "system",
+      "content": "The user is away. Continue."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜System｜>The user is away. Continue.<｜Assistant｜><think>"
+  },
+  {
+   "name": "late-developer",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "developer",
+      "content": "Use tabs."
+     },
+     {
+      "role": "user",
+      "content": "ok?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜System｜>Use tabs.<｜User｜>ok?<｜Assistant｜><think>"
+  },
+  {
+   "name": "results-out-of-order",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "assistant",
+      "content": "I will write the file now.",
+      "reasoning_content": "Empty folder. Write index.html, then check it.",
+      "tool_calls": [
+       {
+        "id": "call_b1",
+        "type": "function",
+        "function": {
+         "name": "write",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\", \"content\": \"<html>\\n<body>hi</body>\\n</html>\"}"
+        }
+       },
+       {
+        "id": "call_b2",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"wc -c index.html\", \"timeout\": 5000}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b2",
+      "content": [
+       {
+        "type": "text",
+        "text": "31 index.html"
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_b1",
+      "content": "Wrote file successfully."
+     },
+     {
+      "role": "assistant",
+      "content": "Done. The page is written.",
+      "reasoning_content": "Both calls worked."
+     },
+     {
+      "role": "user",
+      "content": "Now make the tower taller."
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Read the file again.",
+      "tool_calls": [
+       {
+        "id": "call_c1",
+        "type": "function",
+        "function": {
+         "name": "read",
+         "arguments": "{\"filePath\": \"/tmp/x/index.html\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_c1",
+      "content": "<html>\n<body>hi</body>\n</html>"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result><｜Assistant｜><think>Empty folder. Write index.html, then check it.</think>I will write the file now.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\"><html>\n<body>hi</body>\n</html></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">wc -c index.html</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"timeout\" string=\"false\">5000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Wrote file successfully.</tool_result>\n\n<tool_result>31 index.html</tool_result><｜Assistant｜><think>Both calls worked.</think>Done. The page is written.<｜end▁of▁sentence｜><｜User｜>Now make the tower taller.<｜Assistant｜><think>Read the file again.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">/tmp/x/index.html</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result><html>\n<body>hi</body>\n</html></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "user-picture",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "What is this?"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>What is this?\n\n<｜deepseek_image｜><｜Assistant｜><think>"
+  },
+  {
+   "name": "tool-picture",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": [
+       {
+        "type": "text",
+        "text": "screenshot:"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>screenshot:\n\n<｜deepseek_image｜></tool_result><｜Assistant｜><think>"
+  },
+  {
+   "name": "tool-then-picture-message",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are opencode, an interactive CLI agent.\nBe concise."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Build a three.js page."
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Plan: look at the folder first.",
+      "tool_calls": [
+       {
+        "id": "call_a1",
+        "type": "function",
+        "function": {
+         "name": "bash",
+         "arguments": "{\"command\": \"ls -la\", \"description\": \"List files\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_a1",
+      "content": "total 0\n"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Attached media from tool result:"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "description": "Run a shell command.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "command": {
+          "type": "string",
+          "description": "The command"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "description": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "command"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "write",
+       "description": "Write a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         },
+         "content": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath",
+         "content"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read",
+       "description": "Read a file.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "filePath": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "filePath"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are opencode, an interactive CLI agent.\nBe concise.\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{\"name\": \"bash\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command\"}, \"timeout\": {\"type\": \"number\"}, \"description\": {\"type\": \"string\"}}, \"required\": [\"command\"], \"additionalProperties\": false, \"$schema\": \"http://json-schema.org/draft-07/schema#\"}}\n{\"name\": \"write\", \"description\": \"Write a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}\n{\"name\": \"read\", \"description\": \"Read a file.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}}, \"required\": [\"filePath\"]}}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n<｜User｜>Build a three.js page.<｜Assistant｜><think>Plan: look at the folder first.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">List files</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>total 0\n</tool_result>\n\nAttached media from tool result:\n\n<｜deepseek_image｜><｜Assistant｜><think>"
+  }
+ ]
+}

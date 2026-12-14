@@ -1,0 +1,6 @@
+{
+  "image": "sha256:1e148c87a12d0e1e43f51a8eeaec3d0942a984bdd802223d47d85024f772bf1e",
+  "cuda": "13.0.0",
+  "rocm": "7.2.4",
+  "tag": "localhost/mantic-runtime:0.1.0-cuda13-rocm7.2.4"
+}

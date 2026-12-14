@@ -1,0 +1,1 @@
+"""Mantic command line clients."""

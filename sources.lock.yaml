@@ -1,0 +1,15 @@
+{
+  "abyss": {
+    "commit": "97099064911d2ebf3bfb0c30fd13ae259cb210c9"
+  },
+  "llama.cpp": {
+    "url": "https://github.com/ggml-org/llama.cpp.git",
+    "commit": "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+  },
+  "llama.cpp-mtmd": {
+    "url": "https://github.com/ggml-org/llama.cpp.git",
+    "commit": "a074215352c382e66a108597bcf7f4f31e00d111",
+    "tag": "b11890",
+    "used_by": "build/mantic-vision (src/vision): the DeepSeek V4.1 vision encoder"
+  }
+}

@@ -1,0 +1,17 @@
+jinja2==3.1.6
+regex==2025.11.3
+pyyaml==6.0.3
+psutil==7.2.2
+numpy==2.3.4
+tqdm==4.67.1
+MarkupSafe==3.0.4
+# ./mantic.sh's screen (cli/tui.py; the host only - the engine's container does not use them)
+textual==8.2.8
+rich==15.0.0
+markdown-it-py==4.2.0
+mdit-py-plugins==0.6.1
+mdurl==0.1.2
+linkify-it-py==2.2.0
+platformdirs==4.12.4
+pygments==2.21.0
+typing-extensions==4.16.0
