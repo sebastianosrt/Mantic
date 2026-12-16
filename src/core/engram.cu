@@ -561,8 +561,8 @@ bool Ds41Model::dsv41_engram_token(int32_t tok, std::string& err) {
     int ks[2 * kEngCols];
     for (int j = 0; j < 2 * kEngCols; ++j) ks[j] = j / kEngCols;
     if (!engram_rows_par(*E, 2 * kEngCols, rows, 0, ks, F->v41_eng_h, err)) return false;
-    cudaMemcpyAsync(F->v41_eng, F->v41_eng_h, (size_t) 2 * kEngCols * kEngDim * 4, cudaMemcpyHostToDevice, F->cs);
-    return true;
+    return fast::cuda_ok(cudaMemcpyAsync(F->v41_eng, F->v41_eng_h, (size_t) 2 * kEngCols * kEngDim * 4,
+                                         cudaMemcpyHostToDevice, F->cs), "Engram token upload", err);
 }
 
 bool Ds41Model::dsv41_engram_hash(const int32_t* toks, int64_t p0, int T, std::string& err) {
@@ -752,8 +752,8 @@ bool Ds41Model::dsv41_engram_window(const int32_t* toks, int64_t p0, int T, std:
         for (int j = 0; j < 2 * kEngCols; ++j) ks[(size_t) t * 2 * kEngCols + j] = j / kEngCols;
     }
     if (!engram_rows_par(*E, (int) rows.size(), rows.data(), 0, ks.data(), F->v41_pblk_h, err)) return false;
-    cudaMemcpyAsync(F->v41_pblk, F->v41_pblk_h, rows.size() * kEngDim * sizeof(float), cudaMemcpyHostToDevice, F->cs);
-    return true;
+    return fast::cuda_ok(cudaMemcpyAsync(F->v41_pblk, F->v41_pblk_h, rows.size() * kEngDim * sizeof(float),
+                                         cudaMemcpyHostToDevice, F->cs), "Engram window upload", err);
 }
 
 bool Ds41Model::dsv41_engram_window_add(int il, int t, float* R, std::string& err) {

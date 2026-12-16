@@ -2,10 +2,12 @@
 // gf::hc_cols against gf::hc, gf::moe_cpu_wait_cols against gf::moe_cpu_wait.  Every output must match bit for bit:
 // the column forms only regroup launches, they may not change a sum.
 #include "kernels/cuda/fast.hpp"
+#include "kernels/cuda/attention_common.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -39,6 +41,32 @@ template<class T> struct Buffer {
         return x;
     }
 };
+// Both V4.1 draft formats use a rank-256 Markov correction. The BF16
+// checkpoint has no bias, and the previous token selects the row of w1.
+void markov_case(bool bf16) {
+    constexpr int rank = 256, vocab = 3, width = 32;
+    Buffer<uint16_t> w1(vocab * rank), w2(vocab * rank);
+    Buffer<float> logits(vocab), hidden(width), cp(width + rank), bias(1), out(vocab), conf(1);
+    Buffer<int> previous(1);
+    std::vector<uint16_t> left(vocab * rank), right(vocab * rank);
+    const uint16_t one = bf16 ? 0x3f80 : 0x3c00;
+    left[rank + 255] = one;
+    right[255] = one;
+    right[rank + 255] = one | 0x8000;
+    w1.put(left);
+    w2.put(right);
+    std::vector<float> projection(width + rank);
+    projection.back() = 1;
+    cp.put(projection);
+    previous.put({1});
+    logits.put({1, 2, 3});
+    bias.put({-1});
+    mantic::kernels::dsv4::dspark_markov_f16(logits.p, w2.p, w1.p, vocab, previous.p, cp.p,
+                                            bf16 ? nullptr : bias.p, hidden.p, width, out.p, conf.p, nullptr, bf16);
+    require(out.get() == std::vector<float>({2, 1, 3}), "DSpark Markov logits");
+    require(std::abs(conf.get()[0] - (bf16 ? 0.7310586f : 0.5f)) < 1e-6f, "DSpark confidence");
+}
+
 std::mt19937 rng(4141);
 std::vector<float> floats(size_t n, float lo = -1.0f, float hi = 1.0f) {
     std::uniform_real_distribution<float> d(lo, hi);
@@ -210,6 +238,7 @@ int main() {
             for (bool write : {false, true})
                 for (bool lagged : {false, true}) hc_case(nc, write, lagged);
         for (int nc : {2, 5, 8}) cpu_wait_case(nc);
+        for (bool bf16 : {false, true}) markov_case(bf16);
         std::puts("PASS: the window's column launches match a launch a column exactly");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

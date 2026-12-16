@@ -126,7 +126,7 @@ class Transcript:
     def add_grep(self):
         rel, text = self.read[-1]
         word = max((w for w in set(text.replace("(", " ").replace(")", " ").split()) if w.isidentifier()),
-                   key=lambda w: (min(text.count(w), 12), len(w)), default="include")
+                   key=lambda w: (min(text.count(w), 12), len(w), w), default="include")
         hits = ["%d:%s" % (n + 1, line) for n, line in enumerate(text.split("\n")) if word in line][:20]
         self.calls += 1
         call_id = "call_%04d" % self.calls
@@ -168,9 +168,27 @@ def render(template, messages, closing=None):
 
 
 def build(root, tokenizer, template, length, task, seed):
-    """A transcript whose rendering, closing request included, is `length` tokens within half a percent."""
+    """Render within two percent. Short prompts may fit only a single file.
+
+    A particular final excerpt can leave too little room for the tool wrapper.
+    Retry deterministic file orderings without truncating the closing request.
+    """
+    for attempt in range(16 if length <= 8192 else 1):
+        ids, files = render_transcript(root, tokenizer, template, length, task, seed + attempt)
+        if .98 * length <= len(ids) <= 1.02 * length:
+            return ids, files
+    raise ValueError("%d tokens for a target of %d (%d files): not enough sources?" % (len(ids), length, files))
+
+
+def render_transcript(root, tokenizer, template, length, task, seed):
     encode = lambda text: tokenizer.encode(text, parse_special=True)  # noqa: E731
     session = Transcript(root, seed)
+    if length >= 1_000_000:
+        # The standalone release needs more source material for a full window.
+        # Keep the original file order and all shorter workloads unchanged.
+        extra = sorted((*root.glob("tests/*.cu"), *root.glob("include/**/*.hpp")))
+        session.files.extend(p for p in extra if p.is_file() and p.stat().st_size > 2000
+                             and "\uff5c" not in p.read_text(encoding="utf-8", errors="replace"))
     budget = length - len(encode(render(template, session.messages, "x" * 400)))
     for at, path in enumerate(session.files):
         if budget < 600:
@@ -191,9 +209,21 @@ def build(root, tokenizer, template, length, task, seed):
             budget -= len(encode(session.messages[before + 1]["content"])) + 110
     closing = session.closing(task)
     ids = encode(render(template, session.messages, closing))
-    if not 0.98 * length <= len(ids) <= 1.02 * length:
-        raise ValueError("%d tokens for a target of %d (%d files): not enough sources?" % (len(ids), length, len(session.read)))
     return ids, len(session.read)
+
+
+def tool_results(tokenizer, root, seed):
+    """Fixed replay inputs. Vary the size and ordering of file excerpts across sessions."""
+    paths = source_files(root, seed)
+    sizes = [32, 256, 1024, 64, 4096, 128, 512, 2048, 24, 768]
+    prefix = tokenizer.encode("<｜User｜><tool_result>", parse_special=True)
+    suffix = tokenizer.encode("</tool_result><｜Assistant｜><think>", parse_special=True)
+    results = []
+    for i, size in enumerate(sizes):
+        source = paths[i % len(paths)].read_text(encoding="utf-8", errors="replace")
+        body = tokenizer.encode(source[:FILE_CHARS])
+        results.append(prefix + body[:size] + suffix)
+    return results
 
 
 def prompts(args):
@@ -206,6 +236,8 @@ def prompts(args):
             name = "agent-%dk-%s" % (round(length / 1000), task)
             cases.append({"name": name, "slice": "%dk" % round(length / 1000), "workload": "agent", "task": task,
                           "files": files, "ids_sha256": ids_hash(ids), "tokens": args.targets, "ids": ids})
+            if args.tool_results:
+                cases[-1]["tool_results"] = tool_results(tokenizer, args.root.resolve(), args.seed + at)
             print(json.dumps({"case": name, "tokens": len(ids), "files": files}), flush=True)
     args.out.write_text(json.dumps({"description": "agent transcripts over this repository's sources (token ids only)",
                                     "schema": 1, "cases": cases}) + "\n")
@@ -257,6 +289,7 @@ def main():
     p.add_argument("--tasks", nargs="+", default=["edit", "heredoc", "write", "recall"],
                    choices=["edit", "heredoc", "write", "recall"])
     p.add_argument("--targets", type=int, default=256)
+    p.add_argument("--tool-results", action="store_true", help="freeze ten tool outputs for closed-loop throughput")
     p.add_argument("--seed", type=int, default=1017)
     p.add_argument("--out", type=Path, required=True)
     c = sub.add_parser("cases")

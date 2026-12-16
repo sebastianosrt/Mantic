@@ -260,7 +260,13 @@ expert-selection JSON is only needed for a custom routing prior.
 
 ### Other quants (`models:`) and the model picker (`./mantic.sh`)
 
-Any other GGUF quant of the same 1017 checkpoint that keeps all 384 experts a layer is served from a folder of its
+For [Flash 1214 IQ2_XXS](../README.md#flash-1214-iq2_xxs), register the
+seven-shard bundle and keep its own Engram and DSpark together. A registered
+`default_model` applies to setup, the picker, `check` and `serve`. An explicit
+`--model` takes precedence. The picker drops deleted directories and resets a
+deleted default to `base`. It preserves inaccessible or incomplete directories.
+
+**Flash 1017 variants.** Any other GGUF quant of the same 1017 checkpoint that keeps all 384 experts a layer is served from a folder of its
 own: the shard set as its release ships it, `<name>-00001-of-0000N.gguf` and so on. `mantic.yaml` names it:
 
 ```yaml
@@ -550,32 +556,27 @@ share its state: the second takes another session and reads the whole prompt, an
 
 **What the sessions share.** Each conversation is a resident sequence with its own state: position, window rings,
 snapshot and checkpoints, Engram history, the drafter's context. Its attention-cache rows have addresses for
-`max_context` tokens and take memory as the conversation grows, 3,200 bytes a token in blocks of 2 MB. Where that
-memory comes from is the configuration's choice:
+`max_context` tokens and take memory as the conversation grows, 3,200 bytes a token in blocks of 2 MB. [Dynamic KV and pool allocation](../README.md#dynamic-kv-and-pool-allocation)
+are enabled independently by default.
 
 ```yaml
-max_context: 524288
-context_pool: 1048576     # reserved when the engine loads
-# dynamic_pool: true      # ... or nothing reserved: taken from the expert pool as conversations grow
+max_context: 262144
+dynamic_kv: true
+dynamic_pool: true
 ```
 
-**A reserved pool** (the default). `max_context` bounds one conversation; `context_pool` is what all of them hold
-together, and its memory is set aside when the engine loads, before the expert pool is sized. Without
-`context_pool` the conversations share `max_context` tokens and the engine loads with the memory of a single
-conversation; a second, third and fourth conversation get their own state (about 70 MB each) from the VRAM kept
-free, the first time one is needed. A larger pool costs VRAM that the expert pool then does not have, about 3 KB a
-token (1.6 GB for another 524,288), and with it every sequence's own state is allocated at the load (0.2 GB more).
-The expert pool and the prompt chunk are what the load made them, whatever the conversations hold.
+`dynamic_kv` rounds each request's prompt and guard positions to 1,024,
+sizes prefill masks for that prompt and adds up to 4,096 positions per
+decode extension. Turning it off restores the 16,384-position lookahead
+and maximum-size masks.
 
-**`dynamic_pool: true`** reserves nothing. A conversation's memory comes out of the end of the expert pool
-(CUDA's virtual memory calls move the blocks) and goes back to it when the conversation leaves its session, is
-parked, or returns to an earlier state. Every conversation may reach `max_context` - four times `max_context`
-together; the engine's start lines say so, and say less on a card that cannot back that much beside a prompt
-chunk of 4,096 tokens - and `context_pool` is not used. What a conversation costs is what it holds: on the RTX
-3090 with the base pack the expert pool has 43 slots a layer while no conversation is kept, and a slot a layer is
-320 MB, the rows of 105,000 tokens. The prompt path borrows the pool from the other end, and the chunk a prompt is
-read in is chosen for that prompt, from what the pool can lend then: 32,768 tokens until the conversations hold
-about 590,000 tokens together, smaller beyond (the table under "Memory on demand, measured" below).
+`dynamic_pool` shares GPU memory with the expert cache. The GPU can back
+up to four times `max_context` across all sessions, subject to the capacity
+reported at startup. The engine returns blocks when a session shrinks,
+is parked or leaves. As sessions grow, the prefill chunk size can fall.
+With `dynamic_pool: false`, the engine reserves a fixed `context_pool` at
+load time. This defaults to `max_context`. A larger fixed pool reduces
+the space left for experts even when conversations are short.
 
 A request reserves its prompt and the first 32,768 tokens of its answer before it starts - not its token limit:
 clients ask for 256,000 tokens and write a few hundred, and with the whole limit reserved two requests in flight

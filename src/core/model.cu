@@ -152,7 +152,7 @@ bool Ds41Geometry::from_gguf(const mantic::GgufFile& g, Ds41Geometry& out, std::
     const auto* architecture = g.get("general.architecture");
     if (!architecture || architecture->s != "deepseek41" ||
         !(g.get("deepseek41.num_hidden_layers") || g.get("deepseek41.block_count"))) {
-        err = "Mantic supports DeepSeek V4.1 Flash 1017 only"; return false;
+        err = "Mantic requires DeepSeek V4.1 Flash"; return false;
     }
     if (!from_gguf_dsv41(g, out, err)) return false;
     // (384 experts a layer, or 192 for the Coder build - ISTA-DASLab's expert-pruned GSQ-RCO checkpoint)
@@ -339,6 +339,7 @@ Ds41Model::~Ds41Model() {
     if (split_next_) split_next_.reset();   // the tail half first (its service thread, its device)
     cudaSetDevice(dev_);   // every free below belongs to this half's device
     fast_destroy();
+    verify_destroy();
     if (!stage_workers_.empty()) {
         // stop the staging pool: without this the workers block in stage_cv_ forever and the
         // process hangs at exit (their std::thread destructors must see joined threads)
@@ -410,7 +411,7 @@ void Ds41Model::reset() {
 }
 
 bool Ds41Model::forward(const std::vector<int32_t>& tokens, std::vector<float>& logits_out,
-                        std::string& err) {
+                        std::string& err, bool need_argmax) {
     if (!loaded_ || fast_ == nullptr) {
         err = "ds41: model is not loaded";
         return false;
@@ -419,7 +420,7 @@ bool Ds41Model::forward(const std::vector<int32_t>& tokens, std::vector<float>& 
         err = "ds41: the sequence exceeds max_ctx";
         return false;
     }
-    return forward_fast(tokens, logits_out, err);
+    return forward_fast(tokens, logits_out, err, need_argmax);
 }
 
 int Ds41Model::sample_token(mantic::kernels::SamplerParams& sp, std::string& err) {

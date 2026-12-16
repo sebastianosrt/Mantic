@@ -32,6 +32,7 @@
   "scheduler_test",
   "session_choice_test",
   "image_rows_test",
+  "score_reference_test",
   "token_list_test",
   "pool_admission_test"
 ]

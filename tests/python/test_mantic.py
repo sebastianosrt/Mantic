@@ -40,14 +40,17 @@ class Config(unittest.TestCase):
                 self.assertEqual({k: env[k] for k in table}, table)
             self.assertEqual(env['MANTIC_RAM_GB'], '100')
             self.assertEqual(env['MANTIC_DEFER'], '0')
+            self.assertEqual(env['MANTIC_MV_SPLIT'], '0')
+            self.assertEqual(env['MANTIC_PROMOTE'], '0')
+            self.assertEqual(env['MANTIC_DS41_WIN_ROUTE_XQ'], '1')
             # a file cannot set, change or switch off a profile name - not even to the value it already has
-            for name, value in (('MANTIC_DS41_DECODE_INDEX', '0'), ('MANTIC_HC3_V41', '1'), ('MANTIC_IGPU', 0),
+            for name, value in (('MANTIC_DS41_DECODE_INDEX', '0'), ('MANTIC_HC3_V41', '1'), ('MANTIC_MV_SPLIT', '4'), ('MANTIC_IGPU', 0),
                                 ('MANTIC_DS41_SPEC_COST', '1'), ('MANTIC_PRIOR', '/tmp/p'),
                                 ('CUDA_VISIBLE_DEVICES', '1'), ('MANTIC_PREFILL_EXECUTOR_CALIBRATION', '/old/calibration')):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'fixed by the engine profile'):
                     load(self.config(d, env={name: value}))
             # ... nor add any other engine switch
-            for name in ('MANTIC_PROF', 'MANTIC_DS4_SPEC', 'MANTIC_MV_SPLIT', 'PATH'):
+            for name in ('MANTIC_PROF', 'MANTIC_DS4_SPEC', 'MANTIC_MV_Q6K_SPLIT', 'PATH'):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'holds only this machine'):
                     load(self.config(d, env={name: '0'}))
             # sizing is the file's to set, as positive whole numbers that fit the container
@@ -70,7 +73,7 @@ class Config(unittest.TestCase):
 
     def test_cli_passes_the_checkpoint_flags_to_the_loader(self):
         from cli.main import main
-        for argv, expected in ((['mantic', 'serve', '--dry-run'], 'base'), (['mantic', 'serve', '--small', '--dry-run'], 'small'),
+        for argv, expected in ((['mantic', 'serve', '--dry-run'], None), (['mantic', 'serve', '--small', '--dry-run'], 'small'),
                                (['mantic', 'serve', '--coder', '--dry-run'], 'coder'), (['mantic', 'check', '--coder'], 'coder')):
             with self.subTest(argv=argv), patch('sys.argv', argv), \
                  patch('cli.main.load', side_effect=ValueError('stop here')) as loader, patch('sys.stderr', io.StringIO()):
@@ -177,31 +180,54 @@ class Config(unittest.TestCase):
                         self.assertEqual(cfg['sampling'], {'temperature': 1.0, 'top_p': 1.0, 'top_k': 0,
                                                            'max_tokens': 262144})
                         self.assertIs(cfg['fit_max_tokens'], True)
-                        # (no pool of its own: the conversations share what one may use, and the engine is not told)
-                        self.assertEqual(cfg['context_pool'], context)
-                        self.assertIs(cfg['dynamic_pool'], False)
+                        self.assertEqual(cfg['context_pool'], 4 * context)
+                        self.assertIs(cfg['dynamic_pool'], True)
+                        self.assertIs(cfg['dynamic_kv'], True)
                         self.assertNotIn('--context-pool', cfg['args'])
-                        self.assertNotIn('--dynamic-pool', cfg['args'])
+                        self.assertIn('--dynamic-pool', cfg['args'])
+                        self.assertIn('--dynamic-kv', cfg['args'])
+
+    def test_dynamic_kv_and_pool_are_independent(self):
+        with tempfile.TemporaryDirectory() as d:
+            for kv in (True, False):
+                for pool in (True, False):
+                    with self.subTest(kv=kv, pool=pool):
+                        cfg = load(self.config(d, dynamic_kv=kv, dynamic_pool=pool))
+                        self.assertEqual('--dynamic-kv' in cfg['args'], kv)
+                        self.assertEqual('--dynamic-pool' in cfg['args'], pool)
+                        self.assertEqual(cfg['context_pool'], (4 if pool else 1) * cfg['max_context'])
+                        self.assertNotIn('--context-pool', cfg['args'])
+            for value in (1, 0, 'true', 'yes', None):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'dynamic_kv'):
+                    load(self.config(d, dynamic_kv=value))
+            with self.assertWarnsRegex(UserWarning, 'dynamic_pool: false'):
+                cfg = load(self.config(d, context_pool=524288))
+            self.assertIn('--dynamic-pool', cfg['args'])
+            self.assertNotIn('--context-pool', cfg['args'])
 
     def test_the_context_pool_is_at_least_one_conversation_and_is_passed_to_the_engine(self):
         with tempfile.TemporaryDirectory() as d:
-            cfg = load(self.config(d, max_context=524288, context_pool=1048576))
+            cfg = load(self.config(d, max_context=524288, dynamic_pool=False, context_pool=1048576))
             self.assertEqual((cfg['max_context'], cfg['context_pool']), (524288, 1048576))
             self.assertEqual(cfg['args'][cfg['args'].index('--context-pool') + 1], '1048576')
             self.assertEqual(cfg['args'][cfg['args'].index('--max-context') + 1], '524288')
             self.assertEqual(cfg['args'][:2], ['--glm-pack', cfg['args'][1]])      # (the pack stays the second word)
             # (a pool of exactly one conversation is the default: the engine is not told)
-            cfg = load(self.config(d, max_context=524288, context_pool=524288))
+            cfg = load(self.config(d, max_context=524288, dynamic_pool=False, context_pool=524288))
             self.assertNotIn('--context-pool', cfg['args'])
             for pool in (262144, True, '1048576', 1048576.0, 4 * 1048576 + 1):
                 with self.subTest(pool=pool), self.assertRaisesRegex(ValueError, 'context_pool'):
-                    load(self.config(d, max_context=524288, context_pool=pool))
+                    load(self.config(d, max_context=524288, dynamic_pool=False, context_pool=pool))
 
     def test_dynamic_pool_reserves_nothing_and_does_not_use_the_context_pool(self):
         with tempfile.TemporaryDirectory() as d:
             for extra in ({}, {'context_pool': 1048576}):
                 with self.subTest(extra=extra):
-                    cfg = load(self.config(d, max_context=524288, dynamic_pool=True, **extra))
+                    if extra:
+                        with self.assertWarnsRegex(UserWarning, 'context_pool is ignored'):
+                            cfg = load(self.config(d, max_context=524288, dynamic_pool=True, **extra))
+                    else:
+                        cfg = load(self.config(d, max_context=524288, dynamic_pool=True))
                     self.assertIs(cfg['dynamic_pool'], True)
                     self.assertIn('--dynamic-pool', cfg['args'])
                     self.assertNotIn('--context-pool', cfg['args'])
@@ -209,7 +235,7 @@ class Config(unittest.TestCase):
                     self.assertEqual(cfg['context_pool'], 4 * 524288)
                     self.assertEqual(cfg['args'][:2], ['--glm-pack', cfg['args'][1]])
                     self.assertEqual(cfg['args'][-2:], ['--prefill', 'auto'])
-            # false is the default said aloud: the pool is reserved, and passed when it is more than one conversation
+            # An explicit false reserves the pool, and passed when it is more than one conversation
             cfg = load(self.config(d, max_context=524288, dynamic_pool=False, context_pool=1048576))
             self.assertIs(cfg['dynamic_pool'], False)
             self.assertNotIn('--dynamic-pool', cfg['args'])

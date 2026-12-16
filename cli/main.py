@@ -14,7 +14,7 @@ def main():
         q.add_argument("--port", type=int)
         q.add_argument("--dry-run", action="store_true")
         which = q.add_mutually_exclusive_group()
-        which.add_argument("--small", dest="model", action="store_const", const="small", default="base",
+        which.add_argument("--small", dest="model", action="store_const", const="small",
                            help="serve the IQ1_M build (small_dir): smaller experts, the same 384 a layer")
         which.add_argument("--coder", dest="model", action="store_const", const="coder",
                            help="serve the Coder build (coder_dir): 192 of 384 experts a layer, kept for code")
@@ -35,7 +35,7 @@ def main():
     q.add_argument("-p", "--prompt")
     a = p.parse_args()
     try:
-        cfg = load(a.config, ablate=getattr(a, "ablate", False), port=a.port, model=getattr(a, "model", "base"),
+        cfg = load(a.config, ablate=getattr(a, "ablate", False), port=a.port, model=getattr(a, "model", None),
                    engram=getattr(a, "engram", None))
         if a.command == "chat":
             from cli.chat import chat

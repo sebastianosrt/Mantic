@@ -161,6 +161,20 @@ class ComparisonContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "counters reset"):
             compare.compare([b], [c])
 
+    def test_decode_intervals_can_be_compared_with_legacy_reports(self):
+        old, new = self.fixture("old"), self.fixture("new", prefill=930)
+
+        def intervals(data):
+            for row in data["runs"]:
+                n = row["output_tokens"] - 1
+                row.update(decoded_intervals=n, decode_tps=1000 * n / row["decode_ms"])
+
+        self.edit(new, intervals)
+        self.assertTrue(compare.compare([old], [new])["passed"])
+        self.edit(new, lambda data: data["runs"][0].update(decoded_intervals=512))
+        with self.assertRaisesRegex(ValueError, "interval accounting"):
+            compare.compare([old], [new])
+
     def test_invalid_completion_counts_hashes_and_metrics_fail(self):
         mutations = [lambda d: d.update(passed=False), lambda d: d.update(error="error"),
                      lambda d: d.pop("finished_at"), lambda d: d.update(engine_exit_code=-9),

@@ -7,6 +7,7 @@ Each sweep starts with a 512-token warm-up. Input comes from tracked Python file
 Restart the server between sweeps to clear conversation caches.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -16,7 +17,7 @@ from urllib.request import Request, urlopen
 from mantic_config import ROOT, load
 from serve.engine import CTX_SLACK
 from serve.frontend import openai_to_messages
-from serve.server import ChatTemplate, MockEngine, Service
+from serve.server import ChatTemplate, MockEngine, Service, key_list
 from tools.mantic_tokenizer import Tokenizer
 
 
@@ -33,10 +34,11 @@ def requests(cfg, lengths):
                             dsml41=True)
     # Intermediate estimates can exceed the window before template overhead is removed.
     # Only the local counter needs headroom. The server limit applies to the final prompt.
-    counter = Service(MockEngine(tok, "", max_context=cfg["max_context"] + 4096), tok, template)
+    counter = Service(MockEngine(tok, "", max_context=max(lengths) + 4096), tok, template)
     tracked = subprocess.check_output(["git", "ls-files", "-z", "serve", "cli", "tools"], cwd=ROOT, text=True)
     files = [ROOT / f for d in ("serve", "cli", "tools") for f in tracked.split("\0")
-             if Path(f).parent == Path(d) and f.endswith(".py") and not f.endswith("bench_context.py")]
+             if Path(f).parent == Path(d) and f.endswith(".py") and not f.endswith("bench_context.py")
+             and (ROOT / f).is_file()]
     corpus = "\n".join(f"# {p.relative_to(ROOT)}\n{p.read_text()}" for p in files)
     ids = tok.encode_plain(corpus + "\n")
     # Keep the same workload when the requested length exceeds the repository excerpts.
@@ -69,10 +71,17 @@ def requests(cfg, lengths):
         yield length, req
 
 
-def measure(url, req):
-    request = Request(url + "/v1/chat/completions", data=json.dumps(req).encode(),
-                      headers={"Content-Type": "application/json"})
+def authorization(api_key):
+    keys = key_list(api_key)
+    return {"Authorization": "Bearer " + keys[0]} if keys else {}
+
+
+def measure(url, req, api_key=""):
+    headers = {"Content-Type": "application/json", "X-Abyss-Timings": "1", **authorization(api_key)}
+    body = json.dumps(req, ensure_ascii=False).encode()
+    request = Request(url + "/v1/chat/completions", data=body, headers=headers)
     first = final = None
+    done = False
     start = time.perf_counter()
     with urlopen(request, timeout=3600) as response:
         for line in response:
@@ -80,6 +89,7 @@ def measure(url, req):
                 continue
             data = line[5:].strip()
             if data == b"[DONE]":
+                done = True
                 break
             chunk = json.loads(data)
             if "error" in chunk:
@@ -88,9 +98,10 @@ def measure(url, req):
                 first = time.perf_counter() - start
             if chunk.get("usage"):
                 final = chunk
-    if first is None or not final or not final.get("timings", {}).get("predicted_per_second"):
+    if not done or first is None or not final or not final.get("timings", {}).get("predicted_per_second"):
         raise RuntimeError("Missing streamed text, final usage or engine timing")
-    return {"first_text_s": round(first, 4), "elapsed_s": round(time.perf_counter() - start, 4),
+    return {"request_sha256": hashlib.sha256(body).hexdigest(),
+            "first_text_s": round(first, 4), "elapsed_s": round(time.perf_counter() - start, 4),
             "usage": final["usage"], "timings": final["timings"]}
 
 
@@ -106,13 +117,30 @@ def main():
         health = json.load(response)
     if health["status"] != "ok" or health["model"] != cfg["model_name"]:
         raise RuntimeError("Start the matching model and wait for readiness")
+    if min(args.lengths) <= 128:
+        parser.error("lengths must exceed the template overhead of 128 tokens")
+    if len(set(args.lengths)) != len(args.lengths) or 512 in args.lengths:
+        parser.error("use distinct lengths and omit the automatic 512-token warm-up to avoid cache reuse")
     if max(args.lengths) + OUTPUT + CTX_SLACK > health["max_context"]:
         raise ValueError(f"Choose shorter prompts for context {health['max_context']}")
+    api_key = cfg.get("api_key", "") if health.get("api_key") else ""
+    with urlopen(Request(url + "/metrics", headers=authorization(api_key)), timeout=10) as response:
+        metrics = json.load(response)
+    if metrics["live"].get("in_flight") or metrics["live"].get("queued"):
+        raise RuntimeError("Wait for an idle server before benchmarking")
+    allocation = {k: int(metrics["engine"][k]) for k in ("dynamic_kv", "dynamic_pool", "context_pool")}
     for i, (length, req) in enumerate(requests(cfg, [512, *args.lengths])):
-        result = measure(url, req)
-        if result["usage"]["prompt_tokens"] != length or result["timings"]["cache_n"]:
-            raise RuntimeError(f"Unexpected token count or reused prompt at {length} tokens: {result['usage']}")
-        print(json.dumps({"model": health["model"], "target": length, "warmup": i == 0, **result}), flush=True)
+        result = measure(url, req, api_key)
+        validate(result, length)
+        print(json.dumps({"model": health["model"], "max_context": health["max_context"],
+                          **allocation, "target": length, "warmup": i == 0, **result}), flush=True)
+
+
+def validate(result, length):
+    usage, timing = result["usage"], result["timings"]
+    if (usage["prompt_tokens"] != length or usage["completion_tokens"] != OUTPUT or timing["cache_n"]
+            or timing.get("decoded_intervals") != OUTPUT - 1):
+        raise RuntimeError(f"Unexpected token counts or cache reuse at {length} tokens: {usage}, {timing}")
 
 
 if __name__ == "__main__":

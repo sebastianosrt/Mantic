@@ -13,6 +13,12 @@ inline constexpr size_t row_bytes(size_t context, size_t block, size_t top_k, bo
     return top_k * sizeof(int) + (bytes + 15) / 16 * 16;
 }
 
+// All chunks of one request share a stride. Cached prefixes count towards the
+// largest visible index. A zero end is the load-time, worst-case layout.
+inline constexpr size_t prompt_context(size_t capacity, size_t end, bool dynamic_kv) {
+    return dynamic_kv && end ? std::min(capacity, end) : capacity;
+}
+
 inline constexpr size_t score_rows(size_t tokens, size_t ld) {
     return std::min(std::max(tokens, (size_t) 6), kScoreBytes / sizeof(float) / ld);
 }

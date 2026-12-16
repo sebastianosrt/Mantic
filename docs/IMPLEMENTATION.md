@@ -1,45 +1,131 @@
 # Implementation status
 
-Mantic v0.1.0 targets Linux x86_64, CUDA `sm_86` and HIP `gfx1151`.
-The [quick start](../README.md#quick-start) describes the supported installation.
-The release builds the DeepSeek engine, the HIP expert library and the CPU
-image encoder. Hardware testing covered the documented GPU pair.
+The v0.1.0 source archive targets Linux x86_64, CUDA `sm_86` and HIP
+`gfx1151`. See the [quick start](../README.md#quick-start) for installation.
+Both dynamic allocation settings are enabled. The native code uses the
+scheduler from before the throughput experiments and the 1214 drafter
+changes. There is no throughput preset.
 
-## Release verification on 14 December 2026
+## Release verification on 15 December 2026
 
 | Check | Result |
 | --- | --- |
-| Clean Git checkout | Both pinned submodules fetched, Python 3.12 environment installed and dependency check passed |
-| Native build and install | DeepSeek engine, CPU image encoder and HIP library built and installed |
-| Host validation | HIP compatibility, 632 Python tests with the DeepSeek tokenizer, and 35 native host tests passed |
-| Mock API | Health, non-streaming completion and streaming CLI chat passed |
-| Assets | Download selections tested with Hugging Face dry runs. Seven existing base assets verified using their local SHA-256 records |
-| Real DeepSeek request | The base IQ2_XXS model started at 262,144 tokens with CUDA and the Radeon expert lane active. Health reported version 0.1.0. The model returned 42 for 19 + 23. The server stopped and released the GPU |
-| Portability | The test clone stayed clean after setup and shutdown |
+| Source build | Python 3.12 and the pinned Podman image. Both dependency trees verified without Git metadata. Engine, HIP library and CPU image encoder built and installed |
+| Host validation | HIP compatibility, 660 Python tests with the 1214 tokenizer and 36 native host tests passed |
+| GPU validation | All 39 native GPU tests passed, including F16 and BF16 drafter tests |
+| Model files | Reused an existing 1214 IQ2_XXS pack with verified source records, including the dedicated Engram, DSpark and BF16 projector |
+| Calibration | Eight expert type pairs measured and accepted by the engine |
+| Live API | Health passed. Two lookups returned 74 and 148. The second reused 1,311 of 1,325 prompt tokens. The model identified a black test image and the server shut down cleanly |
+| Session throughput | All 18 combinations of prompt length and concurrency completed three times, with 1,764 measured generations and no follow-up cache misses |
 
-The build used the pinned Podman image. The container recipe also built
-with cached layers. Compiler warnings remain, including unchecked HIP
-return values and possible diagnostic string truncation. No fresh download
-of all weights was performed. The test reused an existing pack.
+The tests used the RTX 3090 and Radeon 8060S. The measured SHA-256
+prefixes are `843b3b6fd53d` for the engine, `e77fd464fe9f` for the HIP
+library and `2935102e06c4` for the image encoder. The build still emits
+warnings including unchecked HIP return values. This run used the local
+weights and existing pack. Fresh downloads and other checkpoints were
+outside the test.
+
+## Numerical checks
+
+We scored the last 32 tokens of four fixed 4K coding prompts with
+tool results, giving 128 full-vocabulary positions in one length slice.
+Each run used a fresh process. Prefix reuse and speculation were disabled
+for scoring. Two CUDA-only controls with reproducible prefill produced
+byte-identical logits. Three runs used the default dual-GPU scheduling
+and accepted eight-pair calibration.
+
+Both overall and per-slice limits are mean KL at most 0.001 and mean
+NLL increase at most 0.01. Positive NLL changes indicate higher loss.
+
+| Comparison | Mean KL | Mean NLL change | Pass |
+| --- | ---: | ---: | :---: |
+| CUDA control vs repeat | 0 | 0 | Yes |
+| CUDA control vs dual-GPU run 1 | 0.017828 | +0.033941 | No |
+| CUDA control vs dual-GPU run 2 | 0.018067 | +0.002516 | No |
+| CUDA control vs dual-GPU run 3 | 0.020387 | +0.001551 | No |
+| Dual-GPU run 1 vs 2 | 0.011752 | −0.031425 | No |
+| Dual-GPU run 1 vs 3 | 0.013542 | −0.032390 | No |
+| Dual-GPU run 2 vs 3 | 0.014151 | −0.000965 | No |
+
+**Numerical qualification failed.** The observed drift persists with
+the throughput experiments excluded. These comparisons do not isolate
+its cause. No long-context numerical qualification is claimed. The
+archive is intended for local evaluation.
+
+## Session benchmarks
+
+The [1214 tables](../README.md#benchmarks) measure the native engine
+after loading, on a Ryzen AI Max+ 395 with 128 GB RAM, local NVMe, a
+350 W RTX 3090 and the Radeon 8060S. Set `max_context: 1048576`,
+`dynamic_kv: true` and `dynamic_pool: true`, with a 100 GiB host
+expert tier. Start with the service stopped and an accepted calibration.
+Follow the [hardware checks](QUALIFICATION.md#hardware-checks).
+
+Generate one file per length and reuse it across processes. From the
+repository root, use the prepared 1214 model as the configured default.
+
+```bash
+tokenizer="$(.venv/bin/python -c 'import mantic_config as m; print(m.load()["tokenizer"])')"
+mkdir -p artifacts/sessions
+for n in 4096 60000 131072 262144 524288 1043000; do
+    tasks=(write edit heredoc recall)
+    if (( n > 262144 )); then tasks=(write); fi
+    .venv/bin/python -m tools.make_ds41_long_fixtures prompts \
+        --tokenizer "$tokenizer" --lengths "$n" --tasks "${tasks[@]}" \
+        --tool-results --out "artifacts/sessions/$n.json"
+done
+```
+
+The first N tasks supply the N concurrent prompts. The generator reads
+repository sources, so changes to the checkout can change prompt lengths
+and token IDs. The longest frozen prompt used 1,039,727 tokens to leave
+room for replies, tool results and reserved positions. Its KV mapping
+reached the full 1,048,576 positions during follow-ups.
+
+Inside the pinned GPU container, with the shared lock held on the host,
+use the resolved configuration JSON for the installed build, a fresh
+output directory for every process, and `levels=1,2,3,4` through 256K
+or `levels=1` above it. Keep the resolved configuration private.
+
+```bash
+python -m tools.bench_ds41_sessions --config "$config" --prompts "$manifest" \
+    --out "$run" --sessions "$levels" --max-new 192 --closed-loop \
+    --decode-rounds 3 --record-power-limit
+```
+
+Launch three independent processes per context length. For each length,
+pass all three `sessions.json` files to
+`.venv/bin/python -m tools.assess_ds41_sessions --table`. Check that the
+calibration is accepted, the build and fixtures match, and each
+synchronized round has a common interval. We also sampled the NVIDIA
+power limit every eight seconds. It remained at 350 W.
+
+The fresh requests start together. Subsequent requests begin as soon as
+their own previous reply ends. A stop token or reaching the output limit
+counts as a completion. Tool results are fixed text. No generated code is
+executed. In the three extra rounds, each client starts together and only
+tokens between the latest first token and earliest last token count
+toward aggregate decode speed. The single-session case uses the same
+interval rule.
 
 ## Context benchmarks
 
+These earlier single-request measurements used the 1017 model.
+
 The [README results](../README.md#benchmarks) were measured on DeepSeek V4.1 Flash
 1017 (GSQ-RCO IQ2_XXS) with DSpark drafting before the source cleanup. To run
-the same workload on the current checkout, start `./mantic serve` with the default
+the same workload, select 1017 with `./mantic serve --model base` and the default
 262,144-token setting. Run `.venv/bin/python -m tools.bench_context` in another
 terminal, then stop the service.
 
-For the longer DeepSeek prompts, set `max_context: 1048576` in `mantic.yaml`,
-leave `context_pool` and `dynamic_pool` at their defaults, and restart `./mantic serve`.
-Run this command in the second terminal.
+For the longer prompts, set `max_context: 1048576` in `mantic.yaml` and restart
+the 1017 service. Run this command in the second terminal.
 
 ```bash
 .venv/bin/python -m tools.bench_context --lengths 262144 524288 786432 1048312
 ```
 
-The larger window reserves more GPU memory at startup, which can affect decode
-speed. The final prompt plus 256 output tokens and eight reserved tokens fills
+The allocation policy has changed since those measurements. The final prompt plus 256 output tokens and eight reserved tokens fills
 the entire 1,048,576-token window.
 
 The [benchmark](../tools/bench_context.py) warms the model with 512 prompt tokens,

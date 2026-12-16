@@ -31,6 +31,10 @@ FAKE_ENGINE = r"""#!/usr/bin/env python3
 import os, queue, sys, threading, time
 mode = os.environ.get("FAKE_MODE", "")
 log = open(os.environ["FAKE_LOG"], "a")
+if mode == "delay-ready":
+    log.write("LOADING\n"); log.flush()
+    while not os.path.exists(os.environ["FAKE_LOG"] + ".ready"):
+        time.sleep(0.01)
 if mode == "no-ready":
     time.sleep(30)
     sys.exit(0)
@@ -53,6 +57,9 @@ while True:
         print("NOTE conversation kept", flush=True)
         sys.exit(0)
     if line.startswith("GEN"):
+        if mode == "expert-error":
+            print("ERR engine restart required: expert read failed, cache invalid", flush=True)
+            continue
         n = int(line.split()[1])
         if mode == "prefill-phases":
             print("PREFILL_PHASE pool_lend", flush=True)
@@ -136,6 +143,51 @@ class FakeEngineTests(unittest.TestCase):
         legacy.prefill_phase = "pool_return"
         self.assertEqual(list(legacy.generate([1, 2], 1, {}, threading.Event())), [100])
         self.assertIsNone(legacy.prefill_phase)
+
+    def test_restart_keeps_old_context_and_binds_stop_to_old_child(self):
+        from concurrent.futures import ThreadPoolExecutor
+        e = self.engine()
+        e.image_dir = self.tmp
+        old = e.generate([1], 200, {}, threading.Event())
+        self.assertEqual(next(old), 100)
+        e.spawn[-1]["FAKE_MODE"] = "delay-ready"
+        with ThreadPoolExecutor(1) as pool:
+            restart = pool.submit(e.restart)
+            try:
+                deadline = time.monotonic() + 5
+                while "LOADING" not in self.lines() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIn("LOADING", self.lines())
+                self.assertFalse(e.alive())
+                self.assertEqual(e.max_context, 4096)
+            finally:
+                Path(str(self.log) + ".ready").touch()
+            restart.result(5)
+        self.assertTrue(e.alive())
+        self.assertEqual(e.image_dir, self.tmp)
+        old.close()
+        self.assertEqual(list(e.generate([1], 2, {}, threading.Event())), [100, 101])
+        self.assertNotIn("STOP", self.lines()[self.lines().index("LOADING"):])
+
+    def test_failed_restart_keeps_dead_child_until_retry(self):
+        engine = self.engine()
+        previous = engine.proc
+        engine.spawn[-1].update(FAKE_MODE="no-ready")
+        with mock.patch.dict(os.environ, MANTIC_ENGINE_START_S="0.2"):
+            with self.assertRaisesRegex(RuntimeError, "did not become ready"):
+                engine.restart()
+        self.assertIs(engine.proc, previous)
+        self.assertFalse(engine.alive())
+        self.assertEqual(engine.max_context, 4096)
+        engine.spawn[-1].update(FAKE_MODE="")
+        engine.restart()
+        self.assertEqual(list(engine.generate([1], 1, {}, threading.Event())), [100])
+
+    def test_expert_cache_failure_ends_child(self):
+        e = self.engine("expert-error")
+        with self.assertRaisesRegex(S.EngineDied, "expert read"):
+            list(e.generate([1], 1, {}, threading.Event()))
+        self.assertFalse(e.alive())
 
     def test_restart_asks_quit_first(self):
         e = self.engine()

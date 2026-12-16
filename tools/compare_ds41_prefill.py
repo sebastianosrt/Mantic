@@ -203,8 +203,14 @@ def load_run(folder, inputs, *, minimum_repetitions=5, output_tokens=512):
             number(row[key], key, positive=True)
         if row["ttft_s"] > row["wall_s"]:
             raise ValueError("TTFT exceeds total request time")
+        # Legacy reports timed all outputs. New reports start at the first token.
+        intervals = count
+        if "decoded_intervals" in row:
+            intervals = integer(row["decoded_intervals"], "decode intervals")
+            if intervals != count - 1:
+                raise ValueError("inconsistent decode interval accounting")
         for key, expected in (("prefill_tps", 1000 * prompt / row["prefill_ms"]),
-                              ("decode_tps", 1000 * count / row["decode_ms"])):
+                              ("decode_tps", 1000 * intervals / row["decode_ms"])):
             if not math.isclose(row[key], expected, rel_tol=1e-9, abs_tol=1e-9):
                 raise ValueError("inconsistent " + key + " accounting")
         accepted = integer(row["drafts_accepted"], "accepted drafts")

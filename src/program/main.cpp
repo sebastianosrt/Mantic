@@ -38,6 +38,7 @@
 #include "program/session_choice.hpp"
 #include "program/image_rows.hpp"
 #include "program/token_list.hpp"
+#include "program/score_reference.hpp"
 #include "program/context_budget.hpp"
 #include "program/request_profile.hpp"
 #include "spec/draft_policy.hpp"
@@ -93,6 +94,7 @@ struct Options {
     int64_t max_new = 16;
     int64_t max_context = 4096;
     int64_t context_pool = 0;   // --context-pool: the positions reserved for the resident sequences (0: max_context)
+    bool dynamic_kv = false;    // --dynamic-kv: grow KV and size prompt masks on demand
     bool dynamic_pool = false;  // --dynamic-pool: nothing reserved - a conversation takes memory as it grows
     bool greedy = true;
     uint64_t seed = 0;
@@ -124,6 +126,7 @@ void usage() {
                          "  --max-context N      token capacity (production: 262144)\n"
                          "  --context-pool N     tokens the resident conversations hold together, their memory reserved\n"
                          "                       at the load (default: --max-context)\n"
+                         "  --dynamic-kv         map prompt rows and size candidate masks on demand\n"
                          "  --dynamic-pool       reserve nothing: a conversation takes memory from the expert pool as it\n"
                          "                       grows and gives it back; each may reach --max-context (--context-pool\n"
                          "                       is not used)\n"
@@ -237,6 +240,19 @@ void start_serve_watchdog(int default_s) {
 // DeepSeek V4's answers (fixed files echo their source): ~1.7 tokens a step at k = 3, n = 3 (offline).
 struct NgramDrafter {
     explicit NgramDrafter(int n) : n_(n) {}
+    void seed(const std::vector<int32_t>& prompt) {
+        // Appends need no rehash of a cached prefix. Branches rebuild rather
+        // than allowing a stale suffix to participate in the lookup.
+        if (h_.size() > prompt.size() || !std::equal(h_.begin(), h_.end(), prompt.begin())) {
+            h_.clear();
+            last_.clear();
+        }
+        if (h_.capacity() < prompt.size()) {
+            h_.reserve(prompt.size() + 256);
+            last_.reserve(prompt.size() + 256);
+        }
+        for (size_t i = h_.size(); i < prompt.size(); ++i) push(prompt[i]);
+    }
     void push(int32_t t) {
         h_.push_back(t);
         // the n-gram that ended one token ago becomes findable (the newest one is the suffix being matched)
@@ -696,7 +712,7 @@ static int ds41_generate(const Options& o) {
         set_env("MANTIC_ABL", o.uncensor.c_str());
     }
     // the layer split across the visible GPUs: MANTIC_SPLIT, else --layer-split (auto | K1,K2,..)
-    model.set_context_pool(o.context_pool, o.dynamic_pool);
+    model.set_context_pool(o.context_pool, o.dynamic_pool, o.dynamic_kv);
     if (!model.load_pack_env(o.pack, o.max_context, err, o.layer_split)) {
         std::fprintf(stderr, "maya generate: %s\n", err.c_str());
         return 1;
@@ -715,7 +731,7 @@ static int ds41_generate(const Options& o) {
                     // slots - and the settings that change the run: deferral, a mirror, a helper)
                     " lane=%s drafter=%s expert_mib=%.3f defer=%d mirror=%d helper=%d"
                     // (+ the conversations it keeps at once and the positions they may hold together: the server's /slots)
-                    " sessions=%d context_pool=%lld dynamic_pool=%d"
+                    " sessions=%d context_pool=%lld dynamic_pool=%d dynamic_kv=%d"
                     // (+ whether it reads pictures: the pack's image router bias is loaded - serve/vision.py)
                     " images=%d\n",
                     (long long)o.max_context, model.kv_int8() ? "int8" : "fp16", (long long)st.pool_slots,
@@ -725,7 +741,7 @@ static int ds41_generate(const Options& o) {
                     model.pcie_share(), model.abl_loaded() ? 1 : 0, model.lane_kind(), model.drafter_kind(),
                     st.pool_slots > 0 ? st.pool_gb * 1024.0 / (double)st.pool_slots : 0.0,
                     model.defer_on() ? 1 : 0, model.mirror_configured() ? 1 : 0, model.helper_configured() ? 1 : 0,
-                    model.seq_count(), (long long) model.context_pool(), model.dynamic_pool() ? 1 : 0,
+                    model.seq_count(), (long long) model.context_pool(), model.dynamic_pool() ? 1 : 0, model.dynamic_kv() ? 1 : 0,
                     model.image_bias() ? 1 : 0);
     }
 
@@ -778,8 +794,9 @@ static int ds41_generate(const Options& o) {
             std::string l, buf;
             char chunk[4096];
             auto getline_fd = [&](std::string& out) -> bool {
+                size_t scanned = 0;
                 for (;;) {
-                    const size_t nlpos = buf.find('\n');
+                    const size_t nlpos = buf.find('\n', scanned);
                     if (nlpos != std::string::npos) {
                         out.assign(buf, 0, nlpos);
                         buf.erase(0, nlpos + 1);
@@ -793,6 +810,7 @@ static int ds41_generate(const Options& o) {
                         buf.clear();
                         return true;
                     }
+                    scanned = buf.size();
                     buf.append(chunk, (size_t) n);
                 }
             };
@@ -822,7 +840,7 @@ static int ds41_generate(const Options& o) {
                     const std::string rid = rid_of(l);
                     if (!rid.empty()) stop_flags[rid] = std::make_shared<std::atomic<bool>>(false);
                 }
-                in_lines.emplace_back(l, stop_seq.load(std::memory_order_relaxed));
+                in_lines.emplace_back(std::move(l), stop_seq.load(std::memory_order_relaxed));
                 in_cv.notify_one();
             }
             std::lock_guard<std::mutex> lk(in_mu);
@@ -847,6 +865,7 @@ static int ds41_generate(const Options& o) {
     // continue a conversation (an agent's side request, a second client) therefore costs that conversation nothing.
     using Model = mantic::core::Ds41Model;
     struct Session {
+        std::unique_ptr<NgramDrafter> drafter;
         int id = 0;                          // its resident sequence
         std::vector<int32_t> snap_tokens;    // the prompt prefix the saved state belongs to (conversation reuse)
         std::array<std::vector<int32_t>, Model::kPrefixCheckpoints> prefix_tokens;
@@ -1005,6 +1024,7 @@ static int ds41_generate(const Options& o) {
         std::vector<std::string> img_files;
         double pcie = -1.0;                  // setup's calibration: this request's CPU lane (as the engine started)
         int threads = 0;
+        double spec_min_p = -1.0;
         uint64_t stop_epoch = 0;             // the bare STOPs read before its GEN line
         std::shared_ptr<std::atomic<bool>> stop;
     };
@@ -1014,7 +1034,21 @@ static int ds41_generate(const Options& o) {
     // draft is not - but a repeat's drafts, which cost no call, ride in the request's share of the columns left.
     // (Measured on 60K agent conversations, tokens a second of all of them - 2 requests: 82 this way, 79 taking turns
     // with their own drafts, 69 in shared windows without any draft; 4 requests: 86, 79 and 84.)
+    // Counts belong to the worker holding the baton. A joint window's
+    // counters are shared by column, with integer remainders counted once.
+    using Stats = Model::FastStats;
+    const auto account = [](Stats& dst, const Stats& begin, const Stats& end, int offset = 0, int n = 1, int total = 1) {
+        for (auto field : {&Stats::hits, &Stats::misses, &Stats::miss_layers, &Stats::ram_hits, &Stats::disk_reads,
+                           &Stats::promotions, &Stats::cpu_experts, &Stats::mirror_b0, &Stats::mirror_b1}) {
+            const uint64_t delta = end.*field - begin.*field;
+            dst.*field += delta * (offset + n) / total - delta * offset / total;
+        }
+        for (auto field : {&Stats::cpu_ms, &Stats::disk_ms, &Stats::miss_ms})
+            dst.*field += (end.*field - begin.*field) * n / total;
+    };
     struct JointStep {
+        Stats work;
+        bool greedy = false;
         int seq = 0;
         std::vector<int32_t> win;            // its token, then its drafts
         bool ok = true;
@@ -1050,10 +1084,15 @@ static int ds41_generate(const Options& o) {
             for (JointStep* js : in) groups.push_back(Model::JointGroup{js->seq, js->win.data(), (int) js->win.size()});
             std::string why;
             int failed = -1;
-            if (model.verify_joint(groups.data(), (int) groups.size(), why, &failed)) {
+            const auto before = model.fast_stats(false);
+            const bool greedy = std::any_of(in.begin(), in.end(), [](const JointStep* js) { return js->greedy; });
+            const auto output = greedy ? Model::VerifyOutput::logits_and_argmax : Model::VerifyOutput::logits;
+            if (model.verify_joint(groups.data(), (int) groups.size(), why, &failed, output)) {
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                const auto after = model.fast_stats(false);
                 int c = 0;
                 for (JointStep* js : in) {
+                    account(js->work, before, after, c, (int) js->win.size(), (int) cols);
                     js->col0 = c;
                     c += (int) js->win.size();
                     js->ms = ms;
@@ -1108,6 +1147,7 @@ static int ds41_generate(const Options& o) {
         // Validate before touching cancellation, forced tokens, or saved state.
         // The serve parser also checks before it changes per-request lane/image state.
         if (!check_request_budget(R.rid, ids.size(), max_new)) return 1;
+        const auto output = R.sp.greedy ? Model::VerifyOutput::logits_and_argmax : Model::VerifyOutput::logits;
         mantic::kernels::SamplerParams sp = R.sp;   // per request (the server sends sampling keys per GEN)
         bool in_think = req_think_budget > 0 && req_think_end >= 0;
         // THE PICTURES (GEN key img=): their rows stand in for the prompt's negative ids, which nothing else takes
@@ -1190,30 +1230,32 @@ static int ds41_generate(const Options& o) {
                 turns.signal();   // (the next in line looks again)
             }
         } reserved{admission, turns, w};
-        for (bool told = false;;) {
-            const uint64_t seen = turns.changes();
-            if (admission.may_start(w)) break;
-            if (request_stopped()) {
-                say("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0 0\n", prompt.size());
-                return 0;
+        const bool tuning = R.pcie >= 0.0 || R.threads > 0;
+        const auto await_admission = [&]() -> int {
+            for (bool told = false;;) {
+                const uint64_t seen = turns.changes();
+                if (request_stopped()) {
+                    say("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0 0\n", prompt.size());
+                    return 0;
+                }
+                if (admission.may_start(w, tuning)) return -1;
+                if (!told) {
+                    told = true;
+                    std::fprintf(stderr, "glm cache: a request of %zu tokens (up to %lld more) waits for room in the context "
+                                         "pool: the requests in flight reserve %lld of %lld positions, %d ahead of it in line\n",
+                                 prompt.size(), (long long) max_new, (long long) admission.reserved(),
+                                 (long long) admission.pool(), admission.waiting() - 1);
+                    if (o.serve)
+                        say("NOTE a request waits for room in the context pool (%lld of %lld positions are reserved by the "
+                            "requests in flight)\n", (long long) admission.reserved(), (long long) admission.pool());
+                }
+                if (!turns.wait_change(w, seen)) {   // (alone and no room: a request within max_context always fits)
+                    say("ERR the context pool (%lld positions) has no room for this request\n", (long long) admission.pool());
+                    return 1;
+                }
             }
-            if (!told) {
-                told = true;
-                std::fprintf(stderr, "glm cache: a request of %zu tokens (up to %lld more) waits for room in the context "
-                                     "pool: the requests in flight reserve %lld of %lld positions, %d ahead of it in line\n",
-                             prompt.size(), (long long) max_new, (long long) admission.reserved(),
-                             (long long) admission.pool(), admission.waiting() - 1);
-                if (o.serve)
-                    say("NOTE a request waits for room in the context pool (%lld of %lld positions are reserved by the "
-                        "requests in flight)\n", (long long) admission.reserved(), (long long) admission.pool());
-            }
-            if (!turns.wait_change(w, seen)) {   // (alone and no room: a request within max_context always fits)
-                say("ERR the context pool (%lld positions) has no room for this request\n", (long long) admission.pool());
-                return 1;
-            }
-        }
-        admission.start(w);
-        turns.signal();   // (the next in line may fit beside this one)
+        };
+        if (int rc = await_admission(); rc >= 0) return rc;
         const bool no_reuse = getenv("MANTIC_NO_REUSE") != nullptr;
         // THE SESSION.  What of this prompt a conversation lets the model skip: all of the conversation when the
         // prompt extends it, else its longest checkpoint the prompt extends far enough (the conditions of the
@@ -1331,7 +1373,15 @@ static int ds41_generate(const Options& o) {
                 say("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0 0\n", prompt.size());
                 return 0;
             }
-            if (turns.wait_change(w, seen_sessions)) continue;
+            if (std::none_of(sessions.begin(), sessions.begin() + n_sessions,
+                             [](const Session& seat) { return !seat.dead; })) {
+                say("ERR no usable resident session\n");
+                return 1;
+            }
+            if (turns.wait_change(w, seen_sessions)) {
+                if (int rc = await_admission(); rc >= 0) return rc;
+                continue;
+            }
             say("ERR no session is free for this request\n");
             return 1;
         }
@@ -1391,6 +1441,23 @@ static int ds41_generate(const Options& o) {
         }
         break;
         }
+        // Until a usable seat is acquired, stay at the front of the FIFO
+        // without reserving any positions that the running requests need.
+        admission.start(w, tuning);
+        turns.signal();
+        struct LaneOverride {
+            Model& model;
+            bool active;
+            ~LaneOverride() {
+                if (!active) return;
+                model.set_pcie_share(-1.0);
+                model.set_cpu_lane_threads(0);
+            }
+        } lane{model, tuning};
+        if (tuning) {
+            model.set_pcie_share(R.pcie <= 1.0 ? R.pcie : -1.0);
+            model.set_cpu_lane_threads(R.threads);
+        }
         Session& S = *chosen;
         S.busy = true;
         S.last_used = ++use_clock;
@@ -1440,7 +1507,10 @@ static int ds41_generate(const Options& o) {
         // in.  (No room: the read says so itself.)
         if (model.fast()) {
             std::string room_err;
-            model.seq_ensure(std::min<int64_t>((int64_t) prompt.size() + 1, o.max_context), room_err);
+            if (!model.seq_ensure(std::min<int64_t>((int64_t) prompt.size() + 1, o.max_context), room_err)) {
+                say("ERR %s\n", room_err.c_str());
+                return 1;
+            }
         }
         // CONVERSATION REUSE (the fast path): the session's state, saved just before its last prompt's last token, is
         // restored when this prompt extends it - a chat's next turn reads only what is new
@@ -1498,6 +1568,7 @@ static int ds41_generate(const Options& o) {
             model.seq_drop(S.id, std::min<int64_t>((int64_t) prompt.size() + 1, o.max_context));
         } else {
             model.prefix_snapshots_prune((int64_t) reuse);
+            if (model.dynamic_kv()) model.seq_trim(S.id, (int64_t) prompt.size() + 1);
             for (size_t slot = 0; slot < prefix_tokens.size(); ++slot)
                 if (model.prefix_snapshot(slot).position < 0) prefix_tokens[slot].clear();
         }
@@ -1646,7 +1717,10 @@ static int ds41_generate(const Options& o) {
                 if (protected_slot < prefix_tokens.size() && model.prefix_snapshot_restore(protected_slot)) {
                     for (size_t j = 0; j < prefix_tokens.size(); ++j)
                         if (model.prefix_snapshot(j).position < 0) prefix_tokens[j].clear();
-                } else reset_model();
+                } else {
+                    reset_model();
+                    model.seq_drop(S.id);
+                }
                 finish = "cancel";
                 i_first = prompt.size();
             } else if (!err.empty()) {
@@ -1687,10 +1761,10 @@ static int ds41_generate(const Options& o) {
                 if (dump || scoring) model.set_host_logits(true);
                 if (window_prompt && part.size() >= 2 && i + chunk < prompt.size()) {
                     const int64_t kept = model.position() + (int64_t) part.size();
-                    ok = model.verify(part, err);
+                    ok = model.verify(part, err, Model::VerifyOutput::state_only);
                     if (ok) model.spec_rewind(kept);   // (every column stays; DSpark's context takes them)
                 } else {
-                    ok = model.forward(part, lg, err);
+                    ok = model.forward(part, lg, err, sp.greedy && i + chunk == prompt.size());
                 }
                 if (dump || scoring) model.set_host_logits(false);
                 if (dump) {
@@ -1743,7 +1817,21 @@ static int ds41_generate(const Options& o) {
         }
         if (request_stopped()) finish = "cancel";
         const auto t1 = std::chrono::steady_clock::now();
-        const auto st1 = model.fast_stats();
+        Stats work{}, baseline = model.fast_stats(false);
+        const auto pause_stats = [&] { account(work, baseline, model.fast_stats(false)); };
+        const auto resume_stats = [&] { baseline = model.fast_stats(false); };
+        const auto request_stats = [&] {
+            auto totals = work;
+            const auto current = model.fast_stats();
+            account(totals, baseline, current);
+            totals.pool_used = current.pool_used;
+            totals.pool_slots = current.pool_slots;
+            totals.ram_used = current.ram_used;
+            totals.ram_slots = current.ram_slots;
+            totals.ram_gb = current.ram_gb;
+            totals.pool_gb = current.pool_gb;
+            return totals;
+        };
         // STAT's window (Abyss Terminal): the last 8 STAT snapshots = the last ~64 tokens, so a long answer's live
         // numbers follow the present instead of the request's mean; spec_rounds: the drafter's verify steps
         struct StatSnap { double n, el; mantic::core::Ds41Model::FastStats st; };
@@ -1799,7 +1887,15 @@ static int ds41_generate(const Options& o) {
             }
             return 0;
         };
+        double waited_ms = 0.0, first_wait = 0.0, last_wait = 0.0;
+        std::chrono::steady_clock::time_point first_token, last_token;
         const auto on_token = [&](int tok) -> bool {
+            last_token = std::chrono::steady_clock::now();
+            last_wait = waited_ms;
+            if (produced == 0) {
+                first_token = last_token;
+                first_wait = last_wait;
+            }
             say("T %d\n", tok);
             ++produced;
             if (cache_generated) generated_prefix.push_back(tok);
@@ -1866,12 +1962,12 @@ static int ds41_generate(const Options& o) {
             }
             // live expert-tier counters for the server's Monitor (serve/server.py parses STAT lines), every 8 tokens
             if (o.serve && model.fast() && produced % 8 == 0) {
-                const auto sn = model.fast_stats();
-                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-                const double n = (double) produced;
-                const uint64_t h = sn.hits - st1.hits, m = sn.misses - st1.misses;
+                const auto sn = request_stats();
+                const double el = std::chrono::duration<double>(last_token - first_token).count();
+                const double n = (double) (produced - 1);
+                const uint64_t h = sn.hits, m = sn.misses;
                 // the window: against the snapshot ~64 tokens back (the request's start until there are 8)
-                const StatSnap& w0 = stat_ring.empty() ? StatSnap{0.0, 0.0, st1} : stat_ring.front();
+                const StatSnap& w0 = stat_ring.empty() ? StatSnap{0.0, 0.0, {}} : stat_ring.front();
                 const double wn = std::max(1.0, n - w0.n), wel = std::max(1e-9, el - w0.el);
                 say("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=%.3f "
                             "vram_used=%lld vram_slots=%lld ram_used=%lld ram_slots=%lld ram_gb=%.1f vram_gb=%.1f"
@@ -1881,15 +1977,15 @@ static int ds41_generate(const Options& o) {
                             " mirror_mb0=%.1f mirror_mb1=%.1f w_ms_tok=%.2f w_disk_ms=%.3f w_lane_ms=%.3f"
                             " spec_acc=%llu spec_offered=%llu spec_rounds=%llu\n",
                             n / std::max(1e-9, el), 1000.0 * el / n, (double) h / (double) std::max<uint64_t>(1, h + m),
-                            (double) (sn.ram_hits - st1.ram_hits) / n, (double) (sn.disk_reads - st1.disk_reads) / n,
-                            (double) (sn.promotions - st1.promotions) / n, (long long) sn.pool_used,
+                            (double) (sn.ram_hits) / n, (double) (sn.disk_reads) / n,
+                            (double) (sn.promotions) / n, (long long) sn.pool_used,
                             (long long) sn.pool_slots, (long long) sn.ram_used, (long long) sn.ram_slots, sn.ram_gb,
                             sn.pool_gb,
-                            (sn.disk_ms - st1.disk_ms) / n, (double) (sn.miss_layers - st1.miss_layers) / n,
-                            (sn.miss_ms - st1.miss_ms) / n, (double) (sn.cpu_experts - st1.cpu_experts) / n,
-                            (sn.cpu_ms - st1.cpu_ms) / n,
-                            (double) (sn.mirror_b0 - st1.mirror_b0) / 1048576.0,
-                            (double) (sn.mirror_b1 - st1.mirror_b1) / 1048576.0,
+                            (sn.disk_ms) / n, (double) (sn.miss_layers) / n,
+                            (sn.miss_ms) / n, (double) (sn.cpu_experts) / n,
+                            (sn.cpu_ms) / n,
+                            (double) (sn.mirror_b0) / 1048576.0,
+                            (double) (sn.mirror_b1) / 1048576.0,
                             1000.0 * wel / wn, (sn.disk_ms - w0.st.disk_ms) / wn, (sn.cpu_ms - w0.st.cpu_ms) / wn,
                             (unsigned long long) req_spec_hits, (unsigned long long) req_spec_steps,
                             (unsigned long long) spec_rounds);
@@ -1920,10 +2016,11 @@ static int ds41_generate(const Options& o) {
         // (the time this request's decode spends waiting for the others - their steps while they take turns, a
         //  prompt another request reads: it is not this answer's decode time. A 1-token answer that waited 14 s for
         //  another request's prompt was reported as 13,887 ms a token.)
-        double waited_ms = 0.0;
         const auto my_turn = [&] {
             const auto t = std::chrono::steady_clock::now();
+            pause_stats();
             turns.pause(w);
+            resume_stats();
             waited_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
             resume();
         };
@@ -1985,7 +2082,9 @@ static int ds41_generate(const Options& o) {
                 }
                 if (company) turns.decoding(w, false);
                 slept = true;
+                pause_stats();
                 const bool waited = turns.wait_change(w, seen);
+                resume_stats();
                 resume();
                 if (!waited) {   // (alone in flight: nothing will change)
                     ok = !out_of_room(true, "the context pool has no room for the next step");
@@ -2059,8 +2158,9 @@ static int ds41_generate(const Options& o) {
                 hint.last_prob = si != nullptr && si[2] >= 0.0f ? (double) si[0] : -1.0;
                 hint.last_kept = kept_drafts;
             };
-            NgramDrafter dr(spec_min);
-            for (const int64_t t : prompt) dr.push((int32_t) t);
+            if (!S.drafter) S.drafter = std::make_unique<NgramDrafter>(spec_min);
+            NgramDrafter& dr = *S.drafter;
+            if (max_new > 1 && d_ngram) dr.seed(prompt);
             std::vector<int32_t> ng, came;   // the repeat's proposal; the tokens the step produced after tok
             double ng_pp[5] = {0.8, 0.8, 0.8, 0.8, 0.8};   // the repeats' drafts: the share right at each position
                                                             // (running means, the positions before right)
@@ -2207,7 +2307,7 @@ static int ds41_generate(const Options& o) {
                     break;
                 }
                 if (!on_token(tok)) break;
-                dr.push(tok);
+                if (d_ngram) dr.push(tok);
                 if (!room_ahead(model.position(), joint_able)) break;
                 // THE OTHER REQUESTS.  With company this token is a column of a window that carries the other
                 // requests' tokens too (below: no drafter call, a repeat's drafts in this request's share of the
@@ -2282,6 +2382,11 @@ static int ds41_generate(const Options& o) {
                         for(int i=0;i<room;++i)a[i]=measured_policy.probability(p0,c[i]);
                         k=measured_policy.width(p0,a,room,k,draft_ms);
                     }
+                    if (R.spec_min_p >= 0.0) {
+                        int allowed = 0;
+                        while (allowed < k && c[allowed] >= R.spec_min_p) ++allowed;
+                        k = allowed;
+                    }
                     ms_dr += draft_ms;
                 } else if (!rep && room > 0 && model.dspark_ready()) ++n_draft_bypassed;
                 // the drafter's drafts against what the step produced: a draft reached (the ones before kept) and
@@ -2301,7 +2406,7 @@ static int ds41_generate(const Options& o) {
                 if (k == 0 && !joint) {
                     ++n_one;
                     model.dspark_upload();
-                    if (!model.forward({(int32_t) tok}, lg, err)) {
+                    if (!model.forward({(int32_t) tok}, lg, err, sp.greedy)) {
                         if (out_of_room(model.seq_full(), err)) break;
                         say("ERR %s\n", err.c_str());
                         return 1;
@@ -2337,8 +2442,12 @@ static int ds41_generate(const Options& o) {
                     // this one reads its rows back in its own turn - its sequence bound again
                     JointStep js;
                     js.seq = S.id;
+                    js.greedy = sp.greedy;
                     js.win = win;
+                    pause_stats();
                     turns.step(w, &js, run_joint);
+                    resume_stats();
+                    account(work, Stats{}, js.work);
                     // (the hand-over's wait beyond the shared window's own time: the others' turns, a prompt read)
                     waited_ms += std::max(0.0, ms_since(tw) - js.ms);
                     resume();
@@ -2353,7 +2462,7 @@ static int ds41_generate(const Options& o) {
                     verify_ms = js.ms;
                     ++n_joint;
                 } else {
-                    if (!model.verify(win, err)) {
+                    if (!model.verify(win, err, output)) {
                         if (out_of_room(model.seq_full(), err)) break;
                         say("ERR %s\n", err.c_str());
                         return 1;
@@ -2383,7 +2492,7 @@ static int ds41_generate(const Options& o) {
                 bool stopped = false;
                 for (int i = 0; i <= k; ++i) {
                     const auto row_sample_start = std::chrono::steady_clock::now();
-                    int s2 = batch_sample ? sampled_window[(size_t) i] : model.verify_sample(i, sp, err);
+                    int s2 = batch_sample ? sampled_window[(size_t) i] : model.verify_sample(col0 + i, sp, err);
                     if(!batch_sample)sample_ms+=ms_since(row_sample_start);
                     if (s2 < 0) {
                         say("ERR %s\n", err.c_str());
@@ -2409,7 +2518,7 @@ static int ds41_generate(const Options& o) {
                         stopped = true;
                         break;
                     }
-                    dr.push(s2);
+                    if (d_ngram) dr.push(s2);
                     ++kept;
                 }
                 const auto tc = std::chrono::steady_clock::now();
@@ -2484,8 +2593,9 @@ static int ds41_generate(const Options& o) {
             // equal: accepted (emitted), else the sample is the next token and the window's tail is dropped.  The
             // samples are the token-at-a-time loop's (the same sampler on the same logits, forced tokens applied), so
             // the output follows the same distribution; only the time per token changes.
-            NgramDrafter dr(spec_min);
-            for (const int64_t t : prompt) dr.push((int32_t) t);
+            if (!S.drafter) S.drafter = std::make_unique<NgramDrafter>(spec_min);
+            NgramDrafter& dr = *S.drafter;
+            if (max_new > 1) dr.seed(prompt);
             int tok = model.sample_token(sp, err);
             if (tok < 0) {
                 say("ERR %s\n", err.c_str());
@@ -2535,7 +2645,7 @@ static int ds41_generate(const Options& o) {
                 const auto tw = std::chrono::steady_clock::now();
                 if (draft.empty()) {
                     ++n_one;
-                    if (!model.forward({(int32_t) tok}, lg, err)) {
+                    if (!model.forward({(int32_t) tok}, lg, err, sp.greedy)) {
                         if (out_of_room(model.seq_full(), err)) break;
                         say("ERR %s\n", err.c_str());
                         return 1;
@@ -2558,7 +2668,7 @@ static int ds41_generate(const Options& o) {
                 }
                 win.assign(1, (int32_t) tok);
                 win.insert(win.end(), draft.begin(), draft.end());
-                if (!model.verify(win, err)) {
+                if (!model.verify(win, err, output)) {
                     if (out_of_room(model.seq_full(), err)) break;
                     say("ERR %s\n", err.c_str());
                     return 1;
@@ -2630,7 +2740,7 @@ static int ds41_generate(const Options& o) {
                 if (!on_token(tok)) break;
                 if (!room_ahead(model.position(), false)) break;
                 my_turn();   // (the token's forward and the sample after it stay together)
-                if (!model.forward({(int32_t) tok}, lg, err)) {
+                if (!model.forward({(int32_t) tok}, lg, err, sp.greedy)) {
                     if (out_of_room(model.seq_full(), err)) break;
                     say("ERR %s\n", err.c_str());
                     return 1;
@@ -2658,12 +2768,12 @@ static int ds41_generate(const Options& o) {
                 } else snap_tokens.clear();
             }
         }
-        const auto t2 = std::chrono::steady_clock::now();
         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const double decode_ms = std::max(0.0, std::chrono::duration<double, std::milli>(t2 - t1).count() - waited_ms);
+        const double decode_ms = produced > 1 ? std::max(0.0,
+            std::chrono::duration<double, std::milli>(last_token - first_token).count() - (last_wait - first_wait)) : 0.0;
         // the decode phase's expert-tier counters (the fast path; zeros on the reference path)
-        const auto st2 = model.fast_stats();
-        const uint64_t d_hits = st2.hits - st1.hits, d_miss = st2.misses - st1.misses;
+        const auto st2 = request_stats();
+        const uint64_t d_hits = st2.hits, d_miss = st2.misses;
         say("DONE %lld %lld %.1f %.1f %s %llu %llu %zu %llu %llu %llu\n", (long long) produced,
                     (long long) prompt.size(), prompt_ms, decode_ms, finish,
                     (unsigned long long) req_spec_hits, (unsigned long long) req_spec_steps,
@@ -2683,18 +2793,18 @@ static int ds41_generate(const Options& o) {
             std::lock_guard<std::mutex> lk(in_mu);
             return !in_lines.empty() || in_eof;
         });
-        if (model.fast() && produced > 0) {
-            const double n = (double) produced;
+        if (model.fast() && produced > 1 && decode_ms > 0) {
+            const double n = (double) (produced - 1);
             std::fprintf(stderr,
                          "glm stat: decode %.2f ms/tok (%.2f tok/s) | vram hit %.2f%% | ram fetches %.2f/tok | "
                          "disk %.2f reads/tok in %.2f waits/tok, %.2f ms/tok | promotions %.2f/tok | cpu lane %.2f/tok "
                          "in %.2f ms/tok | prompt %.1f ms/tok | vram %lld/%lld ram %lld/%lld\n",
                          decode_ms / n, 1000.0 * n / decode_ms,
                          100.0 * (double) d_hits / (double) std::max<uint64_t>(1, d_hits + d_miss),
-                         (double) (st2.ram_hits - st1.ram_hits) / n, (double) (st2.disk_reads - st1.disk_reads) / n,
-                         (double) (st2.miss_layers - st1.miss_layers) / n, (st2.disk_ms - st1.disk_ms) / n,
-                         (double) (st2.promotions - st1.promotions) / n,
-                         (double) (st2.cpu_experts - st1.cpu_experts) / n, (st2.cpu_ms - st1.cpu_ms) / n,
+                         (double) (st2.ram_hits) / n, (double) (st2.disk_reads) / n,
+                         (double) (st2.miss_layers) / n, (st2.disk_ms) / n,
+                         (double) (st2.promotions) / n,
+                         (double) (st2.cpu_experts) / n, (st2.cpu_ms) / n,
                          prompt_ms / (double) std::max<size_t>(1, prompt.size()), (long long) st2.pool_used,
                          (long long) st2.pool_slots, (long long) st2.ram_used, (long long) st2.ram_slots);
             model.gap_report();
@@ -2740,6 +2850,10 @@ static int ds41_generate(const Options& o) {
             const char* dump = getenv("MANTIC_SCORE_DUMP");
             const char* ref = getenv("MANTIC_SCORE_REF");
             const char* tkf = getenv("MANTIC_SCORE_TOPK");
+            if (ref && *ref && tkf && *tkf) {
+                std::fprintf(stderr, "maya generate: select a single score reference format\n");
+                return 1;
+            }
             std::FILE* df = dump && dump[0] ? std::fopen(dump, "wb") : nullptr;
             std::FILE* rf = ref && ref[0] ? std::fopen(ref, "rb") : nullptr;
             std::FILE* tf = tkf && tkf[0] ? std::fopen(tkf, "rb") : nullptr;
@@ -2749,8 +2863,9 @@ static int ds41_generate(const Options& o) {
                 std::fprintf(stderr, "maya generate: cannot open the score dump/reference\n");
                 return 1;
             }
-            std::vector<int32_t> tid((size_t) std::max(tk, 1));
-            std::vector<float> tlp((size_t) std::max(tk, 1));
+            mantic::program::TopKReference compact((size_t) tk, (size_t) n_vocab);
+            const auto& tid = compact.ids;
+            const auto& tlp = compact.logp;
             model.set_host_logits(true);
             model.reset();
             std::vector<float> lg, ls((size_t) n_vocab), rl((size_t) n_vocab);
@@ -2787,7 +2902,7 @@ static int ds41_generate(const Options& o) {
                         w0 = i;
                         wn = std::min((size_t) vt, o.tokens.size() - 1 - i);
                         const std::vector<int32_t> win(o.tokens.begin() + (long) i, o.tokens.begin() + (long) (i + wn));
-                        if (!model.verify(win, err)) {
+                        if (!model.verify(win, err, Model::VerifyOutput::logits)) {
                             std::printf("ERR %s\n", err.c_str());
                             return 1;
                         }
@@ -2814,6 +2929,10 @@ static int ds41_generate(const Options& o) {
                 double se = 0.0;
                 for (size_t v = 0; v < (size_t) n_vocab; ++v) se += std::exp((double) lg[v] - mx);
                 const double lse = mx + std::log(se);
+                if (!std::isfinite(lse)) {
+                    std::fprintf(stderr, "maya generate: nonfinite logits at position %zu\n", n + 1);
+                    return 1;
+                }
                 for (size_t v = 0; v < (size_t) n_vocab; ++v) ls[v] = (float) (lg[v] - lse);
                 const size_t nx = (size_t) o.tokens[i + 1];
                 nll -= ls[nx];
@@ -2844,8 +2963,11 @@ static int ds41_generate(const Options& o) {
                     same += ra == am;
                     ++nref;
                 }
-                if (tf && std::fread(tid.data(), sizeof(int32_t), (size_t) tk, tf) == (size_t) tk &&
-                    std::fread(tlp.data(), sizeof(float), (size_t) tk, tf) == (size_t) tk) {
+                if (tf) {
+                    if (!compact.read(tf, n)) {
+                        std::fprintf(stderr, "maya generate: invalid or truncated top-k reference at position %zu\n", n);
+                        return 1;
+                    }
                     double k = 0.0, pr = 0.0, pt = 0.0;
                     for (int32_t j = 0; j < tk; ++j) {
                         const double p = std::exp((double) tlp[j]);
@@ -2861,7 +2983,8 @@ static int ds41_generate(const Options& o) {
                     ++nref;
                 }
             }
-            if (rf && (std::fgetc(rf) != EOF || std::ferror(rf))) {
+            std::FILE* reference = rf ? rf : tf;
+            if (reference && !mantic::program::reference_complete(reference, nref, n)) {
                 std::fprintf(stderr, "maya generate: score reference has extra data or a read error\n");
                 return 1;
             }
@@ -2937,9 +3060,6 @@ static int ds41_generate(const Options& o) {
                 // the watchdog watches from here until no request is left, whichever way they end
                 mantic::core::progress().busy.store(true);
                 mantic::core::progress_at("the request");
-                // the CPU lane for this request: what it names, else what the engine started with
-                model.set_pcie_share(R->pcie >= 0.0 && R->pcie <= 1.0 ? R->pcie : -1.0);
-                model.set_cpu_lane_threads(R->threads > 0 ? R->threads : 0);
                 run_request(*R, w);
                 turns.leave(w);
                 if (!R->rid.empty()) {
@@ -3133,7 +3253,7 @@ static int ds41_generate(const Options& o) {
             while (ss >> tok2) {
                 const size_t eq = tok2.find('=');
                 if (eq == std::string::npos) {
-                    ids = tok2; // the ids list is the last token on the line
+                    ids = std::move(tok2); // the ids list is the last token on the line
                     continue;
                 }
                 const std::string k = tok2.substr(0, eq), v = tok2.substr(eq + 1);
@@ -3148,6 +3268,7 @@ static int ds41_generate(const Options& o) {
                 else if (k == "seed") { rq.seed = (uint64_t) std::atoll(v.c_str()); }
                 else if (k == "think_budget") { R->think_budget = std::atoll(v.c_str()); }
                 else if (k == "think_end") { R->think_end = std::atoi(v.c_str()); }
+                else if (k == "spec_min_p") { R->spec_min_p = std::atof(v.c_str()); }
                 else if (k == "pcie_frac") { R->pcie = std::atof(v.c_str()); }
                 else if (k == "cpu_threads") { R->threads = std::atoi(v.c_str()); }
                 else if (k == "abl") { R->abl = abl_def && std::atoi(v.c_str()) != 0; }
@@ -3270,6 +3391,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
         else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
         else if (a == "--context-pool") o.context_pool = std::atoll(next("--context-pool"));
+        else if (a == "--dynamic-kv") o.dynamic_kv = true;
         else if (a == "--dynamic-pool") o.dynamic_pool = true;
         else if (a == "--greedy") o.greedy = true;
         else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }

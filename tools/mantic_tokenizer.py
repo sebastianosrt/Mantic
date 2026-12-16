@@ -15,7 +15,10 @@ emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 """
 from __future__ import annotations
 
+import collections
+import heapq
 import json
+import threading
 import pathlib
 import sys
 
@@ -168,6 +171,11 @@ class Tokenizer:
         # every spelling encode(..., parse_special=True) turns into one token: what a chat message's text must not
         # become (serve/frontend.py ShieldedPrompt sets them aside and encodes them with encode_plain)
         self.special_re = self._special_re
+        self._seg_cache = collections.OrderedDict()
+        self._seg_lock = threading.Lock()
+        self._seg_tokens = 0
+        self._onward = {"lock": threading.Lock(), "kept": {}}
+        self._literal_max = max(map(len, self.special_tokens), default=0)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -220,6 +228,11 @@ class Tokenizer:
         Applying merges in list order rather than rank order is the classic BPE bug: it produces a different
         segmentation and a plausible token count.
         """
+        if len(word) >= 64:
+            return self._bpe_long(word)
+        return self._bpe_simple(word)
+
+    def _bpe_simple(self, word: str) -> list[str]:
         parts = list(word)
         while len(parts) > 1:
             best, best_rank = None, None
@@ -231,6 +244,35 @@ class Tokenizer:
                 break
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
         return parts
+
+    def _bpe_long(self, word: str) -> list[str]:
+        """Keep live neighbours and order candidate pairs by rank, then leftmost position."""
+        parts = list(word)
+        n = len(parts)
+        prev, following = list(range(-1, n - 1)), list(range(1, n + 1))
+        pairs = []
+
+        def consider(i):
+            if i < 0 or following[i] == n:
+                return
+            j = following[i]
+            rank = self.ranks.get((parts[i], parts[j]))
+            if rank is not None:
+                heapq.heappush(pairs, (rank, i, j, parts[i], parts[j]))
+
+        for i in range(n - 1):
+            consider(i)
+        while pairs:
+            _, i, j, a, b = heapq.heappop(pairs)
+            if following[i] != j or parts[i] != a or parts[j] != b:
+                continue  # another merge already consumed or changed one of the two
+            parts[i], parts[j] = a + b, ""
+            following[i] = following[j]
+            if following[i] < n:
+                prev[following[i]] = i
+            consider(prev[i])
+            consider(i)
+        return [part for part in parts if part]
 
     def _encode_plain(self, text: str) -> list[int]:
         # a piece always encodes to the same ids, so they are remembered (a prompt repeats most of its words, and an
@@ -276,14 +318,7 @@ class Tokenizer:
         before had encoded: the messages under 2,048 characters, which were not kept then."""
         if len(text) < self.SEGMENT_MIN_CHARS:
             return self._encode_plain(text)
-        cache = self.__dict__.get("_seg_cache")
-        if cache is None:
-            import collections
-            import threading
-            cache = self.__dict__["_seg_cache"] = collections.OrderedDict()
-            self.__dict__["_seg_lock"] = threading.Lock()
-            self.__dict__["_seg_tokens"] = 0
-        lock = self.__dict__["_seg_lock"]
+        cache, lock = self._seg_cache, self._seg_lock
         with lock:
             hit = cache.get(text)
             if hit is not None:
@@ -364,13 +399,7 @@ class Tokenizer:
         across a literal).  The ids up to and including the last such literal are therefore the same; encoding goes
         on from the character after it."""
         import array
-        import threading
-        state = self.__dict__.get("_onward")
-        if state is None:
-            state = self.__dict__.setdefault("_onward", {"lock": threading.Lock(), "kept": {}})
-            if "_literal_max" not in self.__dict__:
-                self.__dict__["_literal_max"] = max((len(t) for t in self.special_tokens), default=0)
-        reach = self.__dict__["_literal_max"]
+        state, reach = self._onward, self._literal_max
         with state["lock"]:
             kept = list(state["kept"].get(id(pat), ()))
         best, best_k = None, -1

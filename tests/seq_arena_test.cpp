@@ -17,7 +17,8 @@ int64_t up(int64_t p) { return (std::max<int64_t>(p, 1) + SeqArena::kAlign - 1) 
 struct Model {
     SeqArena arena;
     std::vector<int64_t> used;   // the positions a sequence has written
-    Model(int64_t pool, int n, int64_t home = 0) : arena(pool, n, home), used((size_t) n, 0) {}
+    Model(int64_t pool, int n, int64_t home = 0, bool dynamic_kv = false)
+        : arena(pool, n, home, dynamic_kv), used((size_t) n, 0) {}
 
     void write(int seq, int64_t upto) {   // the sequence now holds positions [0, upto)
         assert(upto <= arena.usable(seq));
@@ -44,11 +45,11 @@ struct Model {
             if (j != i && used[(size_t) j] > 0 && arena.extent(j).cap > 0) sum += up(used[(size_t) j] + SeqArena::kGuard);
         return sum <= arena.pool();
     }
-    bool ensure(int i, int64_t need) {
+    bool ensure(int i, int64_t need, bool decode = false) {
         std::vector<SeqArena::Extent> before;
         for (int k = 0; k < arena.size(); ++k) before.push_back(arena.extent(k));
         const bool expect = room(i, need);
-        if (!arena.ensure(i, need, used.data())) {
+        if (!arena.ensure(i, need, used.data(), decode)) {
             assert(!expect);
             for (int k = 0; k < arena.size(); ++k)
                 assert(before[(size_t) k].base == arena.extent(k).base && before[(size_t) k].cap == arena.extent(k).cap);
@@ -121,10 +122,45 @@ int main() {
         assert(m.arena.trim(0, 0) && m.arena.extent(0).cap == 0);
         m.check();
     }
+    {   // The reserved pool and the elastic pool use the same dynamic extents.
+        for (const int64_t pool : {1024 * A, 4 * 1024 * A}) {
+            Model m(pool, 4, 1024 * A, true);
+            assert(m.ensure(0, 262145));
+            m.write(0, 262144);
+            assert(m.arena.held() == 257 * A);
+            assert(m.ensure(0, 262400, true));
+            assert(m.arena.held() == 257 * A);     // a 256-token answer needed no extra mapping
+            const auto first = m.arena.usable(0);
+            assert(m.ensure(0, first + 1, true));
+            assert(m.arena.held() == 257 * A + SeqArena::kDecodeStep);
+            assert(m.arena.trim(0, m.used[0]));
+            assert(m.arena.held() == 257 * A);
+            assert(m.ensure(0, 1048576 - SeqArena::kGuard, true));
+            assert(!m.ensure(0, 1048576 - SeqArena::kGuard + 1, true));
+            m.used[0] = 1021;
+            assert(m.arena.trim(0, 1021) && m.arena.held() == 2 * A);
+            m.used[0] = 1020;
+            assert(m.arena.trim(0, 1020) && m.arena.held() == A);
+            m.drop(0);
+            assert(m.arena.held() == 0);
+        }
+    }
+    {   // A pending speculative group crosses an alignment boundary. A second group can
+        // reclaim lookahead but must keep the first group's pending positions mapped.
+        SeqArena a(6 * A, 2, 6 * A, true);
+        int64_t used[2] = {0, 0};
+        assert(a.ensure(0, 1020, used));
+        used[0] = 1020;
+        assert(a.ensure(0, 1029, used, true));
+        used[0] = 1029;
+        assert(!a.ensure(1, 4 * A, used, true));
+        assert(a.ensure(1, 4 * A - SeqArena::kGuard, used, true));
+        assert(a.usable(0) >= 1029 && a.held() == a.pool());
+    }
     {   // random use: sequences grow, are dropped and come back; refused exactly when the positions in use say so
         std::mt19937_64 rng(1017);
-        for (const int64_t home : {(int64_t) 0, 96 * A}) {
-            Model m(256 * A, 4, home);
+        for (bool dynamic : {false, true}) for (const int64_t home : {(int64_t) 0, 96 * A}) {
+            Model m(256 * A, 4, home, dynamic);
             int full = 0, grown = 0;
             for (int step = 0; step < 20000; ++step) {
                 const int i = (int) (rng() % 4);
@@ -140,7 +176,7 @@ int main() {
                 }
                 const int64_t add = kind < 12 ? (int64_t) (rng() % 600) : (int64_t) (rng() % (40 * A));
                 const int64_t need = m.used[(size_t) i] + add + 1;
-                if (m.ensure(i, need)) {
+                if (m.ensure(i, need, kind < 12)) {
                     m.write(i, need);
                     ++grown;
                 } else {

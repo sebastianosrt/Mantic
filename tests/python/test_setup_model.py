@@ -221,6 +221,87 @@ class Calibrate(unittest.TestCase):
 
 
 class AddAFolder(unittest.TestCase):
+    def test_1214_companions_are_verified_against_the_bundle(self):
+        import hashlib
+        from mantic_config import DRAFT_1214, StalePack, verify_1214
+        with checkout() as (root, config, folder):
+            cfg = {'draft_dir': str(root)}
+            draft = root / DRAFT_1214
+            draft.write_bytes(b'drafter')
+            digest = hashlib.sha256(draft.read_bytes()).hexdigest()
+            checksums = root / 'SHA256SUMS'
+            checksums.write_text(f'{digest}  {draft.name}\n')
+            with self.assertRaises(StalePack):
+                verify_1214(cfg, [draft])
+            verify_1214(cfg, [draft], prepare=True)
+            verify_1214(cfg, [draft])
+            draft.write_bytes(b'changed')
+            with self.assertRaises(StalePack):
+                verify_1214(cfg, [draft])
+            with self.assertRaisesRegex(ValueError, 'content changed'):
+                verify_1214(cfg, [draft], prepare=True)
+            checksums.write_text('')
+            with self.assertRaisesRegex(ValueError, 'Missing SHA256SUMS entry'):
+                verify_1214(cfg, [draft], prepare=True)
+
+    def test_prune_preserves_existing_models_comments_and_settings(self):
+        with checkout() as (root, config, folder):
+            (root / 'empty').mkdir()
+            config.write_text("""# local configuration
+models:
+  absent: removed
+  ud: models/ud  # keep me
+  downloading: empty
+default_model: ud
+port: 8345
+""")
+            self.assertEqual(S.prune_missing_models(config), ['absent'])
+            self.assertIn('ud: models/ud  # keep me', config.read_text())
+            self.assertEqual(S.configured(config), dict(default_model='ud', port=8345,
+                             models={'ud': 'models/ud', 'downloading': 'empty'}))
+            self.assertEqual(load(config)['model'], 'ud')
+            self.assertEqual(load(config, model='base')['model'], 'base')
+            self.assertEqual(S.prune_missing_models(config), [])
+            for models in ['{gone: absent}', '\n  gone: absent']:
+                config.write_text(f'models: {models}\ndefault_model: gone\n')
+                self.assertEqual(S.prune_missing_models(config), ['gone'])
+                self.assertEqual(S.configured(config), dict(default_model='base', models={}))
+
+    def test_prune_ignores_access_errors(self):
+        with checkout() as (_, config, folder):
+            with patch.object(Path, 'lstat', side_effect=PermissionError):
+                self.assertEqual(S.prune_missing_models(config), [])
+            self.assertIn('ud', S.configured(config)['models'])
+
+    def test_1214_parent_separate_table_and_companions(self):
+        from mantic_config import PREFIX_1214, DRAFT_1214, PROJECTOR_1214, draft_path
+        with checkout() as (root, config, folder):
+            parent = root / 'new'
+            quant = parent / 'IQ2_XXS'
+            shards = fixture.shards(quant, 7, present=range(1, 8), prefix=PREFIX_1214)
+            last = shards[-1].read_bytes()
+            shards[-1].write_bytes(shards[2].read_bytes())
+            with self.assertRaisesRegex(ValueError, 'expected one Engram'):
+                S.inspect_folder(parent, root / 'models/base')
+            shards[2].write_bytes(last)
+            found = S.inspect_folder(parent, root / 'models/base')
+            self.assertEqual(found['folder'], quant)
+            self.assertEqual(found['engram'], shards[2])
+            self.assertEqual(found['shards'], shards[:2] + shards[3:])
+            self.assertEqual(found['quant'], '1214-IQ2_XXS')
+            S.register_model(config, 'new', quant)
+            S.write_key(config, 'mmproj_file', 'old.gguf', '')
+            cfg = load(config, model='new')
+            self.assertEqual(cfg['checkpoint'], '1214')
+            self.assertEqual(draft_path(cfg), parent / DRAFT_1214)
+            self.assertEqual(cfg['mmproj_file'], str(parent / PROJECTOR_1214))
+            shards[-1].unlink()
+            with self.assertRaisesRegex(ValueError, 'missing shard'):
+                S.inspect_folder(parent, root / 'models/base')
+            fixture.shards(parent / 'another')
+            with self.assertRaisesRegex(ValueError, 'Choose a quantization'):
+                S.inspect_folder(parent, root / 'models/base')
+
     def test_a_folder_of_shards_is_described(self):
         with checkout(with_pack=False) as (root, config, folder):
             found = S.inspect_folder(folder, root / 'models/base')

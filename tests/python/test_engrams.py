@@ -343,7 +343,7 @@ class Screen(unittest.TestCase):
             self.assertEqual(label.split(), ['q6', 'Q6_K', '0', 'GB', 'default'])
             self.assertEqual(about, str(root / 'tables'))               # where the tables are, nothing to warn of
             # the model's own row tells of the default Engram
-            self.assertEqual(T.state_text(T.model_rows(config)[3]), 'first run: pack and calibration')
+            self.assertEqual(T.state_text(next(row for row in T.model_rows(config) if row['name'] == 'ud')), 'first run: pack and calibration')
 
             def build(cmd):
                 if 'tools.prepare_assets' in cmd:
@@ -368,7 +368,7 @@ class Screen(unittest.TestCase):
             info = ui.did('serve')[0][1]
             self.assertEqual((info['model'], info['engram']), ('ud', 'Q6_K'))
             self.assertTrue((root / 'runtime/calibration/ud+q6.json').is_file())
-            self.assertEqual(asked[2][1][3], 'ready')                   # the next time: nothing to set up
+            self.assertEqual(asked[2][1][asked[2][0].index('ud')], 'ready')                   # the next time: nothing to set up
 
     def test_the_other_engram_is_picked_and_back_goes_back(self):
         with checkout(default='q6') as (root, config, folder, tables):
@@ -413,11 +413,14 @@ class Screen(unittest.TestCase):
 
     def test_a_model_without_its_folder_is_not_asked_for_an_engram(self):
         with checkout() as (root, config, folder, tables):
-            ui = ScriptedUI(['small', 'Back', 'Quit'])
+            folder.rename(root / 'moved')
+            ui = ScriptedUI(['Quit'])
             with patch.object(T, 'running_service', return_value=None):
                 self.assertEqual(T.flow(ui, config), 0)
-            self.assertEqual(len(ui.did('choose')), 2)
-            self.assertEqual(ui.did('ask')[0][0], 'small cannot be started: its folder is missing')
+            self.assertEqual(len(ui.did('choose')), 1)
+            self.assertNotIn('ud', ui.did('choose')[0][0])
+            self.assertEqual(ui.did('ask'), [])
+            self.assertIn('q6', yaml.safe_load(config.read_text())['engrams'])
 
     def test_the_card_names_the_engram(self):
         from cli.tui_look import serving_card

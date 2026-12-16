@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from mantic_config import ROOT, SHARD, load, model_files, pack_dir, validate_assets
+from mantic_config import ROOT, SHARD, draft_path, load, model_files, pack_dir, validate_assets, verify_1214
 from tools.ds41_overlay import build_overlay
 from tools.shard_manifest import write_manifest, write_source_hashes
 from tools.source_integrity import stamped_hash
@@ -34,6 +34,11 @@ def hashing(sources, every=2.0):
 
 def prepare(cfg):
     shards, engrams = model_files(cfg)
+    if cfg.get("checkpoint") == "1214":
+        sources = [*shards, *engrams, draft_path(cfg)]
+        if cfg.get("mmproj_file"):
+            sources.append(Path(cfg["mmproj_file"]))
+        verify_1214(cfg, sources, prepare=True, progress=hashing(sources))
     if any(not engram.is_file() or engram.is_symlink() for engram in engrams):
         raise ValueError('Engram must be a standalone regular file')
     pack = pack_dir(cfg, ablate=False)   # the pack as converted (--ablate's is built over it, below)
@@ -80,7 +85,7 @@ def main():
     parser.add_argument('--config')
     parser.add_argument('--ablate', action='store_true')
     which = parser.add_mutually_exclusive_group()
-    which.add_argument('--small', dest='model', action='store_const', const='small', default='base',
+    which.add_argument('--small', dest='model', action='store_const', const='small',
                        help='the IQ1_M checkpoint (small_dir)')
     which.add_argument('--coder', dest='model', action='store_const', const='coder',
                        help='the Coder checkpoint (coder_dir)')

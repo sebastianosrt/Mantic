@@ -106,10 +106,9 @@ struct VerifyBuf {
     float* hpart = nullptr;
     unsigned int* hcnt = nullptr;
     void* hq = nullptr;
-    float* score = nullptr;
     int* sel = nullptr;
     void* scr = nullptr;
-    size_t hpart_n = 0, hq_n = 0, score_n = 0;
+    size_t hpart_n = 0, hq_n = 0;
     bool pipe = false;                        // the per-column scratch slots allocated: the pipelined window possible
     bool pipe_now = true;                     // this window pipelined (verify's choice, MANTIC_DS4_SPEC_PIPE)
     // (the first part's) the kind kept on this machine, a width each (-1: still timing both): the kinds are close at
@@ -118,10 +117,8 @@ struct VerifyBuf {
     // ... the timed windows' ms of each kind, by width (windows of different widths are not comparable: DSpark's
     // vary 2..6 columns, and 3 + 3 of mixed widths once kept the batched window at 78 ms against 56)
     std::vector<double> ms_pipe[Ds41Model::kVerifyMax + 1], ms_batch[Ds41Model::kVerifyMax + 1];
-    cudaStream_t st[Ds41Model::kVerifyMax] = {};   // column t's stream (st[0]: the compute stream)
-    cudaEvent_t ev_attn[Ds41Model::kVerifyMax] = {}, ev_route[Ds41Model::kVerifyMax] = {},
-                ev_fin[Ds41Model::kVerifyMax] = {}, ev_start = nullptr;
     cudaEvent_t done = nullptr;
+    bool has_argmax = false;
     int T = 0;                                // the last window's size
     // column t's CPU-lane answer of the last layer, left to its next attention-side hc3 read (verify_moe, as fast_moe's
     // MANTIC_HC_CPU) - and the paced promotion copies, which go out after that read
@@ -156,6 +153,23 @@ struct VerifyBuf {
         int64_t p0 = 0;
     };
     std::vector<Run> runs;
+    std::array<uint8_t*, Ds41Model::kVerifyMax> plans{};
+
+    // md also holds borrowed pointers into FastState. Only plans and the
+    // extra scratch sets belong to this window, even on partial construction.
+    ~VerifyBuf() {
+        for (auto* p : plans) if (p) cudaFree(p);
+        for (int i = 1; i <= kScrSets; ++i) if (scr_set[i]) cudaFree(scr_set[i]);
+        void* device[] = {R, x, mixer, ffn, pre, post, comb, post_defer, xq, qr_raw, qr, kv_raw, iw, q, iq, qr_q,
+                          ckv[0], ckv[1], csc[0], csc[1], o, oa, oq, oaq, rlog, sh_g, sh_u, sh_out, sh_hq,
+                          head_x, logits, emb, head_xq, tok, route_turn, cols_d, ffn_chk, hpart, hcnt, hq,
+                          sel, scr, v41_pre, v41_score, v41_bscore, v41_bsel, v41_keep, v41_attn_part, v41_refine};
+        for (void* p : device) if (p) cudaFree(p);
+        void* pinned[] = {tok_h, tok_in_h, emb_h, hop_h};
+        for (void* p : pinned) if (p) cudaFreeHost(p);
+        if (ev_hop) cudaEventDestroy(ev_hop);
+        if (done) cudaEventDestroy(done);
+    }
 };
 }  // namespace
 
@@ -181,10 +195,16 @@ const Ds41Model* Ds41Model::verify_tail() const {
     return t;
 }
 
+void Ds41Model::verify_destroy() {
+    delete static_cast<VerifyBuf*>(vb_);
+    vb_ = nullptr;
+}
+
 bool Ds41Model::verify_alloc(std::string& err) {
     if (vb_ != nullptr) return true;
     const Ds41Geometry& g = g_;
-    auto* V = new VerifyBuf();
+    auto owner = std::make_unique<VerifyBuf>();
+    auto* V = owner.get();
     {
         const char* path = std::getenv("MANTIC_DS41_VERIFY_STATS");
         if (path && path[0]) V->detail_path = path;
@@ -220,13 +240,11 @@ bool Ds41Model::verify_alloc(std::string& err) {
     V->hpart_n = (size_t) (4 * E / 512) * 36 + 64;
     const int KS = std::max(8, g.n_exp_used);   // a column's route slots (8, or the top-k above it: qwen4exp 10)
     V->hq_n = (size_t) KS * g.n_ff_exp / 32 * kQ8;
-    V->score_n = (size_t) std::max<int64_t>(64, max_ctx_ / 4 + 64);
     ok = ok && cudaMalloc((void**) &V->hpart, V->hpart_n * TM * sizeof(float)) == cudaSuccess;
     ok = ok && cudaMalloc((void**) &V->hcnt, (size_t) 64 * TM) == cudaSuccess;
     ok = ok && cudaMalloc(&V->hq, V->hq_n * TM) == cudaSuccess;
-    ok = ok && cudaMalloc((void**) &V->score, V->score_n * TM * sizeof(float)) == cudaSuccess;
     ok = ok && cudaMalloc((void**) &V->sel, (size_t) g.idx_top_k * TM * sizeof(int)) == cudaSuccess;
-    if (ok) cudaMemset(V->hcnt, 0, (size_t) 64 * TM);
+    if (ok) ok = cudaMemset(V->hcnt, 0, (size_t) 64 * TM) == cudaSuccess;
     if (ok && g.v41) {
         const char* window = std::getenv("MANTIC_DS41_VERIFY_BATCH");
         const char* compact = std::getenv("MANTIC_DS41_VERIFY_COMPACT");
@@ -240,25 +258,18 @@ bool Ds41Model::verify_alloc(std::string& err) {
              cudaMalloc((void**) &V->v41_bscore, V->v41_b_n * TM * sizeof(float)) == cudaSuccess &&
              cudaMalloc((void**) &V->v41_bsel, (size_t) g.cand_blocks * TM * sizeof(int)) == cudaSuccess &&
              cudaMalloc((void**) &V->v41_keep, V->v41_b_n * TM) == cudaSuccess;
-        if (ok) cudaMemset(V->v41_keep, 0, V->v41_b_n * TM);
+        if (ok) ok = cudaMemset(V->v41_keep, 0, V->v41_b_n * TM) == cudaSuccess;
         if (const char* di = std::getenv("MANTIC_DS41_DECODE_INDEX");
             ok && V->v41_window && di != nullptr && (std::atoi(di) & 4) != 0 && g.idx_heads == 32 && g.cand_bs == 8 &&
             g.idx_top_k <= 1024 && g.cand_blocks <= 2048 && ds::indexer_refined_available(32)) {
             const size_t wb = ds::indexer_refined_work_bytes(FastState::kV41RefineCap);
             ok = cudaMalloc(&V->v41_refine, wb) == cudaSuccess;
-            if (ok) cudaMemset(V->v41_refine, 0, wb);
+            if (ok) ok = cudaMemset(V->v41_refine, 0, wb) == cudaSuccess;
             V->v41_refined = ok;
         }
         if (ok && V->v41_window)
             ok = cudaMalloc((void**)&V->v41_attn_part, (size_t)TM * g.n_head * 64 * (D+2) * sizeof(float)) == cudaSuccess;
     }
-    V->st[0] = fast_->cs;
-    for (int t = 0; t < TM && ok; ++t) {
-        if (t > 0) ok = cudaStreamCreateWithFlags(&V->st[t], cudaStreamNonBlocking) == cudaSuccess;
-        for (cudaEvent_t* e : {&V->ev_attn[t], &V->ev_route[t], &V->ev_fin[t]})
-            ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
-    }
-    ok = ok && cudaEventCreateWithFlags(&V->ev_start, cudaEventDisableTiming) == cudaSuccess;
     // the per-column route plans: everything the route / wait / fetch / gate_up / down / cpu_wait kernels write per
     // route; the tables, the request counter, the rings, the scratch slots and the route counts stay shared
     V->md.assign((size_t) TM, fast_->md);
@@ -269,7 +280,8 @@ bool Ds41Model::verify_alloc(std::string& err) {
         const size_t nb = 4 * u + 3 * 64 + E * sizeof(float);
         ok = cudaMalloc((void**) &blk, nb) == cudaSuccess;
         if (!ok) break;
-        cudaMemset(blk, 0, nb);
+        V->plans[(size_t) t] = blk;
+        ok = cudaMemset(blk, 0, nb) == cudaSuccess;
         m.plan_ptr = (unsigned long long*) blk;
         m.fetch_src = (unsigned long long*) (blk + u);
         m.plan_w = (float*) (blk + 2 * u);
@@ -284,7 +296,7 @@ bool Ds41Model::verify_alloc(std::string& err) {
     }
     if (ok) {   // the columns' routes in one launch (gf::moe_route_cols, MANTIC_DS41_WIN_ROUTE_COLS): whose turn it is
         ok = cudaMalloc((void**) &V->route_turn, 64) == cudaSuccess;
-        if (ok) cudaMemset(V->route_turn, 0, 64);
+        if (ok) ok = cudaMemset(V->route_turn, 0, 64) == cudaSuccess;
     }
     if (ok) {   // the columns' plans for the experts in one launch a group (moe_gate_up_cols / moe_down_cols)
         std::vector<gf::MoeColArgs> ca((size_t) TM);
@@ -325,13 +337,12 @@ bool Ds41Model::verify_alloc(std::string& err) {
     if (!ok) {
         cudaGetLastError();
         err = "deepseek4 verify: the window's buffers did not allocate";
-        delete V;
         return false;
     }
     // the zeroing and uploads above ran on the legacy stream, and this runs the first time a request needs a window:
     // done before the window's kernels on the non-blocking streams read them
-    cudaStreamSynchronize(0);
-    vb_ = V;
+    if (!fast::cuda_ok(cudaStreamSynchronize(0), "verify initialization", err)) return false;
+    vb_ = owner.release();
     return true;
 }
 
@@ -646,10 +657,7 @@ bool Ds41Model::verify_moe(int il, int tb, int T, const std::vector<int32_t>& to
     }
     if (F->prof_on) F->mark("vm_route_shexp");
     // ... then each token's resident experts (its own plan and h) ...
-    static const bool wait_fetch = [] {   // MANTIC_WAIT_FETCH, as fast_moe's
-        const char* v = getenv("MANTIC_WAIT_FETCH");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    constexpr bool wait_fetch = false;
     // MANTIC_DS4_WIN_COLS (default 1): the columns' resident experts in one gate/up and one down launch (the same
     // blocks as a launch a column: the same sums) - a column's ~4 resident experts a layer left the GPU half idle
     static const bool win_cols = [] {
@@ -780,9 +788,9 @@ bool Ds41Model::verify_prepare(std::string& err) {
     return ok;
 }
 
-bool Ds41Model::verify(const std::vector<int32_t>& toks, std::string& err) {
+bool Ds41Model::verify(const std::vector<int32_t>& toks, std::string& err, VerifyOutput output) {
     const JointGroup one{seq_cur_, toks.data(), (int) toks.size()};
-    return verify_joint(&one, 1, err);
+    return verify_joint(&one, 1, err, nullptr, output);
 }
 
 // A window whose columns are runs of several resident sequences - a group each: its sequence and the tokens that go
@@ -790,7 +798,10 @@ bool Ds41Model::verify(const std::vector<int32_t>& toks, std::string& err) {
 // every sequence advances by its own columns and takes its kept ones in at its own spec_rewind; the last group's
 // sequence is the bound one afterwards.  failed_group: the group that had no room (nothing has moved: the caller
 // goes on without it).
-bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string& err, int* failed_group) {
+bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string& err, int* failed_group,
+                              VerifyOutput output) {
+    const bool need_logits = output != VerifyOutput::state_only;
+    const bool need_argmax = output == VerifyOutput::logits_and_argmax;
     if (failed_group != nullptr) *failed_group = -1;
     seq_full_ = false;   // (seq_full(): this window's own answer, whatever fails first)
     int T = 0;
@@ -818,11 +829,18 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
     }
     // every group's sequence has room for its columns before anything is queued (an extent that has to move is
     // moved here, while nothing reads it)
+    // A later group can reclaim slack from an earlier one before pos_ advances.
+    // Pin the entire pending write, including the open pair, through this pass.
+    int64_t pending[kSeqs] = {};
     for (int k = 0; k < n_groups; ++k) {
-        seq_bind(groups[k].seq);
+        const int seq = groups[k].seq;
         std::string why;
-        if (pos_ + groups[k].n > max_ctx_) why = "deepseek4 verify: the window exceeds max_ctx";
-        else seq_ensure(pos_ + groups[k].n + 1, why);
+        if (!seq_bind(seq)) why = "verify: sequence binding failed";
+        else if (pos_ + groups[k].n > max_ctx_) why = "deepseek4 verify: the window exceeds max_ctx";
+        else {
+            pending[seq] = pos_ + groups[k].n + 1;
+            if (!seq_ensure(pending[seq], why, true, pending) && why.empty()) why = "verify: sequence allocation failed";
+        }
         if (!why.empty()) {
             err = why;
             if (failed_group != nullptr) *failed_group = k;
@@ -916,7 +934,8 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
         for (int t = 0; t < T; ++t)
             tt->to_float(pack_emb_src_ + (size_t) toks[(size_t) t] * ggml_row_size((ggml_type) pack_emb_type_, g.n_embd),
                          V->emb_h + (size_t) t * E, g.n_embd);
-        cudaMemcpyAsync(V->emb, V->emb_h, (size_t) T * E * sizeof(float), cudaMemcpyHostToDevice, s);
+        if (!fast::cuda_ok(cudaMemcpyAsync(V->emb, V->emb_h, (size_t) T * E * sizeof(float),
+                                           cudaMemcpyHostToDevice, s), "verify embeddings", err)) return false;
     }
     abl_res(V->emb, T, (int) E, s);
     for (int t = 0; t < T; ++t) {
@@ -924,9 +943,14 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
     }
 
     { // every column's Engram rows (read while the embedding runs), layer 0's one-hot pre
-        static const float onehot[4] = {1.0f, 0.0f, 0.0f, 0.0f};   // (as fast_token: layer 0 collapses stream 0)
-        for (int t = 0; t < T; ++t)
-            cudaMemcpyAsync(V->v41_pre + (size_t) t * 8 + 4, onehot, sizeof(onehot), cudaMemcpyHostToDevice, s);
+        // The attention read consumes the second half of each row and overwrites the first.
+        static constexpr auto onehot = [] {
+            std::array<float, kVerifyMax * 8> rows{};
+            for (int t = 0; t < kVerifyMax; ++t) rows[t * 8 + 4] = 1.0f;
+            return rows;
+        }();
+        if (!fast::cuda_ok(cudaMemcpyAsync(V->v41_pre, onehot.data(), (size_t) T * 8 * sizeof(float),
+                                           cudaMemcpyHostToDevice, s), "verify stream weights", err)) return false;
         wt_lap(wt_pre);
         if (!dsv41_engram_window(toks.data(), p0, T, err, n_groups > 1 ? col_pos : nullptr,
                                  n_groups > 1 ? col_seq : nullptr))
@@ -943,7 +967,7 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
         cudaSetDevice(m->dev_);
         m->pos_ = pos_;
         ((VerifyBuf*) m->vb_)->T = T;
-        if (!m->verify_part_v41(toks, p0, err)) return false;
+        if (!m->verify_part_v41(toks, p0, err, need_logits, need_argmax)) return false;
     }
     wt_lap(wt_launch);
     cudaSetDevice(dev_);
@@ -1009,7 +1033,9 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
             m->fast_->collect();
         }
     cudaSetDevice(dev_);
-    last_tok_ = VT->tok_h[T - 1];
+    VT->has_argmax = need_argmax;
+    last_tok_ = need_argmax ? VT->tok_h[T - 1] : -1;
+    if (!need_logits) VT->T = 0;  // no rows for verify_logits or verify_samples
     if (gp) fast_gap_mark(tw);
     return true;
 }
@@ -1019,7 +1045,8 @@ bool Ds41Model::verify_joint(const JointGroup* groups, int n_groups, std::string
 // collapse with the previous sublayer's pre (each column's pair of buffers, layer 0's one-hot set by verify); then
 // the last write half, the head's collapse with the last FFN's pre, the output rows of every column at once and each
 // column's argmax
-bool Ds41Model::verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, std::string& err) {
+bool Ds41Model::verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, std::string& err,
+                                  bool need_logits, bool need_argmax) {
     FastState* F = fast_;
     auto* V = (VerifyBuf*) vb_;
     const Ds41Geometry& g = g_;
@@ -1174,6 +1201,12 @@ bool Ds41Model::verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, st
             F->bg_drain(s, F->bg_pace);
         }
     }
+    // Prompt continuations commit KV and drafter features but never sample
+    // these rows. Complete outstanding expert work before skipping the head.
+    if (!need_logits) {
+        V->detail.end(head_span, s);
+        return fast::cuda_ok(cudaEventRecord(V->done, s), "verify prompt completion", err);
+    }
     const auto nw = w_.find("output_norm.weight");
     if (nw == w_.end()) { err = "deepseek41 verify: output_norm.weight"; return false; }
     for (int t = 0; t < T; ++t) {
@@ -1196,21 +1229,21 @@ bool Ds41Model::verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, st
             if (!gf::mv(&ot, 1, s)) { err = "deepseek41 verify: output head (type " + std::to_string(ow.type) + ")"; return false; }
         }
     }
-    if (F->zero_copy) {
+    if (need_argmax && F->zero_copy) {
         for (int t = 0; t < T; ++t) gf::argmax(V->logits + (size_t) t * g.n_vocab, g.n_vocab, V->tok_hd + t, s);
-    } else {
+    } else if (need_argmax) {
         for (int t = 0; t < T; ++t) gf::argmax(V->logits + (size_t) t * g.n_vocab, g.n_vocab, V->tok + t, s);
-        cudaMemcpyAsync(V->tok_h, V->tok, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, s);
+        if (!fast::cuda_ok(cudaMemcpyAsync(V->tok_h, V->tok, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, s),
+                           "verify argmax", err)) return false;
     }
     mark(4);
     V->detail.end(head_span, s);
-    cudaEventRecord(V->done, s);
-    return true;
+    return fast::cuda_ok(cudaEventRecord(V->done, s), "verify completion event", err);
 }
 
 int Ds41Model::verify_argmax(int i) const {
     const auto* V = (const VerifyBuf*) verify_tail()->vb_;
-    return V != nullptr && i >= 0 && i < V->T ? V->tok_h[i] : -1;
+    return V != nullptr && V->has_argmax && i >= 0 && i < V->T ? V->tok_h[i] : -1;
 }
 
 bool Ds41Model::verify_logits(int i, std::vector<float>& out, std::string& err) {
@@ -1240,11 +1273,9 @@ int Ds41Model::verify_sample(int i, mantic::kernels::SamplerParams& sp, std::str
         err = "deepseek4 verify: no such column";
         return -1;
     }
-    if (sp.greedy) return V->tok_h[i];
+    if (sp.greedy && V->has_argmax) return V->tok_h[i];
     cudaSetDevice(tail->dev_);
-    cudaMemcpyAsync(tail->sc_ + tail->sc_logits, V->logits + (size_t) i * g_.n_vocab,
-                    (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, tail->fast_->cs);
-    const int tok = tail->fast_sample(sp, err);
+    const int tok = tail->fast_sample(sp, err, V->logits + (size_t) i * g_.n_vocab);
     cudaSetDevice(dev_);
     return tok;
 }
@@ -1265,7 +1296,7 @@ bool Ds41Model::verify_samples(const mantic::kernels::SamplerParams& sp, std::ve
         info->assign((size_t) n * NI, 0.0f);
         for (int t = 0; t < n; ++t) (*info)[(size_t) t * NI + 2] = -1.0f;
     }
-    if (sp.greedy) { std::copy(V->tok_h + col0, V->tok_h + col0 + n, out.begin()); return true; }
+    if (sp.greedy && V->has_argmax) { std::copy(V->tok_h + col0, V->tok_h + col0 + n, out.begin()); return true; }
     cudaSetDevice(tail->dev_);
     FastState* F = tail->fast_;
     // The pinned token allocation has 64 entries. Leave the greedy results
@@ -1274,9 +1305,13 @@ bool Ds41Model::verify_samples(const mantic::kernels::SamplerParams& sp, std::ve
     // (how each row's draw fell: the allocation's last 32 words, kVerifyMax rows of SAMPLE_INFO floats, host-mapped)
     static_assert(32 + kVerifyMax * NI <= 64, "the window's token page holds its rows' draw info");
     float* info_h = info != nullptr && F->zero_copy ? (float*) (V->tok_h + 32) + (size_t) col0 * NI : nullptr;
-    mantic::kernels::sample_tokens(V->logits + (size_t) col0 * g_.n_vocab, n, (int) g_.n_vocab, nullptr, 0, sp,
+    if (!mantic::kernels::sample_tokens(V->logits + (size_t) col0 * g_.n_vocab, n, (int) g_.n_vocab, nullptr, 0, sp,
                                    F->zero_copy ? V->tok_hd + 16 + col0 : V->tok + col0, F->cs,
-                                   info_h != nullptr ? (float*) (V->tok_hd + 32) + (size_t) col0 * NI : nullptr);
+                                   info_h != nullptr ? (float*) (V->tok_hd + 32) + (size_t) col0 * NI : nullptr)) {
+        err = "verify sampler launch failed";
+        cudaSetDevice(dev_);
+        return false;
+    }
     cudaError_t copy = cudaSuccess;
     if (!F->zero_copy)
         copy = cudaMemcpyAsync(result, V->tok + col0, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, F->cs);
@@ -1284,7 +1319,6 @@ bool Ds41Model::verify_samples(const mantic::kernels::SamplerParams& sp, std::ve
     bool ok = fast::cuda_ok(copy, "verify sample copy", err) &&
               fast::cuda_ok(done, "verify sample window", err) && F->route_ok(err);
     if (ok && gf::launch_errors() != 0) { err = "verify sample window: kernel launch failure"; ok = false; }
-    if (ok && g_.v41) ok = tail->dsv41_engram_ok(err);
     if (ok) std::copy(result, result + n, out.begin());
     if (ok && info_h != nullptr) std::copy(info_h, info_h + (size_t) n * NI, info->begin());
     cudaSetDevice(dev_);

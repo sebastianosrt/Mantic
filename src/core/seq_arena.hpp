@@ -27,15 +27,16 @@ public:
     // lies there. Four keep that row inside the extent, and stay inside the eight a request's budget reserves - so a
     // lone conversation reaches what it reached when the arena was its own.
     static constexpr int64_t kGuard = 4;
-    static constexpr int64_t kGrow = 16384;    // room given beyond what was asked, where there is any
+    static constexpr int64_t kGrow = 16384;    // legacy lookahead, when there is room
+    static constexpr int64_t kDecodeStep = 4096;
     struct Extent {
         int64_t base = 0, cap = 0;             // cap 0: the sequence holds nothing (its base is its home's all the same)
     };
 
     SeqArena() = default;
     /// n sequences that hold `pool` positions together at most and `home` each (0: the pool - one sequence's reach).
-    SeqArena(int64_t pool, int n, int64_t home = 0)
-        : pool_(up(pool)), home_(home > 0 ? up(home) : up(pool)), ext_((size_t) std::max(0, n)) {
+    SeqArena(int64_t pool, int n, int64_t home = 0, bool dynamic_kv = false)
+        : pool_(up(pool)), home_(home > 0 ? up(home) : up(pool)), ext_((size_t) std::max(0, n)), dynamic_kv_(dynamic_kv) {
         for (size_t i = 0; i < ext_.size(); ++i) ext_[i].base = (int64_t) i * home_;
     }
 
@@ -55,7 +56,7 @@ public:
     /// Sequence i's extent cut back to positions [0, used) and room to grow.  true: it shrank.
     bool trim(int i, int64_t used) {
         Extent& e = ext_[(size_t) i];
-        const int64_t keep = used > 0 ? std::min(e.cap, up(used + kGuard + kGrow)) : 0;
+        const int64_t keep = used > 0 ? std::min(e.cap, up(used + kGuard + (dynamic_kv_ ? 0 : kGrow))) : 0;
         if (keep == e.cap) return false;
         e.cap = keep;
         return true;
@@ -64,7 +65,7 @@ public:
     /// Room for positions [0, need) of sequence i.  used[j]: the positions sequence j holds data in (0: none) -
     /// what its extent may be cut back to.  false: the sequences in use leave no room (nothing has changed; drop one
     /// and ask again).  true: sequence i's extent holds them, and other extents may have shrunk.
-    bool ensure(int i, int64_t need, const int64_t* used) {
+    bool ensure(int i, int64_t need, const int64_t* used, bool decode = false) {
         const size_t n = ext_.size();
         Extent& mine = ext_[(size_t) i];
         const int64_t want = up(need + kGuard);
@@ -76,7 +77,7 @@ public:
         if (others + want > pool_) {
             // the others cut back to what they hold: with room to grow where that leaves enough, without where not
             bool fits = false;
-            for (const int64_t slack : {kGrow, (int64_t) 0}) {
+            for (int64_t slack = dynamic_kv_ ? 0 : kGrow; slack >= 0; slack -= kGrow) {
                 std::vector<int64_t> keep(n, 0);
                 int64_t sum = 0;
                 for (size_t j = 0; j < n; ++j) {
@@ -93,7 +94,11 @@ public:
             }
             if (!fits) return false;
         }
-        mine.cap = std::min({home_, up(need + kGuard + kGrow), pool_ - others});
+        // Prompt and restore sizes are known. During generation amortize mapping across
+        // a few thousand tokens, only when this step actually crosses the old extent.
+        const int64_t target = dynamic_kv_ ? (decode ? std::max(want, mine.cap + kDecodeStep) : want)
+                                           : want + kGrow;
+        mine.cap = std::min({home_, target, pool_ - others});
         return true;
     }
 
@@ -101,6 +106,7 @@ private:
     static int64_t up(int64_t positions) { return (std::max<int64_t>(positions, 1) + kAlign - 1) / kAlign * kAlign; }
     int64_t pool_ = 0, home_ = 0;
     std::vector<Extent> ext_;
+    bool dynamic_kv_ = false;
 };
 
 }  // namespace mantic::core

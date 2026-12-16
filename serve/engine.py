@@ -72,7 +72,8 @@ class MockEngine:
                  parallel: int = 1):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
         self.parallel = parallel              # the requests it takes at once (the service admits that many)
-        end = tokenizer.encode(IM_END, parse_special=True)
+        endings = (IM_END, "<｜end▁of▁sentence｜>", "<|endoftext|>", "<|user|>", "<|observation|>")
+        end = next((ids for marker in endings if len(ids := tokenizer.encode(marker, parse_special=True)) == 1), [])
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
@@ -382,7 +383,7 @@ class ManticEngine:
             # (heartbeats, cancel checks); the thread is this process's own (a restart's old one must not mark the new
             # process ended when the old pipe closes)
             self.lines: queue.Queue = queue.Queue()
-            threading.Thread(target=self._pump, args=(self.proc, self.lines, self._streams), daemon=True).start()
+            threading.Thread(target=self._process_view()._pump, args=(self.proc, self.lines, self._streams), daemon=True).start()
             # a model that loads from the SSD takes minutes; past MANTIC_ENGINE_START_S (30 min; 0 = no limit) with no
             # READY the engine is ended and the start fails with a line that says so, instead of a server that never opens
             start_s = env_seconds("MANTIC_ENGINE_START_S", 1800)
@@ -460,6 +461,14 @@ class ManticEngine:
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
+
+    def _process_view(self):
+        # The public handle may publish a different process after READY. Every
+        # background reader and generator keeps the dictionary of its own child,
+        # including its stream queues, locks, diagnostics and cancellation pipe.
+        view = object.__new__(type(self))
+        view.__dict__ = self.__dict__
+        return view
 
     def _pump(self, proc, lines, streams):
         for line in proc.stdout:
@@ -575,10 +584,11 @@ class ManticEngine:
             self.proc.wait()                            # never overlap the old and new GPU owners
         self._close_input()
         wait_gpu_release(self.proc.pid)
-        info = dict(self.info)
-        self.ended = False
-        self.__init__(*self.spawn)
-        self.info = {**info, **self.info}
+        self.ended = True
+        replacement = type(self)(*self.spawn)
+        replacement.info = {**self.info, **replacement.info}
+        replacement.image_dir = self.image_dir
+        self.__dict__ = replacement.__dict__  # publish only a completely initialized child
 
     # The three parsers below RETURN what a line says, built in locals: with several requests in flight each
     # request's thread parses its own lines, and a record assembled in the engine's attribute and copied afterwards
@@ -749,10 +759,20 @@ class ManticEngine:
         long prompt) - the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a
         client that has gone.  A consumer that stops early (or `cancel`) makes the engine STOP that request, so it
         does not run to max_new."""
-        mux = self.parallel > 1
-        g = Generation(str(next(self._rids)) if mux else "")
-        g._it = self._generate(g, ids, max_new, sampling, cancel)
+        child = self._process_view()
+        g = Generation(str(next(child._rids)) if child.parallel > 1 else "")
+        g._it = child._generate(g, ids, max_new, sampling, cancel)
         return g
+
+    def _fatal_error(self, msg):
+        if cuda_context_lost(msg):
+            reason = f"the engine's CUDA context is lost: {msg}"
+        elif "engine restart required:" in msg or "kernel launch(es) failed" in msg:
+            reason = msg
+        else:
+            return None
+        self._end(reason)
+        return reason
 
     def _generate(self, g, ids, max_new, sampling, cancel):
         if cancel.is_set():
@@ -777,8 +797,8 @@ class ManticEngine:
         done = False
         try:
             try:
-                self._send(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            except OSError:                              # the pipe is gone: the engine died (not the client)
+                self._send(f"{head} {','.join(map(str, map(int, ids)))}\n")
+            except (OSError, ValueError):                # the pipe is gone: the engine died (not the client)
                 done = True
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}           # the last line's time; the stall watchdog's samples
@@ -831,9 +851,8 @@ class ManticEngine:
                 elif line.startswith("ERR"):
                     done = True
                     msg = line[4:].strip()
-                    if cuda_context_lost(msg):          # its GPU context is gone: end it, the next request restarts it
-                        self._end(f"the engine's CUDA context is lost ({msg}); ending it")
-                        raise EngineDied(f"the engine's CUDA context is lost: {msg}")
+                    if fatal := self._fatal_error(msg):
+                        raise EngineDied(fatal)
                     raise ValueError(msg)
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
@@ -842,7 +861,7 @@ class ManticEngine:
                 if self.can_stop:
                     try:
                         self._send(stop_line)
-                    except OSError:
+                    except (OSError, ValueError):
                         pass
                 # The absolute grace period cannot be renewed by PP/NOTE lines.
                 # Retain the older inactivity limit as an independent bound.
@@ -850,7 +869,7 @@ class ManticEngine:
                 drain_s = env_seconds("MANTIC_ENGINE_DRAIN_S", 120)
                 heard, stall = time.monotonic(), {}
                 g.cancel_phase = self.cancel_phase = "draining"
-                while True:
+                while not getattr(self, "ended", False) or not src.empty():
                     now = time.monotonic()
                     if grace_s > 0 and now - stopped_at >= grace_s:
                         if self._others(rid):
@@ -877,7 +896,10 @@ class ManticEngine:
                         continue
                     heard = time.monotonic()
                     stall.clear()
-                    if line is None or line.startswith("ERR"):
+                    if line is None:
+                        break
+                    if line.startswith("ERR"):
+                        self._fatal_error(line[4:].strip())
                         break
                     if line.startswith("DONE"):
                         g.last = self._parse_done(line, g.cache_info)

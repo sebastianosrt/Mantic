@@ -313,7 +313,7 @@ def main():
                      "reasoning_content": "That is enough of the sources for now."},
                     {"role": "user", "content": JOBS}]
             session = {"turns": [], "counts": {"call": 0, "rejected": 0, "bad args": 0, "broken": 0, "none": 0, "cut": 0},
-                       "edits": 0, "edits_ok": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0, "broken_text": []}
+                       "edits": 0, "edits_ok": 0, "tokens": 0, "decoded_intervals": 0, "decode_ms": 0.0, "prefill_ms": 0.0, "broken_text": []}
             data["sessions"].append(session)
             seed = args.seed * 1000 + number * 100
             nudges = 0
@@ -348,7 +348,9 @@ def main():
                 turn = {"prompt": len(ids), "cached": answer["cached"], "out": len(answer["ids"]),
                         "finish": answer["finish"], "notes": answer["notes"], "calls": [c.name for c in calls]}
                 session["tokens"] += len(answer["ids"])
-                session["decode_ms"] += answer["decode_ms"]
+                if len(answer["ids"]) > 1 and answer["decode_ms"] > 0:
+                    session["decoded_intervals"] += len(answer["ids"]) - 1
+                    session["decode_ms"] += answer["decode_ms"]
                 session["prefill_ms"] += answer["prefill_ms"]
                 if not calls and (DSML in content or DSML in reasoning):
                     turn["kind"] = "broken"
@@ -400,10 +402,11 @@ def main():
         save()
     for number, session in enumerate(data["sessions"]):
         c = session["counts"]
+        rate = "%.1f" % (1000 * session["decoded_intervals"] / session["decode_ms"]) if session["decode_ms"] else "n/a"
         print("session %d: %d turns | call %d, rejected by the tool %d, bad args %d, BROKEN %d, none %d, cut %d | edits "
-              "%d/%d exact | %.1f tok/s" % (number, len(session["turns"]), c["call"], c["rejected"], c["bad args"],
+              "%d/%d exact | %s tok/s" % (number, len(session["turns"]), c["call"], c["rejected"], c["bad args"],
                                             c["broken"], c["none"], c["cut"], session["edits_ok"], session["edits"],
-                                            1000.0 * session["tokens"] / max(1.0, session["decode_ms"])))
+                                            rate))
 
 
 if __name__ == "__main__":

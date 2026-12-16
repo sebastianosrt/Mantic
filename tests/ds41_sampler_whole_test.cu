@@ -139,6 +139,9 @@ int main() {
                 for (int t = 0; t < T; ++t) require(in_list[bh[t]], "a shortlist-only setting picked outside the shortlist");
             }
         }
+        auto invalid = p;
+        invalid.penalty_last_n = 1;
+        require(!mk::sample_tokens(logits, 1, V, nullptr, 0, invalid, b, s), "missing history must fail");
         // a sure token
         {
             std::vector<float> sure(row);

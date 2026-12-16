@@ -19,12 +19,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 import yaml
 
 import mantic_config
-from mantic_config import (DRAFT, ENGRAM, ENGRAM_TENSORS, MODELS, MODEL_NAME, OWN_ENGRAM, SHARD, StalePack, added_files,
+from mantic_config import (ENGRAM, ENGRAM_TENSORS, MODELS, MODEL_NAME, OWN_ENGRAM, SHARD, StalePack, added_files,
                            engram_sources, model_files, pinned_pack, validate_assets)
 from tools.calibrate_ds41_prefill import build, hash_file, kernel_contract, model_identity
 
@@ -101,8 +102,12 @@ def pending(cfg):
         shards, engrams = model_files(cfg)
     except ValueError as e:
         return [], str(e)
-    needed = [*shards, *engrams, Path(cfg["draft_dir"]) / DRAFT, Path(cfg["exe"]),
+    needed = [*shards, *engrams, mantic_config.draft_path(cfg), Path(cfg["exe"]),
               Path(cfg["exe"]).parent / "libmantic_igpu.so"]
+    if cfg.get("checkpoint") == "1214":
+        needed.append(Path(cfg["draft_dir"]) / "SHA256SUMS")
+        if cfg.get("mmproj_file"):
+            needed.append(Path(cfg["mmproj_file"]))
     missing = [str(p) for p in needed if not p.is_file()]
     if missing:
         return [], "missing: " + ", ".join(missing)
@@ -221,6 +226,8 @@ def calibrate(cfg, run=run_here, note=print):
 
 def quant_label(prefix):
     """A shard set's name without the checkpoint's: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M" -> "UD-IQ1_M"."""
+    if prefix == mantic_config.PREFIX_1214:
+        return "1214-IQ2_XXS"
     return prefix[len(CHECKPOINT):] if prefix.startswith(CHECKPOINT) and len(prefix) > len(CHECKPOINT) else prefix
 
 
@@ -239,6 +246,12 @@ def inspect_folder(folder, base_dir):
     quant label - or a ValueError saying why it cannot be one."""
     from tools.gguf_reader import GGUFFile
     folder = Path(folder).expanduser().resolve()
+    if folder.is_dir() and not any(folder.glob("*-00001-of-*.gguf")):
+        choices = sorted({p.parent for p in folder.glob("*/*-00001-of-*.gguf") if SHARD.fullmatch(p.name)})
+        if len(choices) > 1:
+            raise ValueError("Choose a quantization folder from " + ", ".join(p.name for p in choices))
+        if choices:
+            folder = choices[0].resolve()
     shards, engram = added_files(folder)
     missing = [p.name for p in shards if not p.is_file()]
     if missing:
@@ -254,7 +267,7 @@ def inspect_folder(folder, base_dir):
     differs = [f"{key.split('.', 1)[1]} {metadata.get(key)!r} (needs {value!r})"
                for key, value in GEOMETRY.items() if metadata.get(key) != value]
     if differs:
-        raise ValueError(f"{shards[0].name} is not a DeepSeek-V4.1-Flash-1017 checkpoint with its 384 experts: "
+        raise ValueError(f"{shards[0].name} is not a supported DeepSeek-V4.1 Flash checkpoint with its 384 experts: "
                          + ", ".join(differs))
     source = engram or Path(base_dir) / ENGRAM
     if not source.is_file():
@@ -356,10 +369,73 @@ def write_key(config, key, value, by_hand):
         new = "\n".join(lines) + "\n"
     if yaml.safe_load(new) != wanted:
         raise ValueError(f"could not write {key} into {config.name} without changing the rest of it: {by_hand}")
-    temporary = config.with_name(config.name + ".tmp")
-    temporary.write_text(new)
-    shutil.copymode(config, temporary)
-    os.replace(temporary, config)
+    replace_config(config, text, new)
+
+
+def replace_config(config, before, after):
+    config = config.resolve()
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=config.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(after)
+        shutil.copymode(config, temporary)
+        if config.read_text() != before:
+            raise ValueError(f"{config.name} changed while editing it. Reload the picker.")
+        os.replace(temporary, config)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def prune_missing_models(config):
+    """Forget deleted additions only. An unreadable directory or an incomplete download may recover."""
+    config = Path(config).resolve()
+    text = config.read_text()
+    raw = yaml.safe_load(text)
+    if not isinstance(raw, dict):
+        raise ValueError("configuration must be a YAML mapping")
+    models = mantic_config.added_models(raw, lambda path: path)
+    missing = []
+    for name, folder in models.items():
+        if not isinstance(folder, str) or not folder:
+            raise ValueError(f"Invalid folder for {name}")
+        try:
+            (config.parent / Path(folder).expanduser()).lstat()
+        except FileNotFoundError:
+            missing.append(name)
+        except OSError:
+            continue
+    if not missing:
+        return []
+    kept = {k: v for k, v in raw["models"].items() if k not in missing}
+    wanted = dict(raw, models=kept)
+    if raw.get("default_model") in missing:
+        wanted["default_model"] = "base"
+    if text.lstrip().startswith("{"):
+        new = json.dumps(wanted, indent=2) + "\n"
+    else:
+        edits = []
+        for key, value in yaml.compose(text).value:
+            if key.value == "models":
+                if value.flow_style:
+                    replacement = yaml.safe_dump(kept, default_flow_style=True, sort_keys=False).strip()
+                    edits.append((value.start_mark.index, value.end_mark.index, replacement))
+                else:
+                    for entry, path in value.value:
+                        if entry.value in missing:
+                            edits.append((entry.start_mark.index, path.end_mark.index, ""))
+                    if not kept:
+                        colon = text.index(":", key.end_mark.index) + 1
+                        edits.append((colon, colon, " {}"))
+            if key.value == "default_model" and raw.get("default_model") in missing:
+                edits.append((value.start_mark.index, value.end_mark.index, "base"))
+        new = text
+        for start, end, replacement in sorted(edits, reverse=True):
+            new = new[:start] + replacement + new[end:]
+    if yaml.safe_load(new) != wanted:
+        raise ValueError(f"Cannot safely remove missing models from {config.name}")
+    replace_config(config, text, new)
+    return missing
 
 
 def configured(config):

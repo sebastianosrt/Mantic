@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_ds41_sessions as B  # noqa: E402
@@ -71,6 +72,8 @@ class Arithmetic(unittest.TestCase):
         self.assertEqual([round(v, 2) for v in both["each_tok_s"]], [1.2, 0.8])
         self.assertIsNone(B.together([a, {"times": [9.0, 10.0]}]))  # one after the other: no such span
         self.assertIsNone(B.together([{"times": [1.0]}]))
+        self.assertIsNone(B.together([a, {"times": [4.0]}]))
+        self.assertIsNone(B.together([a, {"times": []}]))
 
     def test_the_next_prompt_goes_on_with_the_answer_and_a_stretch_of_the_case(self):
         case = list(range(5000))
@@ -86,6 +89,50 @@ class Arithmetic(unittest.TestCase):
 
 
 class FakeRun(unittest.TestCase):
+    def test_closed_loop_runs_eleven_turns_with_tool_outputs_per_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "fake").write_text(FAKE)
+            (root / "config").write_text(json.dumps({"exe": sys.executable, "args": [str(root / "fake")]}))
+            cases = [{"name": str(i), "ids": [100+i] * 1200, "tool_results": [[29]*48]*10} for i in range(2)]
+            (root / "prompts").write_text(json.dumps({"cases": cases}))
+            with mock.patch.object(B.subprocess, "check_output", side_effect=["350.0\n", "250.0\n"]):
+                B.main(["--config", str(root / "config"), "--prompts", str(root / "prompts"),
+                        "--out", d, "--sessions", "2", "--max-new", "3", "--closed-loop",
+                        "--record-power-limit", "--decode-rounds", "2"])
+            record = json.loads((root / "sessions.json").read_text())
+            self.assertEqual(record["power_limits_w"], [[350.0], [250.0]])
+            self.assertEqual(record["mode"], "closed-loop")
+            self.assertNotIn("experiment", record)
+            self.assertNotIn("overrides", record)
+            self.assertNotIn("env", json.loads((root / "config").read_text()))
+            level = record["levels"][0]
+            rows = level["requests"]
+            self.assertEqual(len(rows), 22)
+            for i, row in enumerate(rows):
+                self.assertEqual(row["session"], i // 11)
+                self.assertEqual(row["prompt_tokens"], 1200 + (i % 11)*51)
+                if i % 11:
+                    self.assertGreaterEqual(row["sent_s"], rows[i-1]["done_s"])
+            summary = level["summary"]
+            self.assertEqual(len(level["decode_rounds"]), 2)
+            self.assertEqual(level["decode_rounds"][0]["requests"][0]["prompt_tokens"], 1200 + 10*51 + 50)
+            last_first = max(r["sent_s"] + r["first_token_s"] for r in rows if r["turn"] == 0)
+            self.assertAlmostEqual(summary["all_first_tokens_s"], last_first)
+            self.assertAlmostEqual(summary["effective_prefill_tok_s"], 96 / last_first)
+            self.assertEqual(summary["unexpected_initial_hits"], 2)
+            self.assertEqual(summary["cache_misses"], 0)
+            self.assertAlmostEqual(summary["turns_per_min"], 22*60/max(r["done_s"] for r in rows))
+            self.assertAlmostEqual(summary["output_tok_s"], 66/summary["elapsed_s"])
+
+    def test_reject_incomplete_tool_replay_and_forcing(self):
+        case = {"ids": [1], "tool_results": [[1]] * 9}
+        with self.assertRaises(ValueError):
+            B.run_closed_loop(None, [case], 1, 2, "")
+        case["tool_results"].append([2])
+        with self.assertRaises(ValueError):
+            B.run_closed_loop(None, [case], 1, 2, "fresh=1")
+
     def test_levels_run_and_the_table_is_written(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -105,6 +152,8 @@ class FakeRun(unittest.TestCase):
             self.assertEqual(len(three["turns"]), 2)
             for turn in three["turns"]:
                 self.assertEqual([q["generated"] for q in turn["requests"]], [40, 40, 40])
+                self.assertEqual(turn["expected_sessions"], 3)
+                self.assertEqual(turn["sessions_with_intervals"], 3)
                 self.assertIsNotNone(turn["together"])
                 self.assertEqual(len(turn["together"]["each_tok_s"]), 3)
             # the second round's prompts went on with the first round's answers (their last token dropped)

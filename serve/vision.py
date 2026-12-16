@@ -28,16 +28,16 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 
 # Pictures a request: a sanity bound only (src/program/image_rows.hpp ImageRows::kMaxFiles).  An agent's conversation
 # sends every earlier screenshot again with each turn, so what limits it is the context: a block is 184 to 1,024 rows.
 MAX_IMAGES = 8192
 MAX_IMAGE_BYTES = 16 << 20         # one picture's file
 MAX_PIXELS = 64 << 20              # one picture's pixels, decoded (the helper holds them as RGB)
-# Rows files kept (up to 20 MB each): beyond CACHE_PICTURES the least recently used are given up - but never one used
-# in the last KEEP_S seconds, which a request in flight (or the conversation's next turn) may still read.
+# Pinned rows can temporarily exceed these cache limits while requests are queued.
 CACHE_PICTURES = 256
-KEEP_S = 3600.0
+CACHE_BYTES = 5 * 1024**3
 ENCODE_THREADS = 16                # the helper's CPU threads
 START_S, ENCODE_S = 120.0, 600.0   # the helper's start, one picture
 
@@ -148,6 +148,10 @@ def image_ids(digest: bytes, rows: int) -> list[int]:
     return out
 
 
+class _RowsFile(str):
+    """A path whose lifetime covers the request, even before its generator starts."""
+
+
 class Vision:
     """The helper process and the rows files it wrote, by picture.  Thread-safe: one picture is encoded at a time,
     and a picture already encoded is found without waiting for that."""
@@ -160,7 +164,8 @@ class Vision:
         self.lock = threading.Lock()                   # the helper: one picture at a time
         self.cache_lock = threading.Lock()             # the cache below (held for a lookup or an update only)
         self.cache: collections.OrderedDict[str, tuple[Path, int]] = collections.OrderedDict()
-        self.used: dict[str, float] = {}               # a picture's last use (time.monotonic())
+        self.pins = collections.Counter()
+        self.sizes: dict[str, int] = {}
         # (a cache of this process's lifetime: the files are the helper's output for this projector, and the next
         #  start may run another one)
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -169,14 +174,27 @@ class Vision:
             raise ValueError(f"the image rows directory {self.dir} must not contain a comma or a space "
                              "(the engine reads the file list as one word)")
 
+    def _lease(self, key, path):
+        leased = _RowsFile(path)
+        self.pins[key] += 1
+        weakref.finalize(leased, self._release, key)
+        return leased
+
+    def _release(self, key):
+        with self.cache_lock:
+            self.pins[key] -= 1
+            if not self.pins[key]:
+                del self.pins[key]
+                self._trim()
+
     def _cached(self, key: str, digest: bytes):
         with self.cache_lock:
             hit = self.cache.get(key)
             if hit is None or not hit[0].is_file():
                 return None
             self.cache.move_to_end(key)
-            self.used[key] = time.monotonic()
-        return str(hit[0]), image_ids(digest, hit[1])
+            path = self._lease(key, hit[0])
+        return path, image_ids(digest, hit[1])
 
     def encode(self, data: bytes) -> tuple[str, list[int]]:
         """A picture's file bytes -> (its rows file, its block's ids)."""
@@ -204,21 +222,23 @@ class Vision:
             rows = int(fields[1])
             self.log(f"[mantic] image: {rows} rows encoded in {time.monotonic() - started:.1f} s", flush=True)
             with self.cache_lock:
+                self.sizes[key] = rows_file.stat().st_size
                 self.cache[key] = (rows_file, rows)
-                self.used[key] = time.monotonic()
+                self.cache.move_to_end(key)
+                path = self._lease(key, rows_file)
                 self._trim()
-            return str(rows_file), image_ids(digest, rows)
+            return path, image_ids(digest, rows)
 
     def _trim(self):
-        """Beyond CACHE_PICTURES, the least recently used rows files go - none used in the last KEEP_S seconds.
-        (Called with cache_lock held.)"""
-        now = time.monotonic()
-        while len(self.cache) > CACHE_PICTURES:
-            oldest = next(iter(self.cache))
-            if now - self.used.get(oldest, 0.0) < KEEP_S:
-                break                                   # (the rest are newer still)
-            old, _ = self.cache.pop(oldest)
-            self.used.pop(oldest, None)
+        """Evict the least recent unleased files. Called with cache_lock held."""
+        size = sum(self.sizes.values())
+        for key in list(self.cache):
+            if len(self.cache) <= CACHE_PICTURES and size <= CACHE_BYTES:
+                break
+            if self.pins[key]:
+                continue
+            old, _ = self.cache.pop(key)
+            size -= self.sizes.pop(key)
             old.unlink(missing_ok=True)
 
     def _ask(self, line: str) -> str:

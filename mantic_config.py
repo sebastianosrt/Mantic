@@ -7,10 +7,15 @@ import json
 import os
 from pathlib import Path
 import re
+import warnings
+
 import yaml
 
 ROOT = Path(__file__).resolve().parent
 DRAFT = "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
+PREFIX_1214 = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS"
+DRAFT_1214 = "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
+PROJECTOR_1214 = "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 PREFIX = "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS"
 ENGRAM = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
 # The checkpoints Mantic serves, all ISTA-DASLab GSQ-RCO builds of DeepSeek-V4.1-Flash-1017 (pinned in
@@ -52,14 +57,17 @@ TIER_HEADROOM_GB = 18
 # THE ENGINE PROFILE: every switch `mantic serve` runs the engine with on the supported hardware (an RTX 3090 beside a
 # Ryzen AI Max+ 395 / Radeon 8060S, 128 GB). This is code, not configuration: a mantic.yaml cannot set, change or
 # drop any of these names - load() refuses them in env - so editing the file cannot make the service slower or
-# change what it computes. Each value is the one measured best on this hardware (the README's tables say what each
-# does); all of them keep the checkpoint's arithmetic. The engine still reads them from its environment, which is how
-# the development tools (which run the engine on a resolved configuration of their own) compare one against another.
+# change what it computes. The profile balances speed and numerical agreement between one-token and
+# windowed generation. The README describes the settings and their tradeoffs. Development tools
+# can compare individual switches by running the engine with a resolved environment of their own.
 ENGINE_ENV = {
     # tiers, lanes and what stays exact
     "MANTIC_IGPU": "1", "MANTIC_IGPU_FUSED": "1", "MANTIC_USAGE": "0", "MANTIC_RAM_THP": "1",
     "MANTIC_DEFER": "0", "MANTIC_NATIVE_F16_ROWS": "0", "MANTIC_SPLIT_PROJECTION": "0",
     "MANTIC_TIMING": "1", "MANTIC_HC3_V41": "1",
+    # Use one warp per dense row on both paths. Background tier moves otherwise
+    # depend on where window boundaries fall, changing the expert reduction order.
+    "MANTIC_MV_SPLIT": "0", "MANTIC_PROMOTE": "0", "MANTIC_DS41_WIN_ROUTE_XQ": "1",
     # decode: the index, the drafter and its verify windows
     "MANTIC_DS41_INDEX_MODE": "mma-refine", "MANTIC_DS4_IDX32_MMA": "0", "MANTIC_DS41_DECODE_INDEX": "7",
     "MANTIC_DS41_DECODE_COMPACT": "1", "MANTIC_DS41_VERIFY_COMPACT": "1", "MANTIC_DS41_VERIFY_BATCH": "1",
@@ -135,9 +143,7 @@ def added_models(cfg, resolve=str):
 
 
 def added_files(folder):
-    """An added model's files: (the shards with its weights, the file with its Engram table or None). The folder holds
-    one <name>-0000i-of-0000N.gguf set; shard N is the Engram table's (ISTA-DASLab's and unsloth's 1017 releases
-    both end with it), so the weights are shards 1 to N-1 whether or not shard N was downloaded."""
+    """Return weight shards and the separate Engram table, when present."""
     folder = Path(folder)
     if not folder.is_dir():
         raise ValueError(f"{folder} is not a folder")
@@ -150,6 +156,34 @@ def added_files(folder):
     if total < 2:
         raise ValueError(f"{firsts[0].name}: a shard set of one file has no shard for the Engram table")
     paths = [folder / f"{match['prefix']}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)]
+    if "Flash-1214-" in match["prefix"] and match["prefix"] != PREFIX_1214:
+        raise ValueError(f"{folder}: the supported 1214 bundle is GSQ-RCO IQ2_XXS")
+    if match["prefix"] == PREFIX_1214:
+        from tools.gguf_reader import GGUFFile
+        if total != 7:
+            raise ValueError(f"{folder}: expected seven 1214 IQ2_XXS shards")
+        tables = []
+        for path in paths:
+            if not path.is_file():
+                raise ValueError(f"{path.name}: missing shard, download may still be in progress")
+            try:
+                gguf = GGUFFile(path)
+                file_size = path.stat().st_size
+                for tensor in gguf.tensors:
+                    size = tensor.expected_bytes()
+                    if size is None or gguf.data_start + tensor.offset + size > file_size:
+                        raise ValueError(f"unsupported or incomplete tensor {tensor.name}")
+                if any(t.name.endswith(ENGRAM_TENSORS) for t in gguf.tensors):
+                    table = gguf.tensors[0]
+                    if (len(gguf.tensors) != 1 or table.name != "per_layer_token_embd.weight" or
+                            table.type_name != "IQ4_NL" or len(table.shape) != 2 or table.shape[0] != 256):
+                        raise ValueError("expected a standalone IQ4_NL Engram table with width 256")
+                    tables.append(path)
+            except Exception as e:
+                raise ValueError(f"{path.name}: {e}") from e
+        if len(tables) != 1:
+            raise ValueError(f"{folder}: expected one Engram table")
+        return [p for p in paths if p != tables[0]], tables[0]
     engram = next((p for p in (paths[-1], folder / ENGRAM) if p.exists()), None)
     return paths[:-1], engram
 
@@ -235,7 +269,7 @@ def site_env(cfg):
     return env
 
 
-def load(path=None, *, ablate=False, port=None, model="base", engram=None):
+def load(path=None, *, ablate=False, port=None, model=None, engram=None):
     path = Path(path or ROOT / "mantic.yaml").resolve()
     if not path.is_file():
         hint = " (copy mantic.example.yaml to mantic.yaml first)" if path == ROOT / "mantic.yaml" else ""
@@ -261,6 +295,10 @@ def load(path=None, *, ablate=False, port=None, model="base", engram=None):
                           ("overlay_file", "models/overlay/attention.gguf")):
         cfg[name] = resolve(cfg.get(name, default))
     added = added_models(cfg, resolve)
+    if model is None:
+        model = "base" if ablate else cfg.get("default_model", "base")
+    if not isinstance(model, str):
+        raise ValueError("default_model must be a model name")
     if "models" in cfg:
         cfg["models"] = added
     if model not in MODELS and model not in added:
@@ -277,15 +315,26 @@ def load(path=None, *, ablate=False, port=None, model="base", engram=None):
         cfg["base_model_dir"] = cfg["model_dir"]
         cfg["model_dir"] = cfg[MODELS[model]["key"]] if model in MODELS else added[model]
     cfg["model"] = model
+    if model in added and (Path(cfg["model_dir"]) / f"{PREFIX_1214}-00001-of-00007.gguf").is_file():
+        root = Path(cfg["model_dir"]).parent
+        cfg["checkpoint"] = "1214"
+        cfg["draft_dir"] = str(root)
+        if cfg.get("mmproj_file") is not None:
+            cfg["mmproj_file"] = str(root / PROJECTOR_1214)
+    else:
+        cfg["checkpoint"] = "1017"
     # the Engram tables: the one asked for, else the file's `engram:`, else the checkpoint's own
     engrams = added_engrams(cfg, resolve)
     if "engrams" in cfg:
         cfg["engrams"] = engrams
-    chosen = engram if engram is not None else cfg.get("engram", OWN_ENGRAM)
+    preferred = OWN_ENGRAM if cfg["checkpoint"] == "1214" else cfg.get("engram", OWN_ENGRAM)
+    chosen = engram if engram is not None else preferred
     if chosen != OWN_ENGRAM and chosen not in engrams:
         raise ValueError(f"unknown Engram {chosen!r}: {OWN_ENGRAM} is the checkpoint's own; mantic.yaml's `engrams:` "
                          f"names {', '.join(engrams) or 'none'}")
     cfg["engram"] = chosen
+    if cfg["checkpoint"] == "1214" and chosen != OWN_ENGRAM:
+        raise ValueError("1214 requires its own Engram table")
     context =cfg.get("max_context", DEFAULT_CONTEXT)
     if type(context) is not int or not 4096 <= context <= MAX_CONTEXT:
         raise ValueError(f"max_context must be an integer between 4096 and {MAX_CONTEXT}")
@@ -297,19 +346,25 @@ def load(path=None, *, ablate=False, port=None, model="base", engram=None):
     # otherwise - context_pool tokens are reserved when the engine loads (default: max_context, which the
     #   conversations then share), and the conversations hold that many together: beyond it idle ones are parked in
     #   host memory and requests wait for room. The expert pool and the prompt chunk are fixed at the load.
-    dynamic = cfg.get("dynamic_pool", False)
+    dynamic_kv = cfg.get("dynamic_kv", True)
+    if type(dynamic_kv) is not bool:
+        raise ValueError("dynamic_kv must be true or false")
+    dynamic = cfg.get("dynamic_pool", True)
     if type(dynamic) is not bool:
         raise ValueError("dynamic_pool must be true or false")
     pool = cfg.get("context_pool", context)
     if type(pool) is not int or not context <= pool <= SESSIONS * MAX_CONTEXT:
         raise ValueError(f"context_pool must be an integer between max_context ({context}) and {SESSIONS * MAX_CONTEXT}")
+    if dynamic and "context_pool" in cfg:
+        warnings.warn("context_pool is ignored with dynamic pooling. Set dynamic_pool: false to reserve it.",
+                      stacklevel=2)
     memory = cfg.get("container_memory_gb", DEFAULT_CONTAINER_MEMORY_GB)
     if type(memory) is not int or not 32 <= memory <= 4096:
         raise ValueError("container_memory_gb must be an integer between 32 and 4096")
     cfg["container_memory_gb"] = memory
     variant = model if model != "base" else "ablate" if ablate else "base"
     cfg.update(host=cfg.get("host", "127.0.0.1"), port=port if port is not None else cfg.get("port", 18030),
-               model_name=cfg.get("model_name", "ds41"), max_context=context, dynamic_pool=dynamic,
+               model_name=cfg.get("model_name", "ds41"), max_context=context, dynamic_pool=dynamic, dynamic_kv=dynamic_kv,
                context_pool=SESSIONS * context if dynamic else pool,
                # setup: what this model with this Engram is called where each has files of its own - the
                # calibration, the pack's manifest (the variant alone with the checkpoint's own table, as before)
@@ -322,6 +377,7 @@ def load(path=None, *, ablate=False, port=None, model="base", engram=None):
     pack = pack_dir(cfg)
     cfg.update(exe=str(ROOT / "build/mantic-engine"),
                args=["--glm-pack", str(pack), "--max-context", str(context),
+                     *(["--dynamic-kv"] if dynamic_kv else []),
                      *(["--dynamic-pool"] if dynamic else ["--context-pool", str(pool)] if pool != context else []),
                      "--prefill", "auto"],
                tokenizer=str(pack / "tokenizer"), log=str(ROOT / "logs/engine.log"))
@@ -342,7 +398,7 @@ def load(path=None, *, ablate=False, port=None, model="base", engram=None):
     if cfg['env'].get('MANTIC_EXECUTION_PACK'):
         cfg['env']['MANTIC_EXECUTION_PACK'] = resolve(cfg['env']['MANTIC_EXECUTION_PACK'])
     cfg["env"].update(CUDA_VISIBLE_DEVICES="0", HIP_VISIBLE_DEVICES="0",
-                      MANTIC_DS4_DSPARK=str(Path(cfg["draft_dir"]) / DRAFT))
+                      MANTIC_DS4_DSPARK=str(draft_path(cfg)))
     # the tiers' warm-up order (it changes no route): this machine's routing profile when it has one
     # (recorded on the 384-expert checkpoints; the Coder gets it in its own numbering)
     prior = ROOT / "runtime/usage/prior.txt"
@@ -372,6 +428,33 @@ class StalePack(ValueError):
     """The pack was built from other files than the configuration names now: it has to be built again."""
 
 
+def draft_path(cfg):
+    return Path(cfg["draft_dir"]) / (DRAFT_1214 if cfg.get("checkpoint") == "1214" else DRAFT)
+
+
+def verify_1214(cfg, sources, *, prepare=False, progress=None):
+    """Check all release files against the bundle's own checksums before conversion."""
+    from tools.source_integrity import file_hash, stamped_hash
+    folder = Path(cfg["draft_dir"])
+    manifest = folder / "SHA256SUMS"
+    expected = {}
+    for line in manifest.read_text().splitlines():
+        if not line.strip():
+            continue
+        digest, name = line.split(maxsplit=1)
+        if name in expected or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid checksum entry for {name}")
+        expected[name] = digest
+    for path in sources:
+        name = path.relative_to(folder).as_posix()
+        if name not in expected:
+            raise ValueError(f"Missing SHA256SUMS entry for {name}")
+        if prepare:
+            file_hash(path, expected[name], progress=progress)
+        elif stamped_hash(path) != expected[name]:
+            raise StalePack(f"{name} needs verification against SHA256SUMS")
+
+
 def pinned_pack(cfg):
     """Whether the release pins every source of this configuration's pack (config/models.lock.yaml): a built-in
     model with the checkpoint's own Engram table. An added model or another Engram is held to its pack's own record."""
@@ -382,7 +465,7 @@ def validate_assets(cfg, *, binary=True):
     shards, engrams = model_files(cfg)
     required = [*shards, *engrams]
     count = len(required)   # the pack's sources: the shards, then the file or files with the Engram tables
-    required += [Path(cfg["draft_dir"]) / DRAFT,
+    required += [draft_path(cfg),
                  Path(cfg["tokenizer"]) / "vocab.json", Path(cfg["tokenizer"]) / "chat_template.jinja"]
     pack = Path(cfg["args"][1])
     required += [pack / n for n in ("index.txt", "native_experts.txt", "engram.txt", "dense.bin", "shards.txt", "sources.sha256")]
@@ -409,7 +492,9 @@ def validate_assets(cfg, *, binary=True):
     if [p for _, p in entries] != sources:
         raise StalePack('Shard manifest does not match the configured model')
     actual = {p.name for p in Path(cfg["draft_dir"]).glob("*.gguf")}
-    if actual != {DRAFT}:
+    if cfg.get("checkpoint") == "1214":
+        verify_1214(cfg, [*sources, draft_path(cfg), *([Path(cfg["mmproj_file"])] if cfg.get("mmproj_file") else [])])
+    elif actual != {DRAFT}:
         raise ValueError("draft_dir must contain exactly the pinned DSpark GGUF")
     pins = json.loads((ROOT / 'config/models.lock.yaml').read_text())
     if not pinned_pack(cfg):
@@ -459,7 +544,7 @@ def validate_assets(cfg, *, binary=True):
         # the pinned projector: its size, and that it is DeepSeek V4.1's encoder for this width (its SHA-256 is
         # checked once, by hand: README "Images")
         mmproj = Path(cfg['mmproj_file'])
-        if mmproj.stat().st_size != pins['mmproj_bytes']:
+        if cfg.get('checkpoint') != '1214' and mmproj.stat().st_size != pins['mmproj_bytes']:
             raise ValueError(f'The vision projector differs from the pinned one ({pins["mmproj_filename"]}): {mmproj}')
         projector = GGUFFile(mmproj).metadata
         if projector.get('clip.projector_type') != 'deepseek41v' or projector.get('clip.vision.projection_dim') != 5120:

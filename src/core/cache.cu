@@ -12,30 +12,20 @@
 
 namespace mantic::core {
 
-bool Ds41Model::dsv4_snap_copy(bool restore, void* storage) {
+// Save only the sliding history. Speculation slack is never part of a checkpoint.
+// Both eager and lazy allocations put the layer rings next to each other, aligned to 256 bytes.
+bool Ds41Model::dsv4_snap_copy(bool restore, int64_t position, void* storage) {
     FastState* F = fast_;
-    const Ds41Geometry& g = g_;
-    const size_t D = (size_t) g.head_dim;
-    struct Run {
-        void* p;
-        size_t bytes;
-    };
-    std::vector<Run> runs;
-    {
-        // deepseek41: what later positions OVERWRITE - each layer's window ring and the four KV slots' pending even
-        // row (ratio 2: a snapshot at an odd position holds half a pair).  The slots' compressed / index-key rows are
-        // written at their position's row only, and Engram's history is kept per position (V41Engram::hist), so the
-        // position alone restores those; the HC lag and the index selection are per token.
-        for (int il = l0_; il < l1_; ++il) runs.push_back({F->L[(size_t) il].raw, (size_t) ds_ring_ * D * 2});
-        for (int sl = 0; sl < 4; ++sl)
-            if (F->v41_pend[sl] != nullptr) runs.push_back({F->v41_pend[sl], FastState::kV41PendRing * 2 * D * 4});
-    }
-
-    size_t total = 0;
-    for (const auto& r : runs) total += r.bytes;
-    if (storage == nullptr) {
-        if (dsv4_snap_ == nullptr) {
+    const size_t row = (size_t) g_.head_dim * sizeof(uint16_t);
+    const size_t pitch = ((size_t) ds_ring_ * row + 255) & ~(size_t) 255;
+    const size_t width = (size_t) g_.n_swa * row;
+    const size_t layers = (size_t) (l1_ - l0_);
+    const size_t pending = FastState::kV41PendRing * 2 * g_.head_dim * sizeof(float);
+    if (!storage) {
+        if (!dsv4_snap_) {
             if (restore) return false;
+            size_t total = layers * width;
+            for (int sl = 0; sl < 4; ++sl) if (F->v41_pend[sl]) total += pending;
             if (cudaMalloc(&dsv4_snap_, total) != cudaSuccess) {
                 cudaGetLastError();
                 dsv4_snap_ = nullptr;
@@ -44,11 +34,22 @@ bool Ds41Model::dsv4_snap_copy(bool restore, void* storage) {
         }
         storage = dsv4_snap_;
     }
-    uint8_t* at = (uint8_t*) storage;
-    for (const auto& r : runs) {
-        if (cudaMemcpyAsync(restore ? r.p : at, restore ? at : r.p, r.bytes,
-                            cudaMemcpyDeviceToDevice, F->cs) != cudaSuccess) return false;
-        at += r.bytes;
+    auto* at = (uint8_t*) storage;
+    const auto copy = [&](void* live, size_t step, void* saved, size_t packed, size_t bytes, size_t count) {
+        if (!bytes) return true;
+        if (restore) { std::swap(live, saved); std::swap(step, packed); }
+        return cudaMemcpy2DAsync(saved, packed, live, step, bytes, count, cudaMemcpyDeviceToDevice, F->cs) == cudaSuccess;
+    };
+    const size_t start = (size_t) (std::max<int64_t>(0, position - g_.n_swa) % ds_ring_) * row;
+    const size_t first = std::min(width, (size_t) ds_ring_ * row - start);
+    auto* raw = (uint8_t*) F->L[(size_t) l0_].raw;
+    if (!copy(raw + start, pitch, at, width, first, layers) ||
+        !copy(raw, pitch, at + first, width, width - first, layers)) return false;
+    at += layers * width;
+    for (int sl = 0; sl < 4; ++sl) {
+        if (!F->v41_pend[sl]) continue;
+        if (!copy(F->v41_pend[sl], pending, at, pending, pending, 1)) return false;
+        at += pending;
     }
     return true;
 }
@@ -58,7 +59,7 @@ void Ds41Model::dsv41_prefix_setup() {
     if (!enabled || std::atoi(enabled) == 0 || !g_.v41 || split_next_ || l0_ != 0 || l1_ != g_.n_layers)
         return;
     const size_t D = (size_t) g_.head_dim;
-    size_t stride = (size_t) g_.n_layers * ds_ring_ * D * 2;
+    size_t stride = (size_t) g_.n_layers * g_.n_swa * D * 2;
     for (int slot = 0; slot < 4; ++slot)
         if (fast_->v41_pend[slot]) stride += FastState::kV41PendRing * 2 * D * 4;
     // Include the ordinary snapshot in the budget. Reserve before expert-cache sizing, so capture
@@ -99,6 +100,7 @@ void Ds41Model::prefix_snapshots_clear() {
 void Ds41Model::prefix_snapshots_prune(int64_t position) {
     // Compressed KV/index keys and Engram history below position remain append-only. No checkpoint
     // beyond it may survive: a new branch is about to overwrite those positional rows.
+    if (snap_pos_ > position) snap_pos_ = -1;
     for (auto& checkpoint : dsv41_prefix_meta_)
         if (checkpoint.position > position) checkpoint = PrefixCheckpoint{};
 }
@@ -109,7 +111,7 @@ bool Ds41Model::prefix_snapshot_save(size_t slot, const PrefixCheckpoint& checkp
         checkpoint.skip_layer < 0) return false;
     dsv41_prefix_meta_[slot] = PrefixCheckpoint{};
     void* storage = (uint8_t*) dsv41_prefix_arena_ + slot * dsv41_prefix_stride_;
-    if (!dsv4_snap_copy(false, storage) || cudaStreamSynchronize(fast_->cs) != cudaSuccess) return false;
+    if (!dsv4_snap_copy(false, checkpoint.position, storage) || cudaStreamSynchronize(fast_->cs) != cudaSuccess) return false;
     dsv41_prefix_meta_[slot] = checkpoint;
     return true;
 }
@@ -133,7 +135,7 @@ bool Ds41Model::prefix_snapshot_restore(size_t slot) {
     if (slot >= prefix_snapshot_capacity() || dsv41_prefix_meta_[slot].position < 0) return false;
     dspark_settle();
     void* storage = (uint8_t*) dsv41_prefix_arena_ + slot * dsv41_prefix_stride_;
-    if (!dsv4_snap_copy(true, storage) || cudaStreamSynchronize(fast_->cs) != cudaSuccess) {
+    if (!dsv4_snap_copy(true, dsv41_prefix_meta_[slot].position, storage) || cudaStreamSynchronize(fast_->cs) != cudaSuccess) {
         prefix_snapshots_clear();
         return false;
     }
@@ -261,7 +263,10 @@ void Ds41Model::seq_drop(int i, int64_t keep) {
     if (i < arena_.size() && arena_.extent(i).cap > 0) {
         const bool changed = arena_.trim(i, keep);   // (keep 0: all of it)
         std::string why;   // (the memory of the rows it gave up goes back to the expert pool's tail)
-        if (changed && !elastic_sync(why)) std::fprintf(stderr, "glm cache: %s\n", why.c_str());
+        if (changed && !elastic_sync(why)) {
+            mapping_failed_ = true;
+            std::fprintf(stderr, "glm cache: %s\n", why.c_str());
+        }
     }
     if (i == seq_cur_) {
         pos_ = 0;
@@ -444,15 +449,22 @@ bool Ds41Model::seq_unpark(int i, Parked& in, std::string& err) {
 // sequences in use leave no room, the driver is asked to give one up (seq_make_room: the serve loop drops an idle
 // conversation).  Then the memory: the granules under the new rows come from the expert pool's tail (elastic_sync),
 // before anything is queued that writes them - every caller asks before its work.
-bool Ds41Model::seq_ensure(int64_t end, std::string& err) {
+bool Ds41Model::seq_ensure(int64_t end, std::string& err, bool decode, const int64_t* pending) {
     seq_full_ = false;
+    if (mapping_failed_) {
+        err = "engine restart required: context mapping is inconsistent";
+        return false;
+    }
     if (arena_.pool() == 0 || end <= arena_.usable(seq_cur_)) return true;
     FastState* F = fast_;
     if (F == nullptr) return true;
+    SeqArena before;
     for (;;) {
+        before = arena_;  // after any eviction and before growing or shrinking any extent
         int64_t used[kSeqs] = {};
-        for (int q = 0; q < n_seqs_; ++q) used[q] = seq_used(q);
-        if (arena_.ensure(seq_cur_, end, used)) break;
+        for (int q = 0; q < n_seqs_; ++q)
+            used[q] = std::max(seq_used(q), pending ? pending[q] : int64_t{0});
+        if (arena_.ensure(seq_cur_, end, used, decode)) break;
         if (!seq_make_room || !seq_make_room(seq_cur_, end)) {
             seq_full_ = true;
             err = "deepseek41: the context pool is full (" + std::to_string(arena_.held()) + " of " +
@@ -462,22 +474,27 @@ bool Ds41Model::seq_ensure(int64_t end, std::string& err) {
         }
     }
     if (!elastic_sync(err)) {
-        // (no memory for the rows after all: the extent is what its sequence holds, as before the call)
-        arena_.trim(seq_cur_, seq_used(seq_cur_));
+        arena_ = std::move(before);
         std::string why;
-        elastic_sync(why);
-        seq_full_ = true;
+        if (!elastic_sync(why)) {
+            mapping_failed_ = true;
+            err = "engine restart required: " + err + " (context rollback failed: " + why + ")";
+        }
+        // Only logical exhaustion sets seq_full_. CUDA failures must reach the client.
         return false;
     }
     seq_point();
     return true;
 }
 
-void Ds41Model::seq_trim(int i) {
+void Ds41Model::seq_trim(int i, int64_t keep) {
     if (i < 0 || i >= n_seqs_ || i >= arena_.size() || arena_.extent(i).cap == 0) return;
-    if (!arena_.trim(i, seq_used(i))) return;
+    if (!arena_.trim(i, std::max(keep, seq_used(i)))) return;
     std::string why;
-    if (!elastic_sync(why)) std::fprintf(stderr, "glm cache: %s\n", why.c_str());
+    if (!elastic_sync(why)) {
+        mapping_failed_ = true;
+        std::fprintf(stderr, "glm cache: %s\n", why.c_str());
+    }
     if (i == seq_cur_) seq_point();
 }
 
@@ -535,7 +552,7 @@ bool Ds41Model::tail_budget(int keep_rows, std::string& err) {
     int64_t pool = std::min<int64_t>((int64_t) n_seqs_ * home, most);
     if (n_seqs_ > 1 && pool_ctx_ > 0) pool = std::min(pool, std::max(home, (pool_ctx_ + A - 1) / A * A));
     if (n_seqs_ == 1) pool = home;
-    arena_ = SeqArena(pool, n_seqs_, home);
+    arena_ = SeqArena(pool, n_seqs_, home, kv_dynamic_);
     const size_t at_most = rows_.bound(pool);
     std::fprintf(stderr, "deepseek41: CUDA%d the conversations hold up to %lld positions together%s (%d of %lld tokens "
                          "each): up to %.2f GB of the tail's %.2f, which keeps %d of its %d slot rows then%s\n",
@@ -682,10 +699,11 @@ bool Ds41Model::elastic_sync(std::string& err) {
     }
     ok = ok && fast::cuda_ok(cudaStreamSynchronize(F->cs), "glm cache: new rows", err);
     if (!ok) return false;
-    if (!pool_dynamic_) return true;   // (the pool and the prompt chunk are what the load made them)
-    if (vmap_->stock() > 0 && !tail_give(err)) return false;
-    prefill_fit_now();
-    {   // (a line a change: a prompt's rows, an answer's next 16,384 positions, a conversation that left)
+    if (pool_dynamic_) {
+        if (vmap_->stock() > 0 && !tail_give(err)) return false;
+        prefill_fit_now();
+    }
+    {   // (a line a change: a prompt's rows, an answer's next block, a conversation that left)
         size_t n_drop = 0;
         for (const Run& d : drop) n_drop += d.g1 - d.g0;
         char why[112];
@@ -720,7 +738,7 @@ bool Ds41Model::snapshot_save() {
                                 cudaMemcpyDeviceToDevice, m->fast_->cs);
         m->snap_pos_ = pos_;
         {
-            const bool ok = m->dsv4_snap_copy(false);
+            const bool ok = m->dsv4_snap_copy(false, pos_);
             const bool synced = cudaStreamSynchronize(m->fast_->cs) == cudaSuccess;
             if (!ok || !synced) {
                 m->snap_pos_ = -1;
@@ -749,7 +767,7 @@ bool Ds41Model::snapshot_restore() {
                 cudaMemcpyAsync(m->state_ + m->kda_S_[(size_t) il], m->snap_ + (size_t) k++ * run, run * sizeof(float),
                                 cudaMemcpyDeviceToDevice, m->fast_->cs);
         {
-            if (!m->dsv4_snap_copy(true)) { cudaSetDevice(dev_); return false; }
+            if (!m->dsv4_snap_copy(true, m->snap_pos_)) { cudaSetDevice(dev_); return false; }
         }
 
         if (cudaStreamSynchronize(m->fast_->cs) != cudaSuccess) { cudaSetDevice(dev_); return false; }

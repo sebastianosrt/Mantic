@@ -369,7 +369,8 @@ def run(args):
                               "prompt_ids_sha256": case["ids_sha256"], "output_sha256": ids_hash(output),
                               "output_ids": output, "sampling": sampling, "prefill_ms": pp_ms, "decode_ms": tg_ms,
                               "prefill_tps": 1000 * (n_prompt - cached) / pp_ms if pp_ms > 0 else None,
-                              "decode_tps": 1000 * n_out / tg_ms if tg_ms > 0 else None,
+                              "decoded_intervals": max(0, n_out - 1),
+                              "decode_tps": 1000 * (n_out - 1) / tg_ms if n_out > 1 and tg_ms > 0 else None,
                               "ttft_s": first - start, "wall_s": end - start, "finish": fields[5],
                               "drafts_accepted": int(fields[6]), "drafts_offered": int(fields[7])}
                     if trajectory:

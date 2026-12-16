@@ -396,8 +396,7 @@ void Ds41Model::fast_service() {
                     F->scratch_uses.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            if (F->phase_aware) F->phase_policy.route(il, F->cnt);
-            else F->cnt_events += (uint64_t) K;
+            F->cnt_events += (uint64_t) K;
             if (F->cnt_events >= 32768) {
                 F->cnt_events = 0;
                 for (auto& c : F->cnt) c >>= 1;
@@ -861,8 +860,9 @@ void Ds41Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
     const size_t c0 = std::min(len, (size_t) chunk * piece), c1 = std::min(len, c0 + piece);
     if (c1 > c0 && execution_pack_ && execution_pack_->read_part(il, e, role,
             blob + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0, c0, c1-c0)) return;
-    if (c1 > c0)
-        read_slice(sh, off + c0, c1 - c0, blob + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0);
+    if (c1 > c0 && !read_slice(sh, off + c0, c1 - c0,
+                                 blob + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0))
+        fast_->read_failed.store(true, std::memory_order_release);
 }
 
 // ---- LOOKAHEAD, for the route of layer il (service thread, F->mu held): score the predictions made for this layer

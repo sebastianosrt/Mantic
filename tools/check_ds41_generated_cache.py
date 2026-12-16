@@ -171,8 +171,8 @@ def main():
                         if args.followup_tokens > 1:
                             require(cached['output_tokens'] == replay['output_tokens'] == args.followup_tokens,
                                     'Matched decode arms must complete the same output budget')
-                            row.update(cached_decode_tps=1000 * args.followup_tokens / cached['decode_ms'],
-                                       replay_decode_tps=1000 * args.followup_tokens / replay['decode_ms'],
+                            row.update(cached_decode_tps=1000 * (args.followup_tokens - 1) / cached['decode_ms'],
+                                       replay_decode_tps=1000 * (args.followup_tokens - 1) / replay['decode_ms'],
                                        decode_ratio=replay['decode_ms'] / cached['decode_ms'])
                     data['pairs'].append(row)
                     save()

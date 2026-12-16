@@ -129,7 +129,7 @@ public:
         double pool_gb = 0, ram_gb = 0;
         uint64_t mirror_b0 = 0, mirror_b1 = 0;   // expert bytes read from the shards' drive / the mirror (MANTIC_MIRROR)
     };
-    FastStats fast_stats() const;
+    FastStats fast_stats(bool occupancy = true) const;
     /// The run's facts for the server's INFO line (Abyss Terminal): the lane that computes the RAM tier's experts
     /// ("cpu" / "igpu" / "off"), the drafter ("dspark" / "none"), expert deferral, a shard mirror, an expert helper
     /// card.
@@ -206,20 +206,24 @@ public:
     /// conversation's max_context) is reserved at the load, before the expert pool is sized, and the conversations
     /// hold that many positions together - the pool and the prompt chunk never change after the load.
     /// context_pool() is what the load made of it.
-    void set_context_pool(int64_t positions, bool dynamic = false) {
+    /// dynamic_kv sizes each extent and its prefill masks by demand, independently of the backing pool.
+    void set_context_pool(int64_t positions, bool dynamic = false, bool dynamic_kv = false) {
+        kv_dynamic_ = dynamic_kv;
         pool_ctx_ = positions;
         pool_dynamic_ = dynamic;
     }
     int64_t context_pool() const { return arena_.pool(); }
     bool dynamic_pool() const { return pool_dynamic_; }
+    bool dynamic_kv() const { return kv_dynamic_; }
     /// Room for positions [0, end) of the bound sequence, before they are written (the token path, the windows and
     /// the prompt path ask by themselves): its extent grows, the memory under the new rows comes from the expert
     /// pool's tail, and when the sequences in use leave no room seq_make_room is asked to give one up.  false, with
     /// `err`: no room.
-    bool seq_ensure(int64_t end, std::string& err);
+    /// pending holds minimum ends for earlier groups in the same verify window.
+    bool seq_ensure(int64_t end, std::string& err, bool decode = false, const int64_t* pending = nullptr);
     /// Sequence i's extent cut back to what it holds (after a request: a conversation that went back to an earlier
     /// state, or stopped far short of what was mapped for it); the memory goes back to the expert pool.
-    void seq_trim(int i);
+    void seq_trim(int i, int64_t keep = 0);
     /// The last seq_ensure failed because the sequences in use left no room (a forward or a window that returned
     /// false for that reason has changed nothing: the caller may end the answer there instead of failing).
     bool seq_full() const { return seq_full_; }
@@ -272,7 +276,7 @@ public:
 
     /// Appends `tokens` to the current sequence and writes the LAST token's logits (n_vocab f32)
     /// to `logits_out`.  State persists across calls; call `reset` between sequences.
-    bool forward(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err);
+    bool forward(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err, bool need_argmax = true);
     /// The DEVICE pointer of the last forward()'s logits (n_vocab floats) - for
     /// mantic::kernels::sample_tokens, which is a kernel and takes device memory (see sampler.hpp).
     const float* device_logits() const { return sc_ + sc_logits; }
@@ -453,7 +457,8 @@ public:
     // deepseek4: the raw window ring's rows - the window (n_swa) plus kSpecSlack, so a verify window's rejected tokens
     // (positions past the committed ones) never overwrite a key a later query still reads: rolling them back is then
     // only the position (the compressor rings and compressed caches are rewritten in order anyway)
-    static constexpr int kSpecSlack = 4;
+    static constexpr int kVerifyMax = 8;
+    static constexpr int kSpecSlack = kVerifyMax - 1;
     int ds_ring_ = 0;
     // ---- deepseek41 (src/core/attention.cu): the token path, prompt chunks (their attention a token at a time),
     // snapshots and verify windows (dsv4_verify.cu, the batched kind); no layer splits
@@ -493,6 +498,7 @@ public:
     bool dsv41_engram_window_add(int il, int t, float* R, std::string& err);
     void* vb_ = nullptr;                                   // the verify window's buffers (dsv4_verify.cu)
     bool verify_alloc(std::string& err);
+    void verify_destroy();
     // columns tb .. tb + n - 1 on stream s (the batched window: all of them on the compute stream; the pipelined one:
     // a token on its own stream; verify_moe's route waits for wait_ev and records done_ev when they are set)
     bool verify_attn_v41(int il, int64_t p0, int tb, int n, cudaStream_t s, std::string& err);   // deepseek41's
@@ -517,7 +523,7 @@ public:
     // one part's share of a window (verify): its layers on the columns' residuals in its own buffers, then, a part
     // before the last, the columns' residuals into the next part's (the host hop), else the head, the logits and the
     // argmax; the last part records its buffers' done event
-    bool verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, std::string& err);   // deepseek41's (one part)
+    bool verify_part_v41(const std::vector<int32_t>& toks, int64_t p0, std::string& err, bool need_logits, bool need_argmax);   // deepseek41's (one part)
     const Ds41Model* verify_tail() const;
     // the conversation snapshot's deepseek4 state: every layer's window ring and compressor rings (the compressed
     // caches are append-only by position - a row is written exactly when it becomes visible - so the position alone
@@ -528,7 +534,7 @@ public:
     std::array<PrefixCheckpoint, kPrefixCheckpoints> dsv41_prefix_meta_{};
     PrefixCheckpoint dsv41_prefix_resume_{};
     void dsv41_prefix_setup();
-    bool dsv4_snap_copy(bool restore, void* storage = nullptr);
+    bool dsv4_snap_copy(bool restore, int64_t position, void* storage = nullptr);
     size_t dsv4_snap_bytes() const;
     size_t snap_state_bytes() const;
     // a resident sequence's own state while it is NOT bound (the bound one's lives in the members the code has always
@@ -546,8 +552,10 @@ public:
     };
     std::array<Seq, kSeqs> seqs_{};
     int n_seqs_ = 1, seq_cur_ = 0;
+    bool mapping_failed_ = false;    // a mapping change could not be rolled back
     bool seq_full_ = false;           // seq_ensure's last answer was "no room"
     int64_t pool_ctx_ = 0;
+    bool kv_dynamic_ = false;         // tight prompt extents and masks, bounded decode growth
     bool pool_dynamic_ = false;       // the rows' memory comes out of the expert pool's tail (else: reserved at the load)
     size_t pool_reserve_unseen_ = 0;  // ... the part of that reserve the driver's free-memory figure does not show
     SeqArena arena_;
@@ -585,8 +593,8 @@ public:
                                  engram_detail::CudaProfile* profile = nullptr);
     bool fast_setup(std::string& err);
     void fast_destroy();
-    bool forward_fast(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err);
-    bool fast_token(int32_t token, std::string& err);
+    bool forward_fast(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err, bool need_argmax);
+    bool fast_token(int32_t token, std::string& err, bool need_argmax);
     void fast_gap_mark(std::chrono::steady_clock::time_point tw);   // MANTIC_GAP_PROF: a token is ready
     bool fast_layers(int64_t p, bool hop_in, std::string& err);
     bool fast_moe(int il, bool& pf_pending, std::string& err);   // one MoE FFN (x -> ffn)
@@ -597,7 +605,7 @@ public:
     void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[16]);   // [fast::kMaxK]   // LOOKAHEAD
     void fast_ahead_reader();
     bool fast_boundary(std::string& err);                  // between tokens: apply finished promotions
-    int fast_sample(mantic::kernels::SamplerParams& sp, std::string& err);   // this half's logits, sampled on its stream
+    int fast_sample(mantic::kernels::SamplerParams& sp, std::string& err, const float* logits = nullptr);   // this half's logits, sampled on its stream
     int64_t ram_budget_ = -1;                              // bytes of pinned RAM tier for this half (-1: derive)
     float* snap_ = nullptr;                                // the saved KDA states + conv histories (this half)
     // the DSA indexer's key / gate caches (ik, ig) are read only to pool each kpool-position block, so the fast path
@@ -630,7 +638,6 @@ public:
     /// verify_sample(i): the sampler on those logits.  spec_rewind(pos): drop the window's tail (positions >= pos):
     /// only the position moves (kSpecSlack keeps the window ring's older keys).  A layer split runs the window part
     /// after part (each part's columns hop to the next through pinned host memory, as a token's residual does).
-    static constexpr int kVerifyMax = 8;
     bool verify_ready() const;
     /// The refusal-direction edit (src/core/abl.cu) - uncensoring at run time, on every write into the residual
     /// (or, an ABL1 file, the attention / shared-expert outputs it names).  abl_load: an ABL1 / ABL2 file (--uncensor;
@@ -645,7 +652,9 @@ public:
     void abl_enable(bool on);
     bool abl_capture(bool on, std::string& err);
     bool abl_captured(std::vector<float>& out);
-    bool verify(const std::vector<int32_t>& toks, std::string& err);
+    enum class VerifyOutput { state_only, logits, logits_and_argmax };
+    bool verify(const std::vector<int32_t>& toks, std::string& err,
+                VerifyOutput output = VerifyOutput::logits_and_argmax);
     /// A JOINT window: columns of several resident sequences in one pass - a group each, its tokens from that
     /// sequence's position.  The dense weights are read once for all of them and the experts are routed together, as
     /// for a draft window's columns; each group reads and writes its own sequence's rings and rows.  Afterwards
@@ -658,7 +667,8 @@ public:
         const int32_t* toks = nullptr;
         int n = 0;
     };
-    bool verify_joint(const JointGroup* groups, int n_groups, std::string& err, int* failed_group = nullptr);
+    bool verify_joint(const JointGroup* groups, int n_groups, std::string& err, int* failed_group = nullptr,
+                      VerifyOutput output = VerifyOutput::logits_and_argmax);
     /// The window's buffers now (verify() allocates them at its first call): false, with `err`, when there is no
     /// verify path or they do not fit - nothing has moved, and the caller can take another path.
     bool verify_prepare(std::string& err);
@@ -706,7 +716,7 @@ public:
     unsigned char* pf_keep_ = nullptr;
     bool pf_keep_packed_ = false;   // only pf_keep_; the decode and verify masks stay byte-addressed
     bool prefill_v41_mask_packed() const;
-    size_t prefill_v41_row() const;   // those two per row, in bytes (0: not deepseek41)
+    size_t prefill_v41_row(int64_t prompt_end = 0) const;   // those two per row, in bytes (0: not deepseek41)
     void prefill_executor_setup();                        // optional bounded host/HIP reservation before READY
     void dsv41_engram_prompt_stop();                       // wake and drain request-local Engram producer
     bool prefill_setup(std::string& err);                  // in fast_setup: sizes, host buffers (no device memory)
@@ -715,13 +725,13 @@ public:
     void prefill_fit_pool(int64_t slots);                   // recheck auto sizing after draft/cache allocations
     size_t prefill_trim_prestage(size_t max_borrow);       // ... at most this many: a smaller prestage buffer (the new bytes)
     bool prefill_bind(uint8_t* region, size_t bytes, std::string& err);   // its buffers inside the borrowed region
-    size_t prefill_carve(int T);                           // ... laid out for chunks of T (the bytes it uses)
+    size_t prefill_carve(int T, int64_t prompt_end = 0);                           // ... laid out for chunks of T (the bytes it uses)
     bool prefill_lend(std::string& err);                    // the tail slots -> the prompt path (drops their experts)
     bool prefill_return(std::string& err);                  // ... and back to the expert pool
     void prefill_destroy();
     void prefill_cap(int T, const char* why);              // its pinned staging for chunks of at most T
     void prefill_settle(double pinned_share);              // --prefill auto's lend cap from the pinned share (85/90%)
-    std::pair<size_t, size_t> prefill_bytes_for(size_t T) const;   // a chunk's device buffers {kept rows, scratch}
+    std::pair<size_t, size_t> prefill_bytes_for(size_t T, int64_t prompt_end = 0) const;   // a chunk's device buffers {kept rows, scratch}
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {

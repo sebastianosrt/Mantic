@@ -4446,6 +4446,7 @@ bool moe_supported(int type) {   // moe_gate_up's and moe_down's instantiations
            type == 7 || type == 8 || type == 42;   // (Qwen3.8 GGUFs: unsloth's Q5_1 / Q8_0, ISTA's Q2_0 down experts)
 }
 
+void check_launch(const char* operation) { launch_check(operation); }
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed) + row_conversion::launch_errors(); }
 void helper_launch_begin() {
     g_helper_error = cudaSuccess;

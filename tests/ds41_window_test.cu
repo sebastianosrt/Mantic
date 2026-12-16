@@ -1,5 +1,6 @@
 #include "kernels/cuda/attention_common.hpp"
 #include "kernels/cuda/attention.hpp"
+#include "mantic/model.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -126,6 +127,30 @@ void index_case(int ratio, int p0, int T, bool compact, bool bench = false) {
     }
 }
 
+// Materialize keys only as each scalar query becomes legal. A pre-populated
+// scalar reference would share the bug if a future write evicted a live key.
+void causal_window_case(int p0, int T) {
+    using Model = mantic::core::Ds41Model;
+    constexpr int H=64, D=512, swa=128, ring=swa+Model::kSpecSlack;
+    static_assert(ring >= swa + Model::kVerifyMax - 1);
+    Buffer<float> q(T*H*D), o(T*H*D), ref(T*H*D), sink(H), part(T*H*64*(D+2));
+    Buffer<uint16_t> raw(ring*D);
+    Buffer<unsigned char> oq(T*H*D/32*36);
+    q.put(std::vector<float>(T*H*D));
+    sink.put(std::vector<float>(H));
+    const auto rope=ds::make_rope(64,10000.f,1.f,0.f,0,0.f,0.f);
+    std::vector<uint16_t> rows(ring*D);
+    for (int t=0;t<T;++t) {
+        rows[((p0+t)%ring)*D]=0x3c00;
+        raw.put(rows);
+        ds::attend(q.p+(size_t)t*H*D,raw.p,ring,swa,nullptr,nullptr,0,sink.p,H,D,64,rope,p0+t,
+                   ref.p+(size_t)t*H*D,nullptr,t);
+    }
+    require(ds::attend_window(q.p,raw.p,ring,swa,nullptr,nullptr,512,0,sink.p,H,D,64,rope,p0,T,
+                              o.p,oq.p,part.p,nullptr),"causal window dispatch rejected");
+    require(ref.get(T*H*D)==o.get(T*H*D),"future write changed earlier attention");
+}
+
 void attention_case(int ratio,int p0,int T,bool bench) {
     constexpr int H=64,D=512,swa=128,ring=swa+8,top=512,nrot=64;
     const int nc=ratio?(p0+T)/ratio:0;
@@ -224,6 +249,7 @@ int main(int argc,char**argv) {
             index_case(ratio,p,T,false);
             if((p+1)/ratio>16384)index_case(ratio,p,T,true);
         }
+        for(int p:{127,134,1024})for(int T=1;T<=mantic::core::Ds41Model::kVerifyMax;++T)causal_window_case(p,T);
         for(int ratio:{0,1,2})for(int T:{1,3,8})attention_case(ratio,32765,T,bench);
         ck(cudaDeviceSynchronize());
         std::puts("PASS: verify score/selection/attention and quantization match the scalar calls exactly");

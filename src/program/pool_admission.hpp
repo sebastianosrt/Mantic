@@ -64,16 +64,19 @@ public:
     }
     /// It is first in line, its reservation fits beside the ones of the requests that have started, and none of
     /// those waits to grow (a request in flight comes before one that is not).
-    bool may_start(int w) const {
-        return !line_.empty() && line_.front() == w && reserved() + need_[(size_t) w] <= pool_ && !any_growing();
+    bool may_start(int w, bool exclusive = false) const {
+        return exclusive_ < 0 && (!exclusive || !reserved()) &&
+               !line_.empty() && line_.front() == w && reserved() + need_[(size_t) w] <= pool_ && !any_growing();
     }
-    void start(int w) {
+    void start(int w, bool exclusive = false) {
+        if (exclusive) exclusive_ = w;
         leave_line(w);
         started_[(size_t) w] = true;
         order_[(size_t) w] = ++clock_;
     }
     /// Its request is over (or gave up waiting): the reservation and its place in line are released.
     void finish(int w) {
+        if (exclusive_ == w) exclusive_ = -1;
         leave_line(w);
         started_[(size_t) w] = growing_[(size_t) w] = ended_[(size_t) w] = false;
         need_[(size_t) w] = 0;
@@ -123,6 +126,7 @@ private:
             if (started_[i] && growing_[i] && !ended_[i]) return true;
         return false;
     }
+    int exclusive_ = -1;  // calibration changes the global CPU lane
     int64_t pool_;
     std::vector<int64_t> need_;
     std::vector<uint64_t> order_;   // when each started (stuck: the last one ends)

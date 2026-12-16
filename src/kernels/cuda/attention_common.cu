@@ -2,6 +2,7 @@
 //
 // Transcribed from llama.cpp's deepseek4 graph (src/models/deepseek4.cpp, MIT) and ggml's CUDA rope (rope.cu: the
 // NORM-mode rope_yarn, offset by ggml_rope_set_offset); docs/deepseek4/SPEC.md has the math these kernels follow.
+#include "kernels/cuda/fast.hpp"
 #include "kernels/cuda/attention_common.hpp"
 
 #include <cuda_fp16.h>
@@ -2085,10 +2086,16 @@ __global__ void __launch_bounds__(1024) dspark_head_kernel(const float* __restri
     }
 }
 
-// a row of the drafter's Markov chain: m = w1[*prev] (rank 256, F16), out[v] = logits[v] + w2[v] . m (Q8_0 rows of
-// 256 - V4.1's drafter: F16 rows - a warp a row, lane l the values 8 l .. 8 l + 7); block 0 also the confidence
+// a row of the drafter's Markov chain: m = w1[*prev] (rank 256, F16/BF16), out[v] = logits[v] + w2[v] . m (Q8_0 rows of
+// 256 - V4.1's drafter: F16/BF16 rows - a warp a row, lane l the values 8 l .. 8 l + 7); block 0 also the confidence
 // sigmoid(cp . [h; m] (+ *cb, V4.1's bias))
-template <bool F16W>
+template <bool BF16>
+__device__ float markov_value(__half w) {
+    if constexpr (BF16) return __uint_as_float((unsigned) __half_as_ushort(w) << 16);
+    return __half2float(w);
+}
+
+template <bool F16W, bool BF16 = false>
 __global__ void __launch_bounds__(256) dspark_markov_kernel(const float* __restrict__ logits,
                                                             const void* __restrict__ w2v,
                                                             const __half* __restrict__ w1, int n_vocab,
@@ -2101,7 +2108,7 @@ __global__ void __launch_bounds__(256) dspark_markov_kernel(const float* __restr
     __shared__ float sh[32];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int pv = *prev;
-    for (int i = tid; i < RANK; i += blockDim.x) s_m[i] = __half2float(w1[(size_t) pv * RANK + i]);
+    for (int i = tid; i < RANK; i += blockDim.x) s_m[i] = markov_value<BF16>(w1[(size_t) pv * RANK + i]);
     __syncthreads();
     if (blockIdx.x == 0) {
         float a = 0.0f;
@@ -2119,7 +2126,7 @@ __global__ void __launch_bounds__(256) dspark_markov_kernel(const float* __restr
             const __half* r = w2 + (size_t) v * RANK + j0;
             float acc = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc += __half2float(r[j]) * s_m[j0 + j];
+            for (int j = 0; j < 8; ++j) acc += markov_value<BF16>(r[j]) * s_m[j0 + j];
             acc = warp_sum(acc);
             if (lane == 0) out[v] = logits[v] + acc;
         }
@@ -2551,8 +2558,7 @@ __global__ void idx_compare_kernel(const int* __restrict__ a, const int* __restr
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) std::fprintf(stderr, "dsv4_fast %s: %s\n", what, cudaGetErrorString(e));
+    mantic::kernels::fast::check_launch(what);
 }
 
 }  // namespace
@@ -3315,8 +3321,12 @@ void dspark_markov(const float* logits, const void* w2, const uint16_t* w1, int 
 }
 void dspark_markov_f16(const float* logits, const uint16_t* w2, const uint16_t* w1, int n_vocab, const int* prev,
                        const float* cp, const float* cb, const float* h, int n_embd, float* out, float* conf,
-                       cudaStream_t s) {
-    dspark_markov_kernel<true><<<1024, 256, 0, s>>>(logits, w2, (const __half*) w1, n_vocab, prev, cp, cb, h, n_embd,
+                       cudaStream_t s, bool bf16) {
+    if (bf16)
+        dspark_markov_kernel<true, true><<<1024, 256, 0, s>>>(logits, w2, (const __half*) w1, n_vocab, prev, cp, cb,
+                                                              h, n_embd, out, conf);
+    else
+        dspark_markov_kernel<true><<<1024, 256, 0, s>>>(logits, w2, (const __half*) w1, n_vocab, prev, cp, cb, h, n_embd,
                                                     out, conf);
     check("dspark_markov_f16");
 }

@@ -127,10 +127,20 @@ def service_info(cfg: dict) -> dict:
             "log": cfg.get("log"), "gpus": [0], "vram": {0: 24}}
 
 
+def model_folders(config):
+    """Resolve names without trying to open each model's shards or vision assets."""
+    base = load(config, model="base", engram=OWN_ENGRAM)
+    folders = {name: base[spec.get("key", "model_dir")] for name, spec in MODELS.items()}
+    return base, {**folders, **base.get("models", {})}
+
+
 def model_rows(config) -> list:
     """The models of a configuration - the built-in ones, then `models:` - with what each needs before a start."""
     rows = []
-    for name in (*MODELS, *load(config).get("models", {})):
+    _, folders = model_folders(config)
+    for name, folder in folders.items():
+        if name in MODELS and not Path(folder).is_dir():
+            continue
         row = {"name": name, "quant": setup_model.quant_label(MODELS[name]["prefix"]) if name in MODELS else "",
                "bytes": None, "steps": [], "blocked": None, "folder": None}
         try:
@@ -152,13 +162,18 @@ def model_rows(config) -> list:
 def engram_rows(config, model: str) -> list:
     """The Engram tables a model can read - the checkpoint's own, then `engrams:` - each with what the model needs
     before a start with it; `default` marks the one a start reads when none is chosen (mantic.yaml's `engram:`)."""
-    base = load(config)
+    base = load(config, model="base", engram=OWN_ENGRAM)
+    preferred = setup_model.configured(config).get("engram", OWN_ENGRAM)
     rows = []
+    own_only = False
     for name in (OWN_ENGRAM, *base.get("engrams", {})):
         row = {"name": name, "quant": "", "bytes": None, "steps": [], "blocked": None, "where": None,
-               "default": name == base["engram"]}
+               "default": name == preferred}
         try:
             cfg = load(config, model=model, engram=name)
+            own_only = cfg["checkpoint"] == "1214"
+            if own_only:
+                row["default"] = True
             _, tables = model_files(cfg)
             row["where"] = str(tables[0] if len(tables) == 1 else tables[0].parent)
             row["quant"] = setup_model.engram_label(tables)
@@ -167,6 +182,8 @@ def engram_rows(config, model: str) -> list:
         except (OSError, ValueError) as e:
             row["blocked"] = str(e)
         rows.append(row)
+        if own_only:
+            break
     return rows
 
 
@@ -200,8 +217,7 @@ class Quit(Exception):
 
 def add_model(ui, config):
     """`a`: a folder of shards as a model of mantic.yaml -> its name (None: given up)."""
-    base = load(config)
-    known = {name: load(config, model=name)["model_dir"] for name in (*MODELS, *base.get("models", {}))}
+    base, known = model_folders(config)
 
     def folder_problem(value):
         if not value:
@@ -215,9 +231,8 @@ def add_model(ui, config):
             return "lowercase letters, digits, '.', '_' and '-' (at most 40), and not a built-in model's name"
         return f"{value} is a model already" if value in known else None
     folder = ui.text("Add a model folder",
-                     "The folder that holds the model's shards (<name>-00001-of-0000N.gguf ...): any GGUF quant of "
-                     "DeepSeek-V4.1-Flash-1017 with its 384 experts. The last shard, the Engram table's, may be "
-                     "missing: the installed one is used.",
+                     "Choose a DeepSeek V4.1 Flash shard folder or its parent if it has one quantization. "
+                     "1214 IQ2_XXS needs all seven shards. A 1017 model can use the installed Engram table.",
                      str(Path(base["model_dir"]).parent) + "/", folder_problem, folders=True)
     if folder is None:
         return None
@@ -235,7 +250,7 @@ def add_model(ui, config):
 
 def add_engram(ui, config):
     """`e`: a folder (or file) with Engram tables as an Engram of mantic.yaml -> its name (None: given up)."""
-    base = load(config)
+    base = load(config, model="base")
     known = dict(base.get("engrams", {}))
 
     def folder_problem(value):
@@ -275,20 +290,30 @@ def pick_model(ui, config, default=None):
     """The picker: -> (the row of the model to start, the row of the Engram it reads).  Quit raises Quit; a folder
     added shows the list again.  The Engram is asked for when there is more than the checkpoint's own."""
     while True:
+        try:
+            removed = setup_model.prune_missing_models(config)
+            if removed:
+                ui.ok("Removed missing model folders from the list — " + ", ".join(removed))
+        except (OSError, ValueError) as e:
+            ui.ok(f"Could not update the model list in {Path(config).name}. {e}")
         rows = model_rows(config)
         options = [row_option(row) for row in rows] + [
             ("Add a model folder ...", None, "A folder with another quant's shards becomes a model of mantic.yaml."),
             ("Add an Engram folder ...", None, "A folder with the Engram tables at another quantization becomes a "
                                                "choice for every model."),
             ("Quit", None, "")]
-        at = next((i for i, row in enumerate(rows) if row["name"] == default), 0)
+        preferred = default or setup_model.configured(config).get("default_model", "base")
+        at = next((i for i, row in enumerate(rows) if row["name"] == preferred), 0)
         pick = ui.choose("Which model?", ["Enter starts it. A model that was never served here is set up first: its "
                                           "pack, then its prefill calibration."], options, at,
                          keys={"a": len(rows), "e": len(rows) + 1, "q": len(rows) + 2})
         if pick == len(rows) + 2:
             raise Quit
         if pick == len(rows):
-            default = add_model(ui, config) or default
+            try:
+                default = add_model(ui, config) or default
+            except (OSError, ValueError) as e:
+                ui.ask(f"Could not add that model. {e}", ["Back"], "Back")
             continue
         if pick == len(rows) + 1:
             add_engram(ui, config)
@@ -406,7 +431,7 @@ def flow(ui, config, port=None):
             try:   # (the configuration it was started with: its port, its key, its log)
                 cfg = json.loads((root() / "runtime/effective-config.json").read_text())
             except (OSError, ValueError):
-                cfg = load(config, model=serving if serving in (*MODELS, *load(config).get("models", {})) else "base")
+                cfg = load(config, model=serving if serving in model_folders(config)[1] else "base")
             ui.model(serving)
         else:
             ui.step(PICK, "Model")
@@ -1045,7 +1070,7 @@ def main(argv=None) -> int:
         return 2
     config = Path(a.config or root() / "mantic.yaml").resolve()
     try:
-        load(config, port=a.port)                       # (a configuration that cannot load: said before the screen)
+        load(config, model="base", engram=OWN_ENGRAM, port=a.port)         # stale model entries are handled inside the picker
     except (OSError, ValueError) as e:
         print(f"mantic: {e}", file=sys.stderr)
         return 1

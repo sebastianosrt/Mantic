@@ -53,6 +53,7 @@ bool moe_supported(int type);
 /// Kernel launches of this family that failed since the process started (each is also printed); the forward
 /// that sees the count grow reports an error instead of computing on.
 int launch_errors();
+void check_launch(const char* operation);
 // Optional helper launches report errors to their own service thread, without poisoning the primary.
 void helper_launch_begin();
 cudaError_t helper_launch_end();

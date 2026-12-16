@@ -8,6 +8,17 @@ int main() {
     const auto check = [&](bool ok, const char* what) {
         if (!ok) { std::fprintf(stderr, "FAIL %s\n", what); ++bad; }
     };
+    check(layout::prompt_context(1048576, 0, true) == 1048576, "load plan includes full capacity");
+    check(layout::prompt_context(1048576, 262144, false) == 1048576, "legacy capacity");
+    for (bool packed : {false, true}) {
+        for (size_t end : {1023u, 1024u, 1025u, 245760u, 262143u, 262144u, 262145u, 1048576u}) {
+            const size_t stride = layout::row_bytes(layout::prompt_context(1048576, end, true), 8, 512, packed);
+            const size_t blocks = (end + 7) / 8;
+            const size_t bytes = packed ? (blocks + 31) / 32 * 4 : blocks;
+            check(stride % 16 == 0 && stride >= 512 * 4 + bytes, "complete candidate mask");
+            check(stride <= layout::row_bytes(1048576, 8, 512, packed), "inside planned layout");
+        }
+    }
     check(layout::row_bytes(131072, 8, 512, false) == 18448, "128K legacy row");
     check(layout::row_bytes(262144, 8, 512, false) == 34832, "256K legacy row");
     check(layout::row_bytes(262144, 8, 512, true) == 6160, "256K packed row");

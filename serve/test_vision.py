@@ -201,22 +201,35 @@ class VisionProcess(unittest.TestCase):
     def test_the_cache_is_bounded(self):
         from unittest import mock
         from serve import vision as V
-        with mock.patch.object(V, "CACHE_PICTURES", 2), mock.patch.object(V, "KEEP_S", 0.0):
-            first, _ = self.vision.encode(b"1")
+        with mock.patch.object(V, "CACHE_PICTURES", 2):
+            first = str(self.vision.encode(b"1")[0])  # do not retain the lease
             self.vision.encode(b"2")
             self.vision.encode(b"3")
             self.assertFalse(Path(first).exists())
             self.assertEqual(len(list(self.vision.dir.glob("*.rows"))), 2)
 
-    def test_recently_used_files_are_never_given_up(self):
+    def test_byte_budget_only_evicts_unleased_files(self):
+        from unittest import mock
+        from serve import vision as V
+        with mock.patch.object(V, "CACHE_BYTES", 0):
+            path, _ = self.vision.encode(b"A picture")
+            plain = str(path)
+            self.vision.encode(b"B picture")
+            self.assertTrue(Path(plain).exists())
+            del path
+            self.assertFalse(Path(plain).exists())
+
+    def test_queued_files_are_kept_until_released(self):
         # a request with more pictures than the bound: every one of its files is still there for the engine
         from unittest import mock
         from serve import vision as V
         with mock.patch.object(V, "CACHE_PICTURES", 2):
             files = [self.vision.encode(bytes([65 + k]) + b" picture")[0] for k in range(5)]
             self.assertTrue(all(Path(f).exists() for f in files))
-            with mock.patch.object(V, "KEEP_S", 0.0):   # (an hour later: the bound applies again)
-                self.vision.encode(b"F picture")
+            other, _ = self.vision.encode(b"A picture")
+            files.clear()
+            self.vision.encode(b"F picture")
+            self.assertTrue(Path(other).exists())
             self.assertEqual(len(list(self.vision.dir.glob("*.rows"))), 2)
 
     def test_a_cached_picture_does_not_wait_for_an_encode(self):

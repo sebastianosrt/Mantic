@@ -3,6 +3,7 @@
 // Transcribed from antirez's ds4 (MIT: ds4.c ds41_attention_publish / ds41_attention_candidates / ds41_graph_logits,
 // ds4_deepseek41_cuda.cuh dsv41_pool_kernel / dsv41_candidates_kernel / dsv41_engram_kernel) and llama.cpp's
 // deepseek41.cpp (MIT), without ds4's BF16 / FP8 / FP4 rounding emulation (the caches are FP16, as for deepseek4).
+#include "kernels/cuda/fast.hpp"
 #include "kernels/cuda/attention.hpp"
 
 #include <cuda_fp16.h>
@@ -390,8 +391,7 @@ __global__ void __launch_bounds__(1024) rms_rows_kernel(const float* __restrict_
 }
 
 void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) std::fprintf(stderr, "dsv41_fast %s: %s\n", what, cudaGetErrorString(e));
+    mantic::kernels::fast::check_launch(what);
 }
 
 }  // namespace

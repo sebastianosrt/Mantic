@@ -163,7 +163,7 @@ bool Ds41Model::dsv41_alloc(std::string& err) {
     const int64_t homes = (int64_t) n_seqs_ * (int64_t) ctx;
     const int64_t pool_pos =
         pool_dynamic_ ? homes : std::min(homes, std::max<int64_t>((int64_t) ctx, n_seqs_ > 1 ? pool_ctx_ : 0));
-    arena_ = SeqArena(pool_pos, n_seqs_, (int64_t) ctx);
+    arena_ = SeqArena(pool_pos, n_seqs_, (int64_t) ctx, kv_dynamic_);
     // One sequence's own state now - and the others' when they are first needed (seq_prepare).  With a reserved
     // pool larger than one conversation all of it is taken now: the VRAM is planned once, at the load.
     const int eager = !pool_dynamic_ && n_seqs_ > 1 && pool_ctx_ > (int64_t) ctx ? n_seqs_ : 1;

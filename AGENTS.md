@@ -2,13 +2,13 @@
 
 ## Project Structure & Module Organization
 
-Mantic targets DS4.1 inference on RTX 3090 (`sm_86`) and Radeon 8060S (`gfx1151`). Native C++20/CUDA/HIP code lives in `src/`, with headers in `include/`. The CPU image encoder in `src/vision/` builds as `build/mantic-vision`. Python API code is in `serve/`, CLI code in `cli/`, and build, migration, and validation utilities in `tools/`. Tests live beside modules and under `tests/`. `config/` holds deployment pins; `third_party/` contains dependencies. Local weights, runtime state, and evidence belong in ignored `models/`, `runtime/`, and `artifacts/` directories. Consult `docs/IMPLEMENTATION.md` for current qualification status.
+Mantic targets DS4.1 inference on RTX 3090 (`sm_86`) and Radeon 8060S (`gfx1151`). Native C++20/CUDA/HIP code lives in `src/`, with headers in `include/`. The CPU image encoder in `src/vision/` builds as `build/mantic-vision`. Python API code is in `serve/`, CLI code in `cli/`, and build and validation utilities in `tools/`. Tests live beside modules and under `tests/`. `config/` holds deployment pins; `third_party/` contains dependencies. Local weights, runtime state, and evidence belong in ignored `models/`, `runtime/`, and `artifacts/` directories. Consult `docs/IMPLEMENTATION.md` for current qualification status.
 
 ## Build, Test, and Development Commands
 
 Run commands from the repository root:
 
-- `git submodule update --init`: initialize both pinned llama.cpp checkouts.
+- `git submodule update --init`: initialize both pinned llama.cpp trees in Git checkouts. The source archive includes them.
 - `python3.12 -m venv .venv` then `.venv/bin/pip install -r requirements.lock`: prepare Python dependencies.
 - `cp mantic.example.yaml mantic.yaml`: create local configuration when absent.
 - `./tools/build.sh`: build the Release engine, HIP library and image encoder in `build-dev/` using the pinned Podman image.

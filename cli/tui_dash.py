@@ -332,8 +332,8 @@ def requests(m: dict, width: int, rows: int = 8):
     if t.get("requests"):
         read = (t.get("prompt_tokens") or 0) - (t.get("reused") or 0)
         p = f" at {fmt(read / (t['prompt_ms'] / 1000))} tok/s" if t.get("prompt_ms") and read > 0 else ""
-        o = f" at {fmt(t['output_tokens'] / (t['decode_ms'] / 1000), 1)} tok/s" if t.get("decode_ms") and \
-            t.get("output_tokens") else ""
+        intervals = t.get("decoded_intervals", t.get("output_tokens"))  # older servers timed all outputs
+        o = f" at {fmt(intervals / (t['decode_ms'] / 1000), 1)} tok/s" if intervals and t.get("decode_ms") else ""
         since = datetime.fromtimestamp(t.get("since") or 0).strftime("%a %H:%M")
         out.append(Text(f"Since {since}: {fmt(t['requests'])} requests · {fmt(read)} prompt tokens read{p} "
                         f"({fmt(t.get('reused'))} reused) · {fmt(t.get('output_tokens'))} written{o}", MUTED))

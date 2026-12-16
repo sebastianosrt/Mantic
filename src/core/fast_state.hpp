@@ -11,7 +11,6 @@
 #include "memory.hpp"
 #include "expert_helper.hpp"
 #include "layer_graphs.hpp"
-#include "expert_policy.hpp"
 
 #include "ggml.h"
 
@@ -163,7 +162,7 @@ private:
 };
 
 // [off, off + len) of a shard into dst (O_DIRECT when the shard has a direct fd; see fast_path.cu)
-void read_slice(const Ds41Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst);
+bool read_slice(const Ds41Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst);
 
 // A layer's VRAM slot stride: the expert blob ([gate | up | down]) rounded up so that both matrices' block sizes and
 // 16 bytes divide it - llama.cpp's MMQ addresses expert e of a pool partition as base + e * stride in WHOLE blocks,
@@ -438,8 +437,6 @@ struct Ds41Model::FastState {
     // session's so that nothing here reads them; save_usage writes the sum
     std::vector<uint32_t> usage_base;
     uint64_t cnt_events = 0;
-    bool phase_aware = false;
-    PhaseExpertPolicy phase_policy;
     uint8_t* pool = nullptr;
     // the main slots' further allocations, where one did not allocate (each holds whole layers: lp[il].base)
     std::vector<uint8_t*> pool_more;
@@ -702,7 +699,12 @@ struct Ds41Model::FastState {
         cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
         return e;
     }
+    std::atomic<bool> read_failed{false};
     bool route_ok(std::string& err) const {
+        if (read_failed.load(std::memory_order_acquire)) {
+            err = "engine restart required: expert read failed, cache invalid";
+            return false;
+        }
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";

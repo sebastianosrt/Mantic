@@ -1,23 +1,31 @@
 # Mantic
 
-Mantic serves **DeepSeek V4.1 Flash 1017** locally on Linux, tuned for AMD Strix Halo
-and an NVIDIA RTX 3090. It supports OpenAI-compatible chat completions and
-Anthropic messages.
+Mantic is an hybrid inference engine that serves **DeepSeek V4.1 Flash 1214 IQ2_XXS** and **Flash 1017** locally on Linux, optimize for strix halo machines + an RTX 3090. 
+Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. The API supports OpenAI chat completions and Anthropic
+messages, including streaming and optional image inputs.
 
-DeepSeek splits inference across both GPUs, RAM and NVMe. Up to four conversations
-share a 262,144-token pool by default.
+[1214 setup](#flash-1214-iq2_xxs) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
+[Session benchmarks](#benchmarks) · [Validation limits](docs/IMPLEMENTATION.md)
+
+**Numerical qualification failed on the dual-GPU configuration.**
+See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using this build.
 
 ## Quick start
 
-Use Git to include both submodules. Install Python 3.12 with `venv` and `pip`.
+The local source archive includes both pinned llama.cpp trees. Install Git
+and Python 3.12 with `venv` and `pip`. From the directory with the archive
+and checksum, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v0.1.0 --recurse-submodules --shallow-submodules https://github.com/sebastianosrt/Mantic.git
-cd Mantic
+sha256sum -c mantic-0.1.0.tar.gz.sha256
+tar -xzf mantic-0.1.0.tar.gz
+cd mantic-0.1.0
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock
 test -e mantic.yaml || cp mantic.example.yaml mantic.yaml
 ```
+
+For a Git checkout, initialize both dependencies with `git submodule update --init` before building.
 
 To try the API without GPUs or weights, run `./mantic serve --mock --port 18031`.
 In another terminal, run `./mantic chat --port 18031 -p 'Hello'` for a scripted reply.
@@ -26,7 +34,7 @@ Press Ctrl+C in the server terminal to stop it.
 ## Setup
 
 **Tested hardware** — Ryzen AI Max+ 395, Radeon 8060S, RTX 3090 (24 GB),
-128 GB RAM and local NVMe. Allow **254 GB for the DeepSeek base weights**,
+128 GB RAM and local NVMe. Allow about **258 GB for 1214 IQ2_XXS and DSpark**,
 plus space for the build, container images and caches.
 
 On Linux x86_64, install rootless Podman with `keep-groups` support, NVIDIA
@@ -41,6 +49,31 @@ Build, test and install from the repository root with Mantic stopped.
 .venv/bin/python -m tools.install_build
 ```
 
+### Flash 1214 IQ2_XXS
+
+Use the local GSQ-RCO bundle. Keep all seven GGUF shards under `IQ2_XXS/`,
+including the standalone Engram table. Its parent directory must contain
+`SHA256SUMS` and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`. To enable images,
+place `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` alongside the drafter and
+set `mmproj_file`. The 1214 model uses its own drafter, Engram and projector.
+It can run without any 1017 files.
+
+In `./mantic.sh`, press `a` to register the model folder. Alternatively, add
+these settings to `mantic.yaml`, adjusting the path to your copy.
+
+```yaml
+models:
+  1214-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
+default_model: 1214-iq2_xxs
+```
+
+The picker removes registrations for deleted folders when you open the list.
+It keeps incomplete downloads and inaccessible directories. Setup verifies
+the bundle checksums and prepares a separate pack and prefill calibration.
+Continue to [Start the service](#start-the-service).
+
+### Flash 1017
+
 Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
 and download the base model and drafter.
 
@@ -50,6 +83,8 @@ and download the base model and drafter.
 
 If you already have the weights, set `model_dir` and `draft_dir` in `mantic.yaml`
 (see the [example](mantic.example.yaml)) and add `--verify-only` to the command above.
+
+### Start the service
 
 Run **`./mantic.sh`** to select, prepare and monitor a model. For headless setup, use the commands below.
 
@@ -67,7 +102,125 @@ Stop the detached server with `podman stop mantic`.
 [Technical reference](docs/REFERENCE.md) · [Release notes](RELEASE_NOTES.md) ·
 [Validation](docs/IMPLEMENTATION.md) · [Task benchmarks](benchmarks/README.md)
 
+## Dynamic KV and pool allocation
+
+The following settings are enabled by default in `mantic.yaml`.
+
+```yaml
+max_context: 262144
+dynamic_kv: true
+dynamic_pool: true
+```
+
+- **Dynamic KV** maps attention cache space for the current prompt, including
+  its cached prefix and guard positions, rounded up to 1,024 positions.
+  Decode grows the mapping by up to 4,096 positions at a time. After a
+  request, the engine releases excess blocks and retains reusable state.
+- **Dynamic pool** lets the KV cache borrow GPU memory from the expert cache.
+  Experts can use the space again when conversations shrink or leave.
+  The startup log reports how many positions the GPU can back across all
+  sessions. Longer conversations leave less room for experts and prefill.
+
+`max_context` limits each conversation. For the [measurements below](#benchmarks)
+we set it to `1048576`. The test machine could back **1,654,784 positions
+combined**. Leave room for generated tokens, tool results and eight reserved
+positions. To reserve a fixed shared capacity, set `dynamic_pool: false`
+and specify `context_pool`. It defaults to `max_context` in that mode.
+See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
+
 ## Benchmarks
+
+### Flash 1214 IQ2_XXS session throughput
+
+Measured on 15 December 2026 with the local v0.1.0 source build
+(engine `843b3b6fd53d`, HIP `e77fd464fe9f`), the 1214 GSQ-RCO IQ2_XXS
+bundle and its DSpark drafter. The RTX 3090 ran at a 350 W power limit
+alongside the Radeon 8060S with 100 GiB for host experts. Both dynamic
+allocation settings were enabled with `max_context: 1048576`. The build
+excludes the throughput experiments.
+
+Each cell is the median of three independent runs. Each session starts with
+a fresh coding prompt and makes ten cached follow-ups with tool results.
+Sampling uses temperature 1, top-k 64, top-p 0.95, seed 1017 and up to
+192 generated tokens per turn.
+
+- **Time to first token** runs from the first submission until **every fresh
+  session** receives a token. It excludes model load and HTTP overhead.
+- **Prefill tok/s** divides the total fresh prompt tokens by that interval,
+  including queueing and any concurrent decode work.
+- **Decode tok/s** is the aggregate rate while all sessions are generating.
+  It combines the overlapping intervals of three additional synchronized
+  cached rounds, weighted by duration.
+
+**4K** (4,026–4,082 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.38 s | 639.8 | 57.71 |
+| 2 | 9.67 s | 843.5 | 64.62 |
+| 3 | 14.07 s | 865.8 | 66.69 |
+| 4 | 18.82 s | 862.3 | 66.81 |
+
+**60K** (59,199–59,954 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 32.50 s | 1838.1 | 50.65 |
+| 2 | 57.01 s | 2094.9 | 56.74 |
+| 3 | 79.97 s | 2243.1 | 61.35 |
+| 4 | 110.13 s | 2166.3 | 62.89 |
+
+**128K** (130,433–130,772 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 69.25 s | 1883.4 | 51.66 |
+| 2 | 124.51 s | 2097.7 | 59.07 |
+| 3 | 181.20 s | 2162.1 | 61.81 |
+| 4 | 238.61 s | 2190.0 | 62.09 |
+
+**256K** (261,056–261,335 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 139.74 s | 1870.0 | 50.12 |
+| 2 | 265.89 s | 1964.6 | 53.19 |
+| 3 | 394.82 s | 1984.7 | 58.43 |
+| 4 | 539.02 s | 1938.6 | 58.67 |
+
+**512K** (522,565 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 303.96 s | 1719.2 | 47.22 |
+
+**1M** (1,039,727 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 768.18 s | 1353.5 | 43.96 |
+
+**Completed turns per minute** include prompt reads, queueing, cache reuse
+and generation from the first submission through the last completion.
+All 1,260 timed follow-ups reused cache. The three synchronized rounds are
+excluded from this metric.
+
+| Fresh prompt | 1 session | 2 sessions | 3 sessions | 4 sessions |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 9.10 | 12.33 | 12.40 | 12.54 |
+| 60K | 6.68 | 8.07 | 8.47 | 8.45 |
+| 128K | 4.80 | 5.57 | 5.97 | 5.98 |
+| 256K | 3.20 | 3.49 | 3.55 | 3.51 |
+| 512K | 1.75 | — | — | — |
+| 1M | 0.78 | — | — | — |
+
+At 256K, three and four sessions completed about 3.5 turns/min. The engine
+reads fresh prompts one at a time, pausing active decoders during each
+read. The longest observed gaps between output tokens were 81.5 s at 60K,
+178.6 s at 128K and 411.3 s at 256K. These measurements cover throughput.
+See the [numerical checks](docs/IMPLEMENTATION.md#numerical-checks) for the limits on output fidelity.
+
+### Flash 1017 single-request baseline
 
 Each result is one uncached request after warm-up, with 256 output tokens, reasoning
 off and temperature 0. First text measures time to visible output, excluding model

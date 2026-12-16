@@ -168,7 +168,7 @@ class Flow(unittest.TestCase):
             with patch.object(T, 'running_service', return_value=None), patch.object(S, 'calibrate', measure), \
                  patch('cli.tui.time.sleep') as slept:
                 self.assertEqual(T.flow(ui, config, port=18031), 0)
-            self.assertEqual(ui.did('choose')[0][1][3], 'first run: pack and calibration')
+            self.assertEqual(ui.did('choose')[0][1][1], 'first run: pack and calibration')
             self.assertEqual(ui.did('step'), [(1, 'Model'), (2, 'Pack'), (3, 'Calibration'), (4, 'Start'), (1, 'Model')])
             ran = [cmd for cmd, in ui.did('run')]
             self.assertEqual(ran[0][1:], ['-m', 'tools.prepare_assets', '--config', str(config), '--model', 'ud'])
@@ -178,7 +178,7 @@ class Flow(unittest.TestCase):
             self.assertEqual(slept.call_count, S.SETTLE_S)              # the pause between the two loads of the model
             self.assertIn(('calibration: 3 expert type pairs measured',), ui.did('ok'))
             self.assertEqual(ui.did('serve')[0][1]['api'], 'http://127.0.0.1:18031/v1')
-            self.assertEqual(ui.did('choose')[1][1][3], 'ready')        # the next time: nothing to set up
+            self.assertEqual(ui.did('choose')[1][1][1], 'ready')        # the next time: nothing to set up
 
     def test_a_measurement_without_figures_is_said_and_the_model_starts(self):
         with checkout() as (root, config, folder):
@@ -214,6 +214,24 @@ class Flow(unittest.TestCase):
                 T.flow(ui, config)
             self.assertIn('Mantic did not start (exit code 1)', ui.did('fail')[0][0])
 
+    def test_add_with_deleted_default_and_vision_enabled(self):
+        with checkout() as (root, config, folder):
+            folder.rename(root / 'models/elsewhere')
+            (root / 'models/base').rename(root / 'models/gone')
+            cfg = dict(json.loads(config.read_text()), mmproj_file='old.gguf', default_model='ud')
+            config.write_text(json.dumps(cfg))
+            other = root / 'new/IQ2_XXS'
+            fixture.shards(other, 5, present=range(1, 6))
+            ui = ScriptedUI(['Add', str(other.parent), DEFAULT, 'Quit'])
+            with patch.object(T, 'running_service', return_value=None):
+                self.assertEqual(T.flow(ui, config), 0)
+            self.assertEqual(ui.checked, [None, None])
+            self.assertEqual(ui.did('choose')[0][0], ['Add', 'Add', 'Quit'])
+            result = S.configured(config)
+            self.assertEqual(result['models'], {'ud-iq1_m': str(other)})
+            self.assertEqual(result['default_model'], 'base')
+            self.assertEqual(result['mmproj_file'], 'old.gguf')
+
     def test_a_folder_is_added_from_the_picker(self):
         with checkout() as (root, config, folder):
             other = root / 'models/other'
@@ -248,12 +266,12 @@ class Flow(unittest.TestCase):
 
     def test_a_model_that_cannot_start_says_why_and_the_picker_stays(self):
         with checkout() as (root, config, folder):
-            ui = ScriptedUI(['base', 'Back', 'small', 'Back', 'Quit'])
+            ui = ScriptedUI(['base', 'Back', 'Quit'])
             with patch.object(T, 'running_service', return_value=None):
                 self.assertEqual(T.flow(ui, config), 0)
             asked = [q for q, _ in ui.did('ask')]
             self.assertIn('base cannot be started: missing: ', asked[0])
-            self.assertEqual(asked[1], 'small cannot be started: its folder is missing')
+            self.assertNotIn('small', ui.did('choose')[0][0])
             self.assertEqual(ui.did('run'), [])
 
     def test_a_mantic_that_runs_already_is_watched_without_a_picker(self):
@@ -281,20 +299,19 @@ class Flow(unittest.TestCase):
     def test_the_rows_of_the_picker(self):
         with checkout(with_pack=False) as (root, config, folder):
             rows = {row['name']: row for row in T.model_rows(config)}
-            self.assertEqual(list(rows), ['base', 'small', 'coder', 'ud'])
+            self.assertEqual(list(rows), ['base', 'ud'])
             self.assertEqual([T.state_text(r) for r in rows.values()],
-                             ['cannot start', 'folder missing', 'folder missing', 'first run: pack and calibration'])
-            self.assertEqual((rows['ud']['quant'], rows['small']['quant']), ('UD-IQ1_M', 'GSQ-RCO-IQ1_M'))
+                             ['cannot start', 'first run: pack and calibration'])
+            self.assertEqual(rows['ud']['quant'], 'UD-IQ1_M')
             self.assertEqual(rows['ud']['bytes'], sum(p.stat().st_size for p in folder.glob('*.gguf')))
             label, state, about = T.row_option(rows['ud'])
             self.assertEqual(label.split(), ['ud', 'UD-IQ1_M', '0', 'GB'])
             self.assertIn(str(folder), about)
             self.assertIn('its pack is built', about)
-            self.assertIn('its folder is missing', T.row_option(rows['coder'])[2])
-            # a model whose folder went away after it was added is a row, not an error
+            # A folder with an incomplete download stays visible.
             for p in folder.glob('*.gguf'):
                 p.unlink()
-            self.assertIn('no <name>-00001-of-0000N.gguf shard set', T.model_rows(config)[3]['blocked'])
+            self.assertIn('no <name>-00001-of-0000N.gguf shard set', T.model_rows(config)[1]['blocked'])
 
     def test_what_the_screen_shows_of_a_service(self):
         with checkout() as (root, config, folder):

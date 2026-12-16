@@ -35,7 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # support direct script and module execution
-from serve.frontend import (CALL_START, ChatTemplate, Event, OutputParser, ShieldedPrompt,  # noqa: E402
+from serve.frontend import (CALL_START, DSML_CALLS, DSML41_CALLS, ChatTemplate, Event, OutputParser, ShieldedPrompt,  # noqa: E402
                             anthropic_to_messages, effort_kwargs, effort_level, images_as_text, openai_to_messages)
 from serve.vision import MAX_IMAGES, EncoderError, Vision, block_rows, picture_bytes, picture_size  # noqa: E402
 try:
@@ -368,7 +368,7 @@ class Service:
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
-                       "prompt_ms": 0.0, "decode_ms": 0.0, "drafts_accepted": 0, "drafts_offered": 0}
+                       "prompt_ms": 0.0, "decode_ms": 0.0, "decoded_intervals": 0, "drafts_accepted": 0, "drafts_offered": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         self.last_request_at = None                      # when a request last started or finished
         self.started_at = time.time()
@@ -749,13 +749,21 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def prepare(self, messages, tools, kwargs, max_new=None):
-        """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
-        the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
-        starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run()."""
-        given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
-        if force is not None and tools:
+    def _prompt(self, messages, tools, kwargs, max_new):
+        """Render and size the whole prompt before the image helper does any work."""
+        result = self._render_prompt(messages, tools, kwargs, max_new)
+        _, _, _, size, thinking, _ = result
+        room = self.engine.max_context - CTX_SLACK - size
+        # A fitted request may have less room than its original limit suggested.
+        if thinking and self.think_budget != 0 and 0 < room <= 2 and (
+                max_new is None or max_new <= 0 or self.fit_max_tokens):
+            return self._render_prompt(messages, tools, kwargs, room)
+        return result
+
+    def _render_prompt(self, messages, tools, kwargs, max_new):
+        force = kwargs.get("_force_tool")
+        kwargs = {k: v for k, v in kwargs.items() if not k.startswith("_")}
+        if (force is not None and tools) or (max_new and 0 < max_new <= 2 and self.think_budget != 0):
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
@@ -773,40 +781,47 @@ class Service:
             prompt += "</think>"
         prefill = ""
         if force is not None and tools:
-            # GLM's form opens with the tool's name, Qwen's with <function=NAME>
-            arg_key_calls = "<arg_key>" in self.template.source
-            prefill = CALL_START + (force if arg_key_calls else "\n" + (f"<function={force}>\n" if force else ""))
+            if getattr(self.template, "dsv4", False):
+                v41 = getattr(self.template, "dsml41", False) or DSML41_CALLS in self.template.source
+                prefill = (DSML41_CALLS if v41 else DSML_CALLS) + "\n"
+                if force:
+                    prefill += f'<｜DSML｜{" " if v41 else ""}invoke name="{force}">\n'
+            else:
+                arg_key_calls = "<arg_key>" in self.template.source
+                prefill = CALL_START + (force if arg_key_calls else "\n" + (f"<function={force}>\n" if force else ""))
             prompt += prefill
-        given["_prefill"] = prefill
-        given["_images"] = []
-        if pictures:
-            # each picture's block of ids where its sentinel is (the ids: serve/vision.py image_ids), its rows file
-            # to the engine with the request (GEN key img=, in the same order)
-            pieces = prompt.split(sentinel)
-            if len(pieces) != len(pictures) + 1:
-                raise ValueError(f"the chat template kept {len(pieces) - 1} of the request's {len(pictures)} pictures")
-            encoded = [self.vision.encode(data) for data in pictures]
-            ids = []
-            for k, piece in enumerate(pieces):
-                if piece:
-                    ids.extend(shielded.encode(piece))
-                if k < len(encoded):
-                    ids.extend(encoded[k][1])
-            given["_images"] = [path for path, _ in encoded]
-        else:
-            ids = shielded.encode(prompt)
-        room = self.engine.max_context - CTX_SLACK - len(ids)
+        pieces = prompt.split(sentinel) if pictures else [prompt]
+        if len(pieces) != len(pictures) + 1:
+            raise ValueError(f"the chat template kept {len(pieces) - 1} of the request's {len(pictures)} pictures")
+        parts = [shielded.encode(piece) if piece else [] for piece in pieces]
+        rows = [block_rows(*picture_size(data)) for data in pictures]
+        size = sum(map(len, parts)) + sum(rows)
+        return parts, pictures, rows, size, kwargs.get("enable_thinking", True) is not False, prefill
+
+    def prepare(self, messages, tools, kwargs, max_new=None):
+        """Return prompt IDs, thinking and output allowance. Keep image leases in the request."""
+        parts, pictures, rows, size, thinking, prefill = self._prompt(messages, tools, kwargs, max_new)
+        room = self.engine.max_context - CTX_SLACK - size
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
-                raise ValueError(f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
+                raise ValueError(f"prompt ({size} tokens) leaves no room to answer in the context "
                                  f"({self.engine.max_context}); requests are never truncated")
             max_new = room
         elif max_new > room:
             if not self.fit_max_tokens:
-                raise ValueError(f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
+                raise ValueError(f"prompt ({size} tokens) + max tokens ({max_new}) exceeds the context "
                                  f"({self.engine.max_context}); requests are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        ids, paths = parts[0], []
+        for data, count, suffix in zip(pictures, rows, parts[1:]):
+            path, block = self.vision.encode(data)
+            if len(block) != count:
+                raise EncoderError(f"image encoder returned {len(block)} rows, expected {count}")
+            paths.append(path)
+            ids.extend(block)
+            ids.extend(suffix)
+        kwargs["_prefill"], kwargs["_images"] = prefill, paths
+        return ids, thinking, max_new
 
     def _pictures(self, sources: list[str]) -> list[bytes]:
         """A request's picture sources -> their file bytes, checked (ValueError: the request is answered 400)."""
@@ -825,16 +840,9 @@ class Service:
         (serve/vision.py block_rows), so the count is exact without the encoder.  (Abyss's web app asked for it at
         POST /api/tokens; Mantic routes no such endpoint.)"""
         messages, tools, kw = openai_to_messages(req, dsv4=getattr(self.template, "dsv4", False))
-        kw = {k: v for k, v in kw.items() if k != "_force_tool"}
-        if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
-            kw = {**kw, **effort_kwargs(self.default_effort)}
-        messages, sources, sentinel = images_as_text(messages, getattr(self.template, "source", ""))
-        rows = sum(block_rows(*picture_size(picture_bytes(source))) for source in sources)
-        shielded = ShieldedPrompt(messages, tools, self.tok, getattr(self.template, "source", ""))
-        prompt = self.template.render(shielded.messages, tools=shielded.tools, **kw)
-        pieces = prompt.split(sentinel) if sentinel else [prompt]
-        tokens = sum(len(shielded.encode(piece)) for piece in pieces if piece) + rows
-        return {"tokens": tokens, "images": len(sources), "approximate": False, "max_context": self.engine.max_context}
+        limit = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
+        _, pictures, _, size, _, _ = self._prompt(messages, tools, kw, limit)
+        return {"tokens": size, "images": len(pictures), "approximate": False, "max_context": self.engine.max_context}
 
     def _note(self, n, evs, flight=None):
         with self.status_lock:
@@ -957,6 +965,7 @@ class Service:
         diagnostic = (sampling or {}).get("_mantic_timings") is True
         request_id = (sampling or {}).get("_mantic_request_id")
         queued_at, acquired_at, first_token_at = time.monotonic(), None, None
+        received_at = (sampling or {}).get("_received_at", queued_at)
         acquired, history_entry = False, None
         flight = None                                   # this request once it is in flight (its own status record)
         raw_ids = []                                    # every generated id (MANTIC_DEBUG: dump raw model text)
@@ -1015,11 +1024,12 @@ class Service:
             # (think_budget None: no fixed budget - only the answer's share below; 0: none at all)
             in_think = bool(thinking) and self.think_end_id is not None and self.think_budget != 0
             # never let the reasoning use the whole output: a request whose max_tokens is reached while still
-            # thinking ends with no answer at all.  The budget is clamped to leave a quarter of max_tokens (at
-            # least 1024 tokens) for the answer; MANTIC_THINK_RESERVE=<tokens> sets that floor
+            # thinking ends with no answer at all. Count the closing token in the reserve.
+            # Cap the default floor at half of short requests to allow useful reasoning.
             think_budget = self.think_budget if self.think_budget is not None else int(max_new or 0)
             if in_think and max_new:
-                reserve = max(int(os.environ.get("MANTIC_THINK_RESERVE", "1024") or 1024), int(max_new) // 4)
+                floor = int(os.environ.get("MANTIC_THINK_RESERVE") or min(1024, int(max_new) // 2))
+                reserve = max(2, floor, int(max_new) // 4)
                 think_budget = max(1, min(think_budget, int(max_new) - reserve))
             if in_think:
                 sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
@@ -1134,8 +1144,8 @@ class Service:
                             "prompt_cache": last.get("cache"),
                             "engine_generated": last.get("generated"),
                             "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
-                            "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                            if n and last.get("generated") and last.get("decode_ms") else None,
+                            "decode_tok_s": round((last["generated"] - 1) / (last["decode_ms"] / 1000), 1)
+                            if n and (last.get("generated") or 0) > 1 and last.get("decode_ms") else None,
                             "hit_rate": hit_rate,
                             # DSpark's proposals this request: None without a DONE that says
                             "drafts_accepted": last.get("drafts_accepted"), "drafts_offered": last.get("drafts_offered"),
@@ -1148,7 +1158,9 @@ class Service:
                         t["reused"] += last.get("reused") or 0
                         t["output_tokens"] += n
                         t["prompt_ms"] += last.get("prompt_ms") or 0.0
-                        t["decode_ms"] += last.get("decode_ms") or 0.0
+                        if (last.get("generated") or 0) > 1 and last.get("decode_ms"):
+                            t["decode_ms"] += last["decode_ms"]
+                            t["decoded_intervals"] += last["generated"] - 1
                         t["drafts_accepted"] += last.get("drafts_accepted") or 0
                         t["drafts_offered"] += last.get("drafts_offered") or 0
                         if own is not None:                                # the engine's clock for THIS request
@@ -1173,9 +1185,10 @@ class Service:
                 if diagnostic and acquired_at is not None:
                     measurement = {
                         "request_id": request_id,
+                        "prepare_ms": (queued_at - received_at) * 1000,
                         "queue_ms": (acquired_at - queued_at) * 1000,
                         "service_ms": (time.monotonic() - acquired_at) * 1000,
-                        "first_token_ms": (first_token_at - queued_at) * 1000 if first_token_at is not None else None,
+                        "first_token_ms": (first_token_at - received_at) * 1000 if first_token_at is not None else None,
                     }
                     timings = {**(timings or {}), "server": measurement}
                     if history_entry is not None:
@@ -1201,10 +1214,12 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
         return None
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
-    decoded = int(last.get("generated") or generated)          # the engine's count gives its rate, as /metrics does
+    native = int(last["generated"] if last.get("generated") is not None else generated)
+    decoded = max(0, native - 1)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
+            "engine_generated": native, "decoded_intervals": decoded,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
@@ -1771,6 +1786,7 @@ def make_handler(svc: Service):
                     self._json(404, {'error': {'message': 'not found'}})
 
         def do_POST(self):
+            self._received_at = time.monotonic()
             if not self._authorized():
                 return
             path = self.path.split('?')[0].rstrip('/')
@@ -1871,9 +1887,7 @@ def make_handler(svc: Service):
             messages, tools, kw = openai_to_messages(req, dsv4=getattr(svc.template, "dsv4", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
-            req = {**req, "_images": kw.get("_images") or []}   # (prepare's rows files, never a client's field)
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
+            req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             run = None
@@ -1911,9 +1925,7 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, dsv4=getattr(svc.template, "dsv4", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
-            req = {**req, "_images": kw.get("_images") or []}   # (prepare's rows files, never a client's field)
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"]}
+            req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)

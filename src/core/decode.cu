@@ -381,14 +381,17 @@ inline size_t env_gib(const char* name) {
 
 // [off, off + len) of a shard into dst: O_DIRECT through an aligned per-thread bounce buffer when the shard has a
 // direct fd (no page cache), a buffered pread otherwise, the mapping as the last resort
-void read_slice(const Ds41Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
+bool read_slice(const Ds41Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
     namespace sio = mantic::core::shard_io;
-    if (sh.fd_direct >= 0 && sio::read_direct(sh.fd_direct, sh.fd_mirror, off, len, dst)) return;
-    if (sio::read_buffered(sh.fd, sh.base, off, len, dst)) return;
+    if (sh.fd_direct >= 0 && sio::read_direct(sh.fd_direct, sh.fd_mirror, off, len, dst)) return true;
+    if (sio::read_buffered(sh.fd, sh.base, off, len, dst)) return true;
     // the views went after the load (pack_release_views) and the file could not be read: nothing to fall back to
     std::fprintf(stderr, "glm fast: an expert read of %s at %llu failed (%s) - MANTIC_KEEP_MAP=1 keeps the mapping "
                          "to fall back to\n", sh.path.c_str(), (unsigned long long) off, std::strerror(errno));
-    std::abort();
+    // Wake every waiter with initialized storage. The caller permanently
+    // invalidates this expert cache before the service publishes completion.
+    std::memset(dst, 0, len);
+    return false;
 }
 
 }  // namespace fast
@@ -1027,9 +1030,6 @@ bool Ds41Model::fast_setup(std::string& err) {
         // what the conversations may hold of it: all but the rows a 4,096-token prompt chunk needs
         if (!tail_budget(prefill_floor_rows(4096), err)) return false;
         prefill_fit_now(true);
-        F->phase_aware = getenv("MANTIC_DS41_EXPERT_POLICY") &&
-            std::strcmp(getenv("MANTIC_DS41_EXPERT_POLICY"), "phase-aware") == 0;
-        if (F->phase_aware) F->phase_policy.init(NL, g.n_expert);
         F->cnt.assign((size_t) NL * g.n_expert, 0);
         F->usage.assign((size_t) NL * g.n_expert, 0);
         F->pred_of.assign((size_t) NL, std::array<int, 8>{-1, -1, -1, -1, -1, -1, -1, -1});
@@ -2798,6 +2798,7 @@ bool Ds41Model::fast_warm(std::string& err) {
                          (double) done_bytes / 1e9, (double) total_bytes / 1e9, s);
         }
     }
+    if (F->read_failed.load()) { err = "expert read failed during warmup"; return false; }
     if (cudaMemcpy(F->tab, th.data(), th.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "glm fast: the warmed expert tables did not upload";
         return false;
@@ -3089,7 +3090,7 @@ bool Ds41Model::set_cpu_lane_threads(int n) {
     return any;
 }
 
-Ds41Model::FastStats Ds41Model::fast_stats() const {
+Ds41Model::FastStats Ds41Model::fast_stats(bool occupancy) const {
     FastStats s;
     for (const Ds41Model* m = this; m != nullptr; m = m->split_next_.get()) {
         const FastState* F = m->fast_;
@@ -3104,6 +3105,7 @@ Ds41Model::FastStats Ds41Model::fast_stats() const {
         s.cpu_ms += (double) F->cpu_us.load() / 1000.0;
         s.miss_ms += (double) F->miss_us.load() / 1000.0;
         s.disk_ms += (double) F->disk_us.load() / 1000.0;
+        if (!occupancy) continue;
         s.pool_slots += F->pool_slots;
         s.pool_gb += (double) F->pool_bytes / 1073741824.0;
         s.ram_gb += (double) F->ram_bytes / 1073741824.0;
@@ -3957,12 +3959,8 @@ bool Ds41Model::fast_moe(int il, bool& pf_pending, std::string& err) {
         if (F->prof_on) F->mark("shexp_mv");
     }
     // disk-only experts (rare once warm) park the device until the host has read them; everything not
-    // in VRAM is then pulled over PCIe into its slot, and all 8 run from VRAM.  MANTIC_WAIT_FETCH (default on with
-    // HIP; 0 off, 1 on CUDA too - not measured there): the wait and the copies in one launch (gf::moe_wait_fetch)
-    static const bool wait_fetch = [] {
-        const char* v = getenv("MANTIC_WAIT_FETCH");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    // in VRAM is then pulled over PCIe into its slot.
+    constexpr bool wait_fetch = false;
     if (wait_fetch && !F->prof_on) {
         if (F->stream_fetch)
             gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s, Ly.gu_bytes, Ly.dn_bytes, F->read_chunks);
@@ -4285,7 +4283,7 @@ bool Ds41Model::image_bias() const {
     return true;
 }
 
-bool Ds41Model::fast_token(int32_t token, std::string& err) {
+bool Ds41Model::fast_token(int32_t token, std::string& err, bool need_argmax) {
     FastState* F = fast_;
     const Ds41Geometry& g = g_;
     if (token < 0) {   // an image row (prefill_image_row): only the prompt path reads them
@@ -4293,7 +4291,7 @@ bool Ds41Model::fast_token(int32_t token, std::string& err) {
         return false;
     }
     dspark_settle();   // (a window's kept columns before this token's features take column 0)
-    if (!seq_ensure(pos_ + 1, err)) return false;   // (the sequence's extent holds this position's rows)
+    if (!seq_ensure(pos_ + 1, err, true)) return false;   // (the sequence's extent holds this position's rows)
     const int64_t p = pos_++;
     const bool gp = F->gap_on && split_next_ == nullptr;
     if (gp) {
@@ -4324,13 +4322,15 @@ bool Ds41Model::fast_token(int32_t token, std::string& err) {
     } else {
         tt->to_float(pack_emb_src_ + (size_t) token * ggml_row_size((ggml_type) pack_emb_type_, g.n_embd), F->emb_h,
                      g.n_embd);
-        cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
+        if (!fast::cuda_ok(cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float),
+                                           cudaMemcpyHostToDevice, F->cs), "token embedding", err)) return false;
     }
     abl_res(F->emb, 1, g.n_embd, F->cs);
     { gf::embed_streams(F->emb, state_, g.n_embd, F->cs); }
     {
         static const float onehot[4] = {1.0f, 0.0f, 0.0f, 0.0f};   // layer 0's attention collapses stream 0
-        cudaMemcpyAsync(F->v41_pre[1], onehot, sizeof(onehot), cudaMemcpyHostToDevice, F->cs);
+        if (!fast::cuda_ok(cudaMemcpyAsync(F->v41_pre[1], onehot, sizeof(onehot), cudaMemcpyHostToDevice, F->cs),
+                           "token stream weights", err)) return false;
         if (!dsv41_engram_token(token, err)) return false;
     }
 
@@ -4386,14 +4386,15 @@ bool Ds41Model::fast_token(int32_t token, std::string& err) {
         err = "glm fast: output head (type " + std::to_string(ow.type) + ")";
         return false;
     }
-    if (FT->zero_copy) {
+    if (need_argmax && FT->zero_copy) {
         gf::argmax(tail->sc_ + tail->sc_logits, g.n_vocab, FT->tok_hd, FT->cs);   // straight into the host-mapped word
-    } else {
+    } else if (need_argmax) {
         gf::argmax(tail->sc_ + tail->sc_logits, g.n_vocab, FT->tok, FT->cs);
-        cudaMemcpyAsync(FT->tok_h, FT->tok, sizeof(int), cudaMemcpyDeviceToHost, FT->cs);
+        if (!fast::cuda_ok(cudaMemcpyAsync(FT->tok_h, FT->tok, sizeof(int), cudaMemcpyDeviceToHost, FT->cs),
+                           "token argmax", err)) return false;
     }
     if (gp) cudaEventRecord(F->ev_ge[F->gap_par], F->cs);
-    cudaEventRecord(FT->ev_done, FT->cs);
+    if (!fast::cuda_ok(cudaEventRecord(FT->ev_done, FT->cs), "token completion", err)) return false;
     // wait for the token (the service threads answer misses meanwhile)
     const auto tw = std::chrono::steady_clock::now();
     bool warned = false;
@@ -4423,7 +4424,10 @@ bool Ds41Model::fast_token(int32_t token, std::string& err) {
         err = "glm fast: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
         return false;
     }
-    last_tok_ = FT->tok_h[0];
+    // The device wait flags are released on I/O failure too. Check the owning
+    // token before publishing its argmax, logits, or any result to another worker.
+    if (g.v41 && !dsv41_engram_ok(err)) return false;
+    last_tok_ = need_argmax ? FT->tok_h[0] : -1;
     if (gp) fast_gap_mark(tw);
     for (Ds41Model* m = this; m != nullptr; m = m->split_next_.get())
         if (m->fast_ && m->fast_->prof_on) {
@@ -4439,7 +4443,7 @@ bool Ds41Model::fast_token(int32_t token, std::string& err) {
 // flight on the copy stream every sampled token - and on Windows / HIP lost the prompt after the first token (#6,
 // found by jerem91150).  The stream holds this position's forward and nothing after it (the split's tail drains
 // before it takes its next position), so the logits read are the ones just computed.
-int Ds41Model::fast_sample(mantic::kernels::SamplerParams& sp, std::string& err) {
+int Ds41Model::fast_sample(mantic::kernels::SamplerParams& sp, std::string& err, const float* logits) {
     FastState* F = fast_;
     cudaSetDevice(dev_);
     const auto ts0 = std::chrono::steady_clock::now();
@@ -4447,17 +4451,17 @@ int Ds41Model::fast_sample(mantic::kernels::SamplerParams& sp, std::string& err)
     // kernel beside the token - a greedy launch leaves the rank at the -1 set here
     float* info_h = F->zero_copy ? (float*) (F->tok_h + 4) : nullptr;
     if (info_h != nullptr) info_h[2] = -1.0f;
-    if (F->zero_copy) {
-        mantic::kernels::sample_tokens(sc_ + sc_logits, 1, (int) g_.n_vocab, nullptr, 0, sp, F->tok_hd, F->cs,
-                                       (float*) (F->tok_hd + 4));
-    } else {
-        mantic::kernels::sample_tokens(sc_ + sc_logits, 1, (int) g_.n_vocab, nullptr, 0, sp, d_tok_, F->cs);
-        cudaMemcpyAsync(F->tok_h, d_tok_, sizeof(int), cudaMemcpyDeviceToHost, F->cs);
+    if (!mantic::kernels::sample_tokens(logits ? logits : sc_ + sc_logits, 1, (int) g_.n_vocab, nullptr, 0, sp,
+                                        F->zero_copy ? F->tok_hd : d_tok_, F->cs,
+                                        F->zero_copy ? (float*) (F->tok_hd + 4) : nullptr)) {
+        err = "glm sampler launch failed";
+        return -1;
     }
+    if (!F->zero_copy && !fast::cuda_ok(cudaMemcpyAsync(F->tok_h, d_tok_, sizeof(int), cudaMemcpyDeviceToHost, F->cs),
+                                        "glm sampler copy", err)) return -1;
     if (!fast::cuda_ok(cudaStreamSynchronize(F->cs), "glm sampler", err) || !F->route_ok(err)) return -1;
     for (int i = 0; i < mantic::kernels::SAMPLE_INFO; ++i)
         sample_info_[i] = info_h != nullptr ? info_h[i] : i == 2 ? -1.0f : 0.0f;
-    if (g_.v41 && !dsv41_engram_ok(err)) return -1;   // (an Engram row this token's layers waited for never arrived)
     if (F->gap_on) {
         F->gap_sample += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
         ++F->gap_sample_n;
@@ -4553,11 +4557,17 @@ bool Ds41Model::helper_configured() const {
     return false;
 }
 
-bool Ds41Model::forward_fast(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err) {
+bool Ds41Model::forward_fast(const std::vector<int32_t>& tokens, std::vector<float>& logits_out,
+                              std::string& err, bool need_argmax) {
     FastState* F = fast_;
-    for (int32_t t : tokens) {
+    for (size_t i = 0; i < tokens.size(); ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (!fast_token(t, err)) return false;
+        last_tok_ = -1;
+        if (!fast_token(tokens[i], err, need_argmax && i + 1 == tokens.size())) {
+            std::string pending;
+            if (g_.v41 && !dsv41_engram_ok(pending) && err.empty()) err = pending;
+            return false;
+        }
         F->ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++F->tokens;
     }

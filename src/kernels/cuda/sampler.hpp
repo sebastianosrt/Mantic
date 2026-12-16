@@ -49,7 +49,7 @@ struct SamplerParams {
 // shortlist's length for a whole-vocabulary draw that fell past it), [3] u.
 // The pick itself does not depend on whether `info` is asked for.
 constexpr int SAMPLE_INFO = 4;
-void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+bool sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream, float* info = nullptr);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`

@@ -14,11 +14,9 @@ endif()
 
 set(MANTIC_MTMD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/llama.cpp-mtmd")
 find_package(Git REQUIRED)
-execute_process(COMMAND ${GIT_EXECUTABLE} -C ${MANTIC_MTMD_DIR} rev-parse HEAD
-  OUTPUT_VARIABLE mtmd_revision OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-if(NOT mtmd_revision STREQUAL "a074215352c382e66a108597bcf7f4f31e00d111")
-  message(FATAL_ERROR "Unexpected llama.cpp-mtmd revision: ${mtmd_revision}")
-endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CheckDependency.cmake")
+mantic_check_dependency("${MANTIC_MTMD_DIR}" "a074215352c382e66a108597bcf7f4f31e00d111"
+  "0ab4d50fe80f0ab0e5d86d875c824f564d910c17be98f6bb9d4659f8f17f4458")
 
 # CPU only, static, nothing but the libraries the helper links
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)

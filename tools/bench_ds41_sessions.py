@@ -31,9 +31,18 @@ artificial, which is fine for timing and says nothing about answers.
                          [--sessions 1,2,4] [--rounds 3] [--max-new 384] [--ask 256000]
                          [--options "temperature=1.0 top_k=64 top_p=0.95"]
 
-Acquire the deployment GPU lock externally.  Only token counts and times are kept.
+With --closed-loop, start all the fresh prompts together. Every conversation
+then submits ten independent follow-ups containing its answer and the next
+tool result. Measure completions per minute from first GEN to last DONE.
+With --decode-rounds, run synchronized cached requests after the timer
+stops, using the conversations retained by the closed loop.
+
+Acquire the deployment GPU lock externally. Generated token IDs are not saved.
 """
 import argparse
+import contextlib
+import hashlib
+import math
 import json
 import os
 import queue
@@ -41,6 +50,8 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,7 +99,7 @@ class Engine:
             for q in self.streams.values():
                 q.put((time.monotonic(), None))
 
-    def generate(self, ids, max_new, options, idle_timeout=900.0, stop_after=None):
+    def generate(self, ids, max_new, options, idle_timeout=3600.0, stop_after=None):
         """One request, to its DONE: the times of its tokens and the engine's own figures.  stop_after: a STOP for
         this request once it has produced that many tokens (it asked for max_new)."""
         with self.lock:
@@ -123,7 +134,12 @@ class Engine:
                 elif fields[0] == "ERR":
                     raise RuntimeError(line.strip())
                 elif fields[0] == "DONE":
-                    return {"ids": out, "times": times, "sent": sent, "done": stamp, "finish": fields[5],
+                    if int(fields[1]) != len(out):
+                        raise RuntimeError("DONE count differs from streamed output")
+                    return {"drafted": int(fields[7]), "accepted": int(fields[6]),
+                            "expert_hits": int(fields[9]) if len(fields) >= 11 else None,
+                            "expert_routes": int(fields[10]) if len(fields) >= 11 else None,
+                            "ids": out, "times": times, "sent": sent, "done": stamp, "finish": fields[5],
                             "prompt_tokens": int(fields[2]), "prefill_ms": float(fields[3]),
                             "decode_ms": float(fields[4]), "cached": int(fields[8]) if len(fields) > 8 else 0,
                             "cache": cache, "waited": any("waits for room" in note for note in notes)}
@@ -147,8 +163,7 @@ class Engine:
 def together(answers):
     """What several answers produced while every one of them was generating: tokens a second of all of them and of
     each, over the span from the last first token to the first last token.  None when they never overlapped."""
-    answers = [a for a in answers if len(a["times"]) >= 2]
-    if not answers:
+    if not answers or any(len(a["times"]) < 2 for a in answers):
         return None
     start = max(a["times"][0] for a in answers)
     end = min(a["times"][-1] for a in answers)
@@ -181,6 +196,11 @@ def run_level(engine, cases, sessions, rounds, max_new, options, say=print, ask=
         prompts.append(case["ids"])
         answers.append(first["ids"])
         say("  %-28s read %d tokens in %.1f s" % (case["name"][:28], len(case["ids"]), first["prefill_ms"] / 1000))
+    return synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, options, say, ask)
+
+
+def synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, options, say, ask=0):
+    sessions = len(chosen)
     turns = []
     for r in range(rounds):
         prompts = [next_prompt(c["ids"], p, a, r) for c, p, a in zip(chosen, prompts, answers)]
@@ -201,7 +221,8 @@ def run_level(engine, cases, sessions, rounds, max_new, options, say=print, ask=
             raise errors[0]
         answers = [x["ids"] for x in results]
         both = together(results)
-        turn = {"round": r, "together": both,
+        turn = {"round": r, "together": both, "expected_sessions": sessions,
+                "sessions_with_intervals": sum(len(x["times"]) >= 2 for x in results),
                 "requests": [{"prompt_tokens": x["prompt_tokens"], "cached": x["cached"], "generated": len(x["ids"]),
                               "finish": x["finish"], "prefill_ms": x["prefill_ms"], "decode_ms": x["decode_ms"],
                               "waited": x["waited"],
@@ -215,6 +236,97 @@ def run_level(engine, cases, sessions, rounds, max_new, options, say=print, ask=
             both["tok_s"], " ".join("%.1f" % v for v in both["each_tok_s"])) if both else "the answers did not overlap",
             "; %d waited for room" % sum(x["waited"] for x in results) if any(x["waited"] for x in results) else ""))
     return {"sessions": sessions, "cases": [c["name"] for c in chosen], "turns": turns, "summary": summary(turns)}
+
+
+def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode_rounds=0):
+    """Each worker immediately submits its own next turn. No barrier between replies.
+
+    Frozen tool outputs isolate inference work from external tools. A request
+    reaching its output limit counts as a completed generation. Agent behavior
+    and successful tool execution are evaluated separately by bench_ds41_agent.
+    """
+    chosen = cases[:sessions]
+    if (len(chosen) != sessions or sessions < 1 or max_new < 1 or
+            any(not c.get("ids") or len(c.get("tool_results", [])) != 10 or
+                any(not isinstance(tool, list) or not tool or
+                    any(type(t) is not int or t < 0 for t in tool) for tool in c["tool_results"])
+                for c in chosen)):
+        raise ValueError("closed loop requires ten nonempty tool results per conversation")
+    if any(key.split("=")[0] in ("fresh", "force", "rid") for key in options.split()):
+        raise ValueError("closed loop owns cache and request identity and requires sampled answers")
+    # Discard previous conversations before starting the timer. fresh=1 on
+    # a timed turn would also suppress saving the state for the next turn.
+    engine.generate([2 if chosen[0]["ids"][0] != 2 else 3] * 64, 1, options + " fresh=1")
+    start = threading.Barrier(sessions)
+
+    def worker(case):
+        ids = case["ids"].copy()
+        answers = []
+        start.wait(timeout=30)
+        for turn in range(11):
+            a = engine.generate(ids, max_new, options)
+            if (not a["ids"] or a["finish"] not in ("stop", "length") or a["prompt_tokens"] != len(ids)
+                    or len(a["ids"]) > max_new or (a["finish"] == "length" and len(a["ids"]) != max_new)
+                    or len(a["ids"]) != len(a["times"]) or a["cached"] < 0 or a["cached"] > len(ids)):
+                raise RuntimeError(f"invalid or incomplete generation for {case['name']} turn {turn}")
+            stamps = [a["sent"], *a["times"], a["done"]]
+            if not all(map(math.isfinite, stamps)) or stamps != sorted(stamps) or stamps[-1] <= stamps[0]:
+                raise RuntimeError("invalid generation timestamps")
+            answers.append(a)
+            if turn < 10:
+                ids.extend(a["ids"])
+                if ids[-1] != EOS:
+                    ids.append(EOS)
+                ids.extend(case["tool_results"][turn])
+        return ids, answers
+
+    with ThreadPoolExecutor(max_workers=sessions) as pool:
+        prompts, streams = zip(*pool.map(worker, chosen))
+    flat = [a for stream in streams for a in stream]
+    begin, end = min(a["sent"] for a in flat), max(a["done"] for a in flat)
+    elapsed = end - begin
+    if elapsed <= 0:
+        raise ValueError("invalid elapsed time")
+    rows, gaps = [], []
+    for i, stream in enumerate(streams):
+        for turn, a in enumerate(stream):
+            ts = a["times"]
+            gaps.extend(1000 * (v - u) for u, v in zip(ts, ts[1:]))
+            rows.append(dict(session=i, turn=turn, generated=len(ts), first_token_s=ts[0] - a["sent"],
+                             sent_s=a["sent"] - begin, done_s=a["done"] - begin,
+                             longest_gap_ms=1000 * longest_gap(ts),
+                             **{k: a[k] for k in ("finish", "cached", "prompt_tokens", "prefill_ms",
+                                                  "decode_ms", "waited", "expert_hits", "expert_routes",
+                                                  "drafted", "accepted")}))
+
+    def p95(values):
+        return sorted(values)[math.ceil(.95 * len(values)) - 1] if values else None
+
+    cached = [r for r in rows if r["turn"]]
+    startup = max(s[0]["times"][0] for s in streams) - begin
+    fresh_tokens = sum(s[0]["prompt_tokens"] - s[0]["cached"] for s in streams)
+    result = dict(elapsed_s=elapsed, turns_per_min=60 * len(rows) / elapsed,
+                  all_first_tokens_s=startup,
+                  effective_prefill_tok_s=fresh_tokens / startup if startup > 0 else None,
+                  output_tok_s=sum(r["generated"] for r in rows) / elapsed,
+                  per_session_turns_per_min=[660 / (s[-1]["done"] - s[0]["sent"]) for s in streams],
+                  cached_share=sum(r["cached"] for r in cached) / sum(r["prompt_tokens"] for r in cached),
+                  cache_misses=sum(r["cached"] == 0 for r in cached),
+                  unexpected_initial_hits=sum(r["cached"] > 0 for r in rows if not r["turn"]),
+                  max_fresh_first_token_s=max(s[0]["times"][0] - s[0]["sent"] for s in streams),
+                  p95_cached_first_token_s=p95([r["first_token_s"] for r in cached]),
+                  p95_gap_ms=p95(gaps), longest_gap_ms=max(gaps, default=0.0),
+                  waited=sum(r["waited"] for r in rows))
+    level = dict(sessions=sessions, cases=[c["name"] for c in chosen], requests=rows, summary=result)
+    if decode_rounds:
+        sync = synchronized_rounds(engine, chosen, prompts, [s[-1]["ids"] for s in streams],
+                                   decode_rounds, max_new, options, say)
+        level["decode_rounds"] = sync["turns"]
+        common = [t["together"] for t in sync["turns"]]
+        if all(common):
+            result["aggregate_decode_tok_s"] = sum(r["tokens"] for r in common) / sum(r["span_s"] for r in common)
+    say(json.dumps(result))
+    return level
 
 
 def mean(values):
@@ -245,12 +357,47 @@ def table(levels):
     return "\n".join(rows)
 
 
+@contextlib.contextmanager
+def configured_engine(config, log):
+    env = {**os.environ, **{k: str(v) for k, v in (config.get("env") or {}).items()}}
+    calibration = temp = None
+    env.pop("MANTIC_PREFILL_EXECUTOR_CALIBRATION_ID", None)
+    if env.get("MANTIC_PREFILL_EXECUTOR_CALIBRATION"):
+        sys.path.insert(0, str(ROOT))
+        from serve.engine import calibrated_engine_environment
+        env, temp, calibration = calibrated_engine_environment(config["exe"], config["args"], config.get("cwd"), env)
+    engine = Engine(config, env, log)
+    try:
+        yield engine, calibration
+    finally:
+        engine.close()
+        if temp:
+            temp.cleanup()
+
+
+def power_limits_w():
+    """Read the configured board limits outside the timed interval."""
+    data = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=power.limit", "--format=csv,noheader,nounits"],
+        text=True, timeout=10)
+    limits = [float(line) for line in data.splitlines()]
+    if not limits or not all(math.isfinite(w) and w > 0 for w in limits):
+        raise ValueError("invalid NVIDIA power limit")
+    return limits
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True, help="the resolved engine configuration (exe, args, env)")
     parser.add_argument("--prompts", required=True, help='{"cases": [{"name": .., "ids": [..]}, ..]}: a conversation each')
     parser.add_argument("--out", required=True)
     parser.add_argument("--sessions", default="1,2,4", help="the levels: how many conversations at once")
+    parser.add_argument("--record-power-limit", action="store_true",
+                        help="read NVIDIA power limits before and after each session level")
+    parser.add_argument("--closed-loop", action="store_true",
+                        help="include concurrent fresh reads and ten cached turns using frozen tool results")
+    parser.add_argument("--decode-rounds", type=int, default=0,
+                        help="additional synchronized cached rounds after each closed loop")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--max-new", type=int, default=384)
     parser.add_argument("--ask", type=int, default=0,
@@ -259,7 +406,12 @@ def main(argv=None):
                         help="the GEN keys of every request")
     args = parser.parse_args(argv)
     levels = [int(x) for x in args.sessions.split(",") if x]
-    cases = json.loads(Path(args.prompts).read_text())["cases"]
+    manifest = Path(args.prompts).read_bytes()
+    cases = json.loads(manifest)["cases"]
+    if args.closed_loop and args.ask:
+        parser.error("--ask is for synchronized decode only")
+    if args.decode_rounds < 0 or (args.decode_rounds and not args.closed_loop):
+        parser.error("--decode-rounds requires --closed-loop and a nonnegative count")
     if not levels or min(levels) < 1 or max(levels) > len(cases):
         raise SystemExit("--sessions: levels from 1 up to the number of cases in --prompts (%d)" % len(cases))
     if any(not c.get("ids") or len(c["ids"]) < 2 * SUFFIX_TOKENS + 1024 for c in cases[:max(levels)]):
@@ -267,23 +419,48 @@ def main(argv=None):
     config = json.loads(Path(args.config).read_text())
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **{k: str(v) for k, v in (config.get("env") or {}).items()}}
-    engine = Engine(config, env, out / "engine.log")
     if args.ask and args.ask <= args.max_new:
         raise SystemExit("--ask: more than --max-new (the request is stopped after --max-new tokens)")
-    record = {"config": str(Path(args.config).resolve()), "options": args.options, "max_new": args.max_new,
-              "ask": args.ask,
-              "rounds": args.rounds, "engine_sessions": engine.parallel, "levels": []}
-    try:
+    if len(set(levels)) != len(levels) or args.rounds < 1 or args.max_new < 1:
+        parser.error("distinct levels, positive --rounds and --max-new required")
+    cwd = Path(config.get("cwd") or ROOT)
+    binary = cwd / config["exe"]
+    native_env = {k: v for k, v in os.environ.items() if k.startswith("MANTIC_")}
+    native_env.update(config.get("env") or {})
+    lib = native_env.get("MANTIC_IGPU_LIB", binary.parent / "libmantic_igpu.so")
+    binaries = {}
+    for key, path in (("engine", binary), ("hip", cwd / lib)):
+        if path.is_file():
+            with path.open("rb") as stream:
+                binaries[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+    with configured_engine(config, out / "engine.log") as (engine, calibration):
+        record = {"calibration": calibration, "mode": "closed-loop" if args.closed_loop else "synchronized",
+                  "run_id": uuid.uuid4().hex, "binary_sha256": binaries,
+                  "config_sha256": hashlib.sha256(json.dumps(dict(config, env=native_env),
+                                                              sort_keys=True).encode()).hexdigest(),
+                  "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                  "config": str(Path(args.config).resolve()), "options": args.options, "max_new": args.max_new,
+                  "ask": args.ask,
+                  "rounds": 10 if args.closed_loop else args.rounds, "engine_sessions": engine.parallel, "levels": []}
         if max(levels) > engine.parallel:
             raise SystemExit("the engine runs %d request(s) at once; --sessions asks for %d" % (engine.parallel, max(levels)))
         for n in levels:
             print("%d conversation(s):" % n, flush=True)
-            record["levels"].append(run_level(engine, cases, n, args.rounds, args.max_new, args.options, ask=args.ask))
+            if args.record_power_limit:
+                record.setdefault("power_limits_w", []).append(power_limits_w())
+            if args.closed_loop:
+                record["levels"].append(run_closed_loop(engine, cases, n, args.max_new, args.options,
+                                                        decode_rounds=args.decode_rounds))
+            else:
+                record["levels"].append(run_level(engine, cases, n, args.rounds, args.max_new, args.options, ask=args.ask))
+            if args.record_power_limit:
+                record["power_limits_w"].append(power_limits_w())
             (out / "sessions.json").write_text(json.dumps(record, indent=1) + "\n")
-    finally:
-        engine.close()
-    text = table(record["levels"])
+    if args.closed_loop:
+        text = "\n".join(f"{r['sessions']} sessions  {r['summary']['turns_per_min']:.3f} turns/min"
+                         for r in record["levels"])
+    else:
+        text = table(record["levels"])
     (out / "sessions.txt").write_text(text + "\n")
     print(text)
     return 0

@@ -248,6 +248,17 @@ class ImageInput(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reads no images"):
             svc.prepare(self.user("describe", picture()), None, {})
 
+    def test_preflight_checks_before_encoding_and_verifies_actual_rows(self):
+        from serve.vision import EncoderError
+        svc = self.service(context=64)
+        with self.assertRaisesRegex(ValueError, "no room"):
+            svc.prepare(self.user("describe", picture()), None, {})
+        self.assertEqual(svc.vision.seen, [])
+        svc = self.service()
+        svc.vision.encode = lambda data: ("wrong.rows", [-3])
+        with self.assertRaisesRegex(EncoderError, "expected 206"):
+            svc.prepare(self.user("describe", picture()), None, {})
+
     def test_a_picture_becomes_its_block(self):
         svc, kw = self.service(), {}
         ids, _, _ = svc.prepare(self.user("describe this", picture()), None, kw)
@@ -467,6 +478,88 @@ def pack_tokenizer():
         if c and (Path(c) / "vocab.json").exists():
             return Path(c)
     return None
+
+
+class PackRegressions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tools.mantic_tokenizer import Tokenizer
+        directory = pack_tokenizer()
+        if not directory or not (directory / "chat_template.jinja").exists():
+            raise unittest.SkipTest("requires the DS4.1 tokenizer and template")
+        cls.tok = Tokenizer.from_dir(directory)
+        cls.template = ChatTemplate(directory / "chat_template.jinja", cls.tok.tokens[0], True)
+
+    def test_long_pieces_and_parallel_initial_encodes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import random
+        rng = random.Random(231)
+        for word in ["b" * 512, "ab" * 161, "aba" * 87] + [
+                "".join(rng.choices("ab_cde012()BBB", k=225)) for _ in range(24)]:
+            self.assertEqual(self.tok._bpe(word), self.tok._bpe_simple(word))
+        fresh = type(self.tok).from_dir(pack_tokenizer())
+        texts = ["<｜User｜>" + "a" * 4096 + "😀 text" * 1200 + str(i) for i in range(8)]
+        def encode(text):
+            return fresh.encode(text, parse_special=True)
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(encode, texts)),
+                             [self.tok.encode(x, parse_special=True) for x in texts])
+
+    def test_tiny_answers_start_outside_thinking(self):
+        svc = Service(MockEngine(self.tok, "Hi"), self.tok, self.template)
+        svc.think_budget = None
+        for limit in (1, 2):
+            req = dict(messages=[dict(role="user", content="hello")], max_tokens=limit)
+            ids, thinking, n = svc.prepare(req["messages"], None, {}, limit)
+            self.assertFalse(thinking)
+            self.assertEqual(n, limit)
+            self.assertEqual(svc.count_tokens(req)["tokens"], len(ids))
+
+    def test_mock_uses_pack_end_of_turn(self):
+        svc = Service(MockEngine(self.tok, "Hi"), self.tok, self.template)
+        result = list(svc.run([0], False, None, 20, {}, threading.Event()))
+        self.assertEqual(svc.history[-1]["finish"], "stop")
+        self.assertTrue(result)
+        self.assertEqual(self.tok.decode(svc.engine.script[:-1]), "Hi")
+
+    def test_forced_dsml_prefix_and_arguments(self):
+        from serve.server import (openai_to_messages, anthropic_to_messages, openai_collect,
+                                  openai_chunks, anthropic_collect, anthropic_events)
+        messages = [{"role": "user", "content": "call f"}]
+        schema = {"type": "object", "properties": {"q": {"type": "string"}, "n": {"type": "integer"}}}
+        call = '<｜DSML｜ invoke name="f">\n'
+        params = ('<｜DSML｜ parameter name="q" string="true">blue</｜DSML｜ parameter>\n'
+                  '<｜DSML｜ parameter name="n" string="false">3</｜DSML｜ parameter>\n'
+                  '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for named in (True, False):
+            for api in ("openai", "anthropic"):
+                with self.subTest(api=api, named=named):
+                    script = ("" if named else call) + params
+                    svc = Service(MockEngine(self.tok, script), self.tok, self.template)
+                    if api == "openai":
+                        fn = dict(name="f", description="fetch", parameters=schema)
+                        choice = dict(type="function", function={"name": "f"}) if named else "required"
+                        req = dict(messages=messages, tools=[dict(type="function", function=fn)], tool_choice=choice)
+                        msgs, tools, kw = openai_to_messages(req, dsv4=True)
+                    else:
+                        choice = dict(type="tool", name="f") if named else dict(type="any")
+                        req = dict(messages=messages, tools=[dict(name="f", input_schema=schema)], tool_choice=choice)
+                        msgs, tools, kw = anthropic_to_messages(req, dsv4=True)
+                    ids, thinking, n = svc.prepare(msgs, tools, kw, 200)
+                    self.assertFalse(thinking)
+                    self.assertEqual(kw["_prefill"], "<｜DSML｜ calls>\n" + (call if named else ""))
+                    if api == "openai":
+                        self.assertEqual(svc.count_tokens(req)["tokens"], len(ids))
+                    req.update(kw)
+                    args = (svc, req, ids, thinking, tools, n, threading.Event())
+                    if api == "openai":
+                        msg = openai_collect(openai_chunks(*args))["choices"][0]["message"]
+                        fn = msg["tool_calls"][0]["function"]
+                        name, arguments = fn["name"], json.loads(fn["arguments"])
+                    else:
+                        fn = anthropic_collect(anthropic_events(*args))["content"][0]
+                        name, arguments = fn["name"], fn["input"]
+                    self.assertEqual((name, arguments), ("f", {"q": "blue", "n": 3}))
 
 
 class ControlTokenText(unittest.TestCase):
@@ -856,6 +949,7 @@ class SamplingConfig(unittest.TestCase):
         svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         svc.think_end_id = 7                                # (the byte tokenizer has no single </think> token)
         for budget, max_new, want in ((None, 262144, 196608), (None, 2048, 1024), (32768, 262144, 32768),
+                                      (None, 128, 64), (None, 1024, 512), (None, 3, 1),
                                       (0, 262144, None)):
             svc.think_budget = budget
             list(svc.run(tok.encode("hi"), True, None, max_new, {"temperature": 1.0}, threading.Event()))
@@ -1323,7 +1417,7 @@ class ClockedEngine(MockEngine):
                 n += 1
                 yield t
         finally:          # as ManticEngine reads its DONE line: also when the server closes the request at a stop token
-            self.last = {"generated": n, "prompt_tokens": len(ids), "prompt_ms": 40.0, "decode_ms": 20.0 * n,
+            self.last = {"generated": n, "prompt_tokens": len(ids), "prompt_ms": 40.0, "decode_ms": 20.0 * max(0, n - 1),
                          "finish": "stop", "reused": min(self.REUSED, len(ids)), "hits": 9, "lookups": 10}
 
 
@@ -1415,6 +1509,15 @@ class UsageAndStatus(unittest.TestCase):
 
 
 class TimingsDrafts(unittest.TestCase):
+    def test_decode_intervals_use_engine_count_and_exclude_first_token(self):
+        for count in (0, 1, 2, 4):
+            t = request_timings(5, 1, dict(generated=count, decode_ms=20, prompt_ms=10))
+            self.assertEqual(t["predicted_n"], 1)
+            self.assertEqual(t["engine_generated"], count)
+            self.assertEqual(t["decoded_intervals"], max(0, count - 1))
+            self.assertEqual(t["predicted_per_second"], 50 * (count - 1) if count > 1 else None)
+
+
     """`timings` carries the speculative draft counts (PR #83's fields) only when the engine reported them."""
 
     def test_draft_fields(self):
@@ -1726,6 +1829,7 @@ class SegmentCache(unittest.TestCase):
 
         class Counting(MT.Tokenizer):
             def __init__(self):                      # (no vocabulary: the cache's own behaviour)
+                super().__init__([], [])
                 self.calls = []
 
             def _encode_plain(self, text):
@@ -1769,7 +1873,7 @@ class SegmentCache(unittest.TestCase):
         cached, plain = MT.Tokenizer.from_dir(folder), MT.Tokenizer.from_dir(folder)
         plain.SEGMENT_MIN_CHARS = 1 << 60            # (never kept: every segment encoded each time)
         marks = sorted(cached.special_tokens, key=len)[-4:]
-        sources = [(ROOT / name).read_text(errors="replace") for name in ("docs/REFERENCE.md", "serve/frontend.py")]
+        sources = [(ROOT / name).read_text(errors="replace") for name in ("README.md", "serve/frontend.py")]
         pieces, at = [], 0
         for k, size in enumerate((90, 255, 256, 300, 700, 1500, 2047, 2048, 6000, 40, 900, 12000)):
             text = sources[k % 2][at:at + size]
@@ -1821,10 +1925,11 @@ class PromptPrefix(unittest.TestCase):
         return cached, plain, starts
 
     def text(self, cached):
-        source = (ROOT / "docs/REFERENCE.md").read_text(errors="replace") + (ROOT / "serve/frontend.py").read_text(errors="replace")
+        source = (ROOT / "README.md").read_text(errors="replace") + (ROOT / "serve/frontend.py").read_text(errors="replace")
         for mark in cached.special_tokens:
             source = source.replace(mark, "")
-        return source
+        # Keep every conversation slice populated even with the short release README.
+        return source * (1 + 100000 // len(source))
 
     def test_a_conversation_that_goes_on_is_encoded_from_where_it_was(self):
         cached, plain, starts = self.pair()

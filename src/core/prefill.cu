@@ -505,6 +505,7 @@ struct Ds41Model::PrefillState {
     std::vector<int32_t> q4_steps_h;            // qwen4exp: a sub-batch's QSA step records and query positions
     uint16_t* x16 = nullptr;
     int* iota = nullptr;
+    size_t v41_stride = 0;           // byte stride used by every consumer of this prompt's carved rows
     uint8_t* v41_rows = nullptr;     // deepseek41: each row's top-k selection and candidate mask (prefill_v41_row)
     uint8_t* uni = nullptr;          // the per-layer region (KDA | DSA | dense | MoE)
     // weight scratch
@@ -669,9 +670,7 @@ struct Ds41Model::PrefillState {
     static constexpr int kPreEv = 8;      // an event every kPreEv copies: how far they are at the plan
     std::vector<cudaEvent_t> ev_pdone;
     cudaEvent_t ev_pready = nullptr, ev_pfree = nullptr, ev_pstart = nullptr;
-    // MANTIC_PRESTAGE_ADAPT=1 (experimental): how many a layer prestages, in experts per chunk token by mixer
-    // (KDA, DSA), learned from its lanes - the copy stream idle before the plan: more; the CPU done before copies the
-    // plan could not move to it: fewer (0: unset).  Off: every layer fills the buffer
+    // Prestaging rate in experts per chunk token by mixer.
     double pre_rate[2] = {0.0, 0.0};
     double copy_ms = 0.0;                 // a prestage copy's time, measured (the split's PCIe estimate)
     std::vector<std::vector<int>> last_cnt;   // per layer: the routing of its last chunk (half the prediction)
@@ -687,7 +686,7 @@ struct Ds41Model::PrefillState {
     std::vector<Tr> tr;
 };
 
-int Ds41Model::prefill_chunk() const { return pf_ ? (pf_->T_now > 0 ? pf_->T_now : pf_->T) : 0; }
+int Ds41Model::prefill_chunk() const { return pf_ ? (pf_->fit_rows >= 0 ? pf_->T_now : pf_->T) : 0; }
 
 // The chunk the pool's tail can lend as it is backed now.  The load chose the chunk and its prestage buffer for the
 // whole tail (prefill_setup, prefill_fit_pool).  The conversations' attention-cache rows take the tail's memory from
@@ -1515,17 +1514,18 @@ Ds41Model::PinnedPrompt Ds41Model::prefill_pinned() const {
     return p;
 }
 
-std::pair<size_t, size_t> Ds41Model::prefill_bytes_for(size_t T) const {
+std::pair<size_t, size_t> Ds41Model::prefill_bytes_for(size_t T, int64_t prompt_end) const {
     const PrefillState* S = pf_;
     return chunk_bytes(g_, T, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env, false,
-                       prefill_v41_row());
+                       prefill_v41_row(prompt_end));
 }
 
 bool Ds41Model::prefill_v41_mask_packed() const { return g_.v41 && v41_mask_packed(); }
 
-size_t Ds41Model::prefill_v41_row() const {
-    return mantic::prefill::dsv41::row_bytes((size_t) max_ctx_, (size_t) g_.cand_bs,
-                                           (size_t) g_.idx_top_k, prefill_v41_mask_packed());
+size_t Ds41Model::prefill_v41_row(int64_t prompt_end) const {
+    namespace layout = mantic::prefill::dsv41;
+    const size_t context = layout::prompt_context((size_t) max_ctx_, (size_t) prompt_end, kv_dynamic_);
+    return layout::row_bytes(context, (size_t) g_.cand_bs, (size_t) g_.idx_top_k, prefill_v41_mask_packed());
 }
 
 
@@ -1550,12 +1550,12 @@ size_t prefill_lend_bytes(const Ds41Geometry& g, size_t T, bool has_kda, bool ha
 
 // the prompt path's device buffers for chunks of T tokens, carved from the start of the lendable region; returns the
 // bytes that layout uses (a short prompt borrows - and evicts - only that much of the pool's tail)
-size_t Ds41Model::prefill_carve(int Tn) {
+size_t Ds41Model::prefill_carve(int Tn, int64_t prompt_end) {
     PrefillState* S = pf_;
     const Ds41Geometry& g = g_;
     const size_t T = (size_t) Tn, E = (size_t) g.n_embd;
     S->sub = mixer_sub(T, g, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env);
-    const auto [pers, uni] = prefill_bytes_for(T);
+    const auto [pers, uni] = prefill_bytes_for(T, prompt_end);
     Carve c{S->region};
     S->arena = c.take<uint8_t>(pers + uni);
     S->w16 = c.take<uint16_t>((size_t) S->w16_elems);
@@ -1587,7 +1587,8 @@ size_t Ds41Model::prefill_carve(int Tn) {
     S->ss = a.take<float>(T);
     S->mix = a.take<float>(T * 24);
     S->iota = a.take<int>(T * (size_t) g.n_exp_used + kIdsPad);
-    S->v41_rows = prefill_v41_row() ? a.take<uint8_t>(T * prefill_v41_row()) : nullptr;
+    S->v41_stride = prefill_v41_row(prompt_end);
+    S->v41_rows = a.take<uint8_t>(T * S->v41_stride);
     S->uni = S->arena + a.off;
     cublasSetWorkspace(S->blas, S->ws, S->ws_bytes);
     S->T_bound = Tn;
@@ -1950,7 +1951,7 @@ bool Ds41Model::prefill_v41_mixer(int il, int64_t p0_64, int tn, int row0, const
     }
     // MANTIC_V41_ATTN_TOK=1: steps 2-3 a token at a time on the token path's kernels (A/B, v1.3.59's path)
     static const bool attn_tok = [] { const char* v = getenv("MANTIC_V41_ATTN_TOK"); return v && std::atoi(v) != 0; }();
-    const size_t vr = prefill_v41_row();
+    const size_t vr = S->v41_stride;
     const bool keep_packed = prefill_v41_mask_packed();
     if (!attn_tok) {
         S->mark("v41_proj", s);
@@ -2320,7 +2321,7 @@ bool Ds41Model::prefill_half(int64_t p0, int T, std::string &err, int join_cut_r
             joined_row_pointers.shift(S->post, trim, 4) && joined_row_pointers.shift(S->pre2, trim, 4) &&
             joined_row_pointers.shift(S->onehot, trim, 4) && joined_row_pointers.shift(S->comb, trim, 16) &&
             joined_row_pointers.shift(S->ss, trim, 1) && joined_row_pointers.shift(S->mix, trim, 24) &&
-            joined_row_pointers.shift(S->v41_rows, trim, prefill_v41_row()) &&
+            joined_row_pointers.shift(S->v41_rows, trim, S->v41_stride) &&
             joined_row_pointers.shift(S->toks_d, trim, 1) && joined_row_pointers.shift(S->img_d, trim, 1);
         if (!ok) return false;
         p0 += discard; T -= discard;
@@ -2675,14 +2676,7 @@ bool Ds41Model::prefill_half(int64_t p0, int T, std::string &err, int join_cut_r
                 if (pred >= kPreMinRows) cand.push_back(Cand{pred, e, rs});
             }
         }
-        // the layer's count: the buffer's, or (MANTIC_PRESTAGE_ADAPT=1) what its mixer's window took before.
-        // deepseek4 adapts by default (=0: the whole buffer): with the CPU lane's AVX-512 i-quant rows the host takes
-        // the lightly routed experts the full buffer would have copied - Ryzen AI Max+ 395 + RTX 5090 on PCIe Gen4 x4,
-        // UD-Q2_K_XL: a 5.6K prompt 693 -> 1065 tok/s, an 18K one 1752 -> 1720
-        static const bool adapt = [&] {
-            const char* v = getenv("MANTIC_PRESTAGE_ADAPT");
-            return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : g.arch == 1;
-        }();
+        const bool adapt = g.arch == 1;
         // ... and no more than the LAYER's mixer covers: a copy takes about as long as the mixer spends on 128 rows
         // (prefill_carve's rule for the chunk), and the buffer is carved for the chunk - a long prompt's trimmed
         // tail layers have 128 .. 2,668 rows under 54 .. 160 slots. Their copies were still queued at the plan,
@@ -2905,7 +2899,7 @@ bool Ds41Model::prefill_half(int64_t p0, int T, std::string &err, int join_cut_r
                 // a token at a time through the token path's attention (its caches and rings advance in order); the
                 // row's own top-k selection and candidate mask, kept across the layers (a reader layer reads what the
                 // last index source chose for that row, not for the sub-batch's last row)
-                const size_t vr = prefill_v41_row();
+                const size_t vr = S->v41_stride;
                 for (int t = 0; t < tn; ++t) {
                     // the watchdog's heartbeat every 256 rows too: under memory pressure (a big copy to a network
                     // share) a layer of this loop took 210 s against 5, its launches held up, and the per-layer beat
@@ -3047,14 +3041,8 @@ bool Ds41Model::prefill_half(int64_t p0, int T, std::string &err, int join_cut_r
             if (!fast::cuda_ok(cudaMemcpyAsync(S->h_base, M.base, (size_t) NE * sizeof(int),
                                                   cudaMemcpyDeviceToHost, s), "glm joined prefix counts", err)) return false;
         }
-        std::array<int, 128 * gf::kMaxK> tail_ids;
-        const int tail_rows = std::min(T, 128);
-        if (F->phase_aware && !fast::cuda_ok(cudaMemcpyAsync(tail_ids.data(),
-                M.ids + (T - tail_rows) * K, size_t(tail_rows) * K * sizeof(int),
-                cudaMemcpyDeviceToHost, s), "phase-aware tail routes", err)) return false;
         S->mark("route", s);
         if (!fast::cuda_ok(cudaStreamSynchronize(s), "glm prompt route/count sync", err)) return false;
-        if (F->phase_aware) F->phase_policy.append(il, tail_ids.data(), tail_rows, K);
         if (expert_join_cut > 0) {
             expert_prefix_counts.assign(S->h_base, S->h_base + NE);
             int prefix_routes = 0;
@@ -3199,14 +3187,14 @@ bool Ds41Model::prefill_half(int64_t p0, int T, std::string &err, int join_cut_r
                 const int cnt = std::abs(S->h_counts[e]);
                 if (cnt == 0) continue;
                 uint32_t& cc = F->cnt[(size_t) il * NE + e];
-                if (!F->phase_aware) cc = (uint32_t) std::min<uint64_t>((uint64_t) cc + (uint64_t) cnt, 1u << 24);
+                cc = (uint32_t) std::min<uint64_t>((uint64_t) cc + (uint64_t) cnt, 1u << 24);
                 ev += (uint64_t) cnt;
                 uint32_t& uu = F->usage[(size_t) il * NE + e];
                 uu = (uint32_t) std::min<uint64_t>((uint64_t) uu + (uint64_t) cnt, 1u << 30);
                 if (uu >= (1u << 30))
                     for (auto& u : F->usage) u >>= 1;
             }
-            if (!F->phase_aware) F->cnt_events += ev;
+            F->cnt_events += ev;
             while (F->cnt_events >= 32768) {
                 F->cnt_events -= 32768;
                 for (auto& cc : F->cnt) cc >>= 1;
@@ -4612,7 +4600,12 @@ bool Ds41Model::prefill(const std::vector<int32_t>& tokens, std::string& err, in
     if (const char* mn = getenv("MANTIC_PREFILL_MIN")) min_n = std::max<int64_t>(1, std::atoll(mn));
     if (!prefill_logits && !images && (int64_t) tokens.size() < min_n) return false;
     // (the sequence's extent holds the prompt's rows: before the pool is lent, nothing is queued yet)
-    if (!seq_ensure(pos_ + (int64_t) tokens.size() + 1, err)) return false;
+    const int64_t prompt_end = pos_ + (int64_t) tokens.size();
+    if (prompt_end > max_ctx_) {
+        err = "glm prefill: the prompt exceeds the context";
+        return false;
+    }
+    if (!seq_ensure(prompt_end + 1, err)) return false;
     if (prefill_logits && (!g_.v41 || split_next_ || l0_ != 0 || l1_ != g_.n_layers)) {
         err = "prefill logits requires single-device DeepSeek V4.1"; return false;
     }
@@ -4626,7 +4619,6 @@ bool Ds41Model::prefill(const std::vector<int32_t>& tokens, std::string& err, in
         return value ? uint64_t(std::clamp<int64_t>(std::atoll(value), 0, 3600000)) : uint64_t(0);
     }();
     for (Ds41Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        if (m->fast_->phase_aware) m->fast_->phase_policy.begin_prefill();
         ++m->pf_->request;
         m->pf_->executor_copy_h2d = m->pf_->executor_copy_d2d = 0;
         m->pf_->executor_copy_failed = false;
@@ -4667,7 +4659,13 @@ bool Ds41Model::prefill(const std::vector<int32_t>& tokens, std::string& err, in
     if (prefill_phase) prefill_phase("pool_lend");
     for (Ds41Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
-        m->prefill_carve(Trun);
+        m->prefill_carve(Trun, prompt_end);
+        if (m->pf_->need > m->pf_->region_bytes ||
+            (m->tail_range_ >= 0 && m->pf_->need > m->tail_.backed_bytes(m->tail_mapped_))) {
+            err = "glm prefill: the prompt workspace exceeds the backed expert pool";
+            ok = false;
+            break;
+        }
         if (prefill_cancelled(err)) { ok = false; break; }
         if (!m->prefill_lend(err)) { ok = false; break; }
     }
@@ -4727,12 +4725,6 @@ bool Ds41Model::prefill(const std::vector<int32_t>& tokens, std::string& err, in
             (unsigned long long) pf_->disk_issued, (unsigned long long) pf_->staged_disk, pf_->ms_disk,
             ok ? "true" : "false");
         std::fflush(pf_->stats);
-    }
-    if (ok) for (Ds41Model* m = this; m; m = m->split_next_.get()) {
-        if (m->fast_->phase_aware) {
-            std::lock_guard<std::mutex> lock(m->fast_->mu);
-            m->fast_->phase_policy.commit(m->fast_->cnt);
-        }
     }
     return ok;
 }
@@ -5114,7 +5106,8 @@ bool Ds41Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
     for (Ds41Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
         if (!fast::cuda_ok(cudaStreamSynchronize(m->fast_->cs), "glm prefill compute", err) ||
-            !fast::cuda_ok(cudaStreamSynchronize(m->fast_->copy), "glm prefill copies", err)) {
+            !fast::cuda_ok(cudaStreamSynchronize(m->fast_->copy), "glm prefill copies", err) ||
+            !m->fast_->route_ok(err)) {
             cudaSetDevice(dev_);
             return false;
         }

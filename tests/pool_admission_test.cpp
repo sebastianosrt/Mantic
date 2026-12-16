@@ -40,6 +40,27 @@ struct Watchdog {
 
 int main() {
     const int64_t K = SeqArena::kAlign;
+    {   // Only three sessions could be allocated. The fourth remains first
+        // in line and must recheck room after a decoder grew in the meantime.
+        PoolAdmission a(262144, 4);
+        for (int w = 0; w < 4; ++w) {
+            a.arrive(w, PoolAdmission::first(32756, 200000, 8, 232764));
+            assert(a.may_start(w));
+            if (w < 3) a.start(w);
+        }
+        assert(a.reserved() == 3 * 65536 && a.grow(0, 65533));
+        assert(!a.may_start(3));
+        a.finish(0);
+        assert(a.may_start(3) && !a.may_start(3, true));
+        a.finish(1);
+        a.finish(2);
+        assert(a.may_start(3, true));
+        a.start(3, true);
+        a.arrive(0, 50);
+        assert(!a.may_start(0));
+        a.finish(3);
+        assert(a.may_start(0));
+    }
     {   // the arithmetic: a reservation is the extent the arena gives a sequence of that length
         assert(PoolAdmission::extent(1) == K);
         assert(PoolAdmission::extent(K - SeqArena::kGuard) == K);

@@ -536,13 +536,13 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
 
 }  // namespace
 
-void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+bool sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream, float* info) {
-    if (n_tokens <= 0 || n_vocab <= 0) return;
+    if (n_tokens <= 0 || n_vocab <= 0) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
         std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
                      p.penalty_last_n, (const void*) history, history_len);
-        std::exit(1);
+        return false;
     }
     const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
@@ -561,9 +561,9 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "sample_tokens launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        return false;
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
+    return stream != nullptr || cudaDeviceSynchronize() == cudaSuccess;
 }
 
 }  // namespace mantic::kernels

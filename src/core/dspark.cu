@@ -97,6 +97,7 @@ struct DSparkState {
     uint16_t *markov_w1 = nullptr, *hc_head_fn = nullptr;
     // the drafter's geometry (V4: the target's; V4.1: the GGUF's keys) and its numbers
     bool v41 = false;
+    bool dflash = false;  // 1214 GGUF layout with BF16 projections and Markov weights
     int cap[3] = {kL0, kL0 + 1, kL0 + 2};                         // the target layers whose outputs are the features
     int ne = 0, k = 0, ff = 0, nh = 0, ql = 0, og = 0, olr = 0, rot = 0, iters = 20, etype = kQ2K;
     float eps = kEps, hc_eps = 1e-6f, wscale = kWScale, clamp = kClamp;
@@ -180,6 +181,15 @@ std::string slots_str(const DSparkState* D) {
     for (int s = 1; !same && s < kStages; ++s) r += "/" + std::to_string(D->st[s].n_slots);
     return r;
 }
+// The BF16 down projection consumes floats, unlike the fused quantized path.
+__global__ void shared_swiglu(float* gate, const float* up, float limit, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = fminf(gate[i], limit);
+    const float u = fminf(fmaxf(up[i], -limit), limit);
+    gate[i] = (g / (1.0f + expf(-g))) * u;
+}
+
 }  // namespace
 
 bool Ds41Model::dspark_load(std::string& err) {
@@ -211,16 +221,18 @@ bool Ds41Model::dspark_load(std::string& err) {
     };
     D->v41 = g.v41;
     const mantic::MetaValue* arch = G.get("general.architecture");
-    const std::string A = "deepseek41-dflash-draft.";   // (V4.1's keys)
+    D->dflash = arch && arch->s == "dflash";
+    const std::string A = D->dflash ? "dflash." : "deepseek41-dflash-draft.";
     int noise = -1;
     {
-        if (arch == nullptr || arch->s != "deepseek41-dflash-draft")
-            return refuse("not a deepseek41-dflash-draft GGUF (DeepSeek V4.1 Flash's drafter)");
+        if (arch == nullptr || (!D->dflash && arch->s != "deepseek41-dflash-draft"))
+            return refuse("expected a DeepSeek V4.1 Flash DFlash drafter");
         const auto key = [&](const char* k, double def) { return num(A + k, def); };
-        const mantic::MetaValue* cl = G.get(A + "dflash.capture_layer_ids");
+        const mantic::MetaValue* cl = G.get(A + (D->dflash ? "target_layers" : "dflash.capture_layer_ids"));
         bool layers_ok = cl != nullptr && cl->items.size() == 3;
         for (int i = 0; layers_ok && i < 3; ++i) {
-            D->cap[i] = (int) cl->items[(size_t) i].num();
+            // dflash.target_layers counts the embedding as layer zero.
+            D->cap[i] = (int) cl->items[(size_t) i].num() - (D->dflash ? 1 : 0);
             // (a feature is the residual the next layer reads: captured inside the layer loop)
             layers_ok = D->cap[i] >= 0 && D->cap[i] + 1 < g.n_layers;
         }
@@ -238,19 +250,38 @@ bool Ds41Model::dspark_load(std::string& err) {
         D->iters = (int) key("hyper_connection.sinkhorn_iterations", g.sinkhorn_iters);
         D->wscale = (float) key("expert_weights_scale", kWScale);
         D->clamp = (float) key("swiglu_clamp_exp", kClamp);
-        noise = (int) key("dflash.mask_token_id", -1);
+        if (D->dflash) {
+            noise = (int) num("tokenizer.ggml.mask_token_id", -1);
+            const auto* tokens = G.get("tokenizer.ggml.tokens");
+            if (!tokens || tokens->count != (uint64_t) g.n_vocab || key("block_size", 0) != kB ||
+                key("expert_gating_func", 0) != 4 || !key("sample_from_anchor", 0) ||
+                !key("has_confidence_head", 0) || !key("hyper_connection.single_pass", 0))
+                return refuse("unsupported DFlash head or routing");
+            for (const char* name : {"swiglu_clamp_exp", "swiglu_clamp_shexp"}) {
+                const auto* limits = G.get(A + name);
+                if (!limits || limits->items.size() != kStages) return refuse("missing DFlash clamp values");
+                for (const auto& limit : limits->items)
+                    if (limit.num() != kClamp) return refuse("unsupported DFlash clamp");
+            }
+        } else {
+            noise = (int) key("dflash.mask_token_id", -1);
+            if ((int) key("vocab_size", 0) != g.n_vocab || (int) key("dflash.block_size", 0) != kB ||
+                (int) key("dflash.head_hc_enabled", 1) != 0 || (int) key("dflash.dspark.enabled", 0) != 1 ||
+                (int) key("dflash.dspark.markov_rank", 0) != 256 ||
+                (int) key("dflash.dspark.confidence_dim", 0) != g.n_embd + 256 ||
+                gate == nullptr || gate->s != "sqrtsoftplus")
+                return refuse("unsupported DSpark head or routing");
+        }
         if (!layers_ok || (int) key("block_count", 0) != kStages || (int) key("embedding_length", 0) != g.n_embd ||
-            (int) key("vocab_size", 0) != g.n_vocab || (int) key("attention.key_length", 0) != g.head_dim ||
+            (int) key("attention.key_length", 0) != g.head_dim ||
             (int) key("attention.value_length", 0) != g.head_dim || (int) key("attention.head_count_kv", 0) != 1 ||
-            (int) key("attention.sliding_window", 0) != kCtx || (int) key("dflash.block_size", 0) != kB ||
-            (int) key("dflash.head_hc_enabled", 1) != 0 || (int) key("dflash.dspark.enabled", 0) != 1 ||
-            (int) key("dflash.dspark.markov_rank", 0) != 256 ||
-            (int) key("dflash.dspark.confidence_dim", 0) != g.n_embd + 256 ||
+            (int) key("attention.sliding_window", 0) != kCtx ||
             (int) key("hyper_connection.count", 0) != g.hc || (int) key("expert_shared_count", 0) != 1 ||
-            (int) key("hash_layer_count", 0) != 0 || gate == nullptr || gate->s != "sqrtsoftplus")
+            (int) key("hash_layer_count", 0) != 0)
             return refuse("the drafter's layout (3 stages, block 5, a 128-row window, Markov rank 256, no hc head, "
                           "the target's width / vocabulary / head size, one shared expert, sqrt-softplus routing)");
-        if (D->ne < 8 || D->ne > 512 || D->k < 1 || D->k > 8 || D->ff % 256 != 0 || D->ql % 256 != 0 || D->nh < 1 ||
+        if (D->ne < 8 || D->ne > 512 || D->k < 1 || D->k > 8 || D->ff <= 0 || D->ql <= 0 || D->olr <= 0 ||
+            D->ff % 256 != 0 || D->ql % 256 != 0 || D->nh < 1 ||
             D->og < 1 || D->og > gf::kMaxMvJobs || D->nh % D->og != 0 || D->olr % 256 != 0 || D->rot < 2 ||
             D->rot % 2 != 0 || D->rot > g.head_dim)
             return refuse("the drafter's geometry (experts " + std::to_string(D->ne) + " top-" + std::to_string(D->k) +
@@ -325,8 +356,8 @@ bool Ds41Model::dspark_load(std::string& err) {
         if (p != nullptr) ok = cudaMemcpy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
         return p;
     };
-    const auto f16 = [&](const std::string& n, std::initializer_list<uint64_t> shape) -> uint16_t* {   // as stored
-        const mantic::TensorInfo* t = find(n, kF16, shape);
+    const auto markov = [&](const std::string& n, std::initializer_list<uint64_t> shape) -> uint16_t* {   // as stored
+        const mantic::TensorInfo* t = find(n, D->dflash ? gf::kTypeBF16 : kF16, shape);
         if (t == nullptr) { ok = false; return nullptr; }
         uint16_t* p = (uint16_t*) dev(t->elements() * 2);
         if (p != nullptr) ok = cudaMemcpy(p, G.tensor_data(*t), t->elements() * 2, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -334,7 +365,7 @@ bool Ds41Model::dspark_load(std::string& err) {
     };
     const uint64_t uE = (uint64_t) E, u4E = 4 * uE;
     const int dq = D->v41 ? -1 : kQ8_0;   // the dense rows' type (V4.1: Q4_K, whatever the GEMVs take)
-    const int hct = D->v41 ? kF16 : kF32;   // the hc fns' (BF16 on the device)
+    const int hct = D->v41 && !D->dflash ? kF16 : kF32;   // the hc fns' (BF16 on the device)
     const mantic::TensorInfo* te[kStages][3] = {};
     for (int s = 0; s < kStages && ok; ++s) {
         DspStage& S = D->st[s];
@@ -393,12 +424,19 @@ bool Ds41Model::dspark_load(std::string& err) {
             D->markov_w1 = (uint16_t*) dev((size_t) V * 256 * 2);
             if (ok) ok = cudaMemcpy(D->markov_w1, G.tensor_data(*t), (size_t) V * 256 * 2, cudaMemcpyHostToDevice) == cudaSuccess;
         }
+    } else if (D->dflash) {
+        raw("fc.weight", gf::kTypeBF16, 3 * E, E, D->main_proj);
+        D->main_norm = f32("enc.output_norm.weight", {uE});
+        D->norm = f32("output_norm.weight", {uE});
+        if (ok) D->markov_w1 = markov("markov_w1.weight", {256, (uint64_t) V});
+        if (ok) D->markov_w2h = markov("markov_w2.weight", {256, (uint64_t) V});
+        D->conf_proj = f32("conf_proj.weight", {uE + 256, 1});
     } else {
         raw("dflash.fc.weight", -1, 3 * E, E, D->main_proj);
         D->main_norm = f32("dflash.hidden_norm.weight", {uE});
         D->norm = f32("output_norm.weight", {uE});
-        if (ok) D->markov_w1 = f16("dflash.dspark.markov.w1", {256, (uint64_t) V});
-        if (ok) D->markov_w2h = f16("dflash.dspark.markov.w2", {256, (uint64_t) V});
+        if (ok) D->markov_w1 = markov("dflash.dspark.markov.w1", {256, (uint64_t) V});
+        if (ok) D->markov_w2h = markov("dflash.dspark.markov.w2", {256, (uint64_t) V});
         std::vector<float> cp;
         if (ok && host("dflash.dspark.confidence.weight", kF16, {uE + 256}, cp)) {
             D->conf_proj = (float*) dev(cp.size() * sizeof(float));
@@ -937,7 +975,8 @@ bool Ds41Model::dspark_draft(int32_t y, int32_t* drafts, float* conf, std::strin
         for (int gi = 0; gi < D->og; ++gi)
             jo[gi] = {(const uint8_t*) S.out_a.q + (size_t) gi * D->olr * wrow,
                       (const uint8_t*) D->oq + (size_t) gi * (gin / 32) * kQ8, D->o + (size_t) gi * gin,
-                      D->oa + (size_t) gi * D->olr, nullptr, 1.0f, S.out_a.type, gin, D->olr, HD / 32, OL};
+                      D->oa + (size_t) gi * D->olr, nullptr, 1.0f, S.out_a.type, gin, D->olr,
+                      S.out_a.type == gf::kTypeBF16 ? HD : HD / 32, OL};
         if (!gf::mvn(jo, D->og, kB, s)) { err = "dspark: wo_a"; return false; }
         gf::quantize_q8_1(D->oa, D->oaq, kB * OL, s);
         gf::MvJob jb = {S.out_b.q, D->oaq, D->oa, D->mixer, nullptr, 1.0f, S.out_b.type, OL, E};
@@ -946,18 +985,26 @@ bool Ds41Model::dspark_draft(int32_t y, int32_t* drafts, float* conf, std::strin
         mark();
         hc_read_all(S, D->mixer, false);
         gf::MvJob jm[3] = {{S.gate_inp, nullptr, D->x, D->rlog, nullptr, 1.0f, gf::kTypeF32, E, NE},
-                           {S.sh_gate.q, D->xq, nullptr, D->sh_g, nullptr, 1.0f, S.sh_gate.type, E, FF},
-                           {S.sh_up.q, D->xq, nullptr, D->sh_u, nullptr, 1.0f, S.sh_up.type, E, FF}};
+                           {S.sh_gate.q, D->xq, D->x, D->sh_g, nullptr, 1.0f, S.sh_gate.type, E, FF},
+                           {S.sh_up.q, D->xq, D->x, D->sh_u, nullptr, 1.0f, S.sh_up.type, E, FF}};
         if (!gf::mvn(jm, 3, kB, s)) { err = "dspark: router / shared expert"; return false; }
         if (!ds::dspark_route(D->rlog, S.probs_b, NE, K, D->wscale, S.tab, kB, D->plan_ptr, D->plan_w,
                               D->ids_d + (size_t) st * kB * K, s)) {
             err = "dspark: router";
             return false;
         }
-        gf::sh_swiglu(D->sh_g, D->sh_u, D->clamp, kB * FF, D->sh_hq, s);
+        const bool shared_bf16 = S.sh_down.type == gf::kTypeBF16;
+        if (shared_bf16) {
+            shared_swiglu<<<(kB * FF + 255) / 256, 256, 0, s>>>(D->sh_g, D->sh_u, D->clamp, kB * FF);
+            gf::MvJob down = {S.sh_down.q, nullptr, D->sh_g, D->sh_out, nullptr, 1.0f, S.sh_down.type, FF, E};
+            if (!gf::mvn(&down, 1, kB, s)) { err = "dspark: shared down"; return false; }
+        } else {
+            gf::sh_swiglu(D->sh_g, D->sh_u, D->clamp, kB * FF, D->sh_hq, s);
+        }
         // the block's rows in one gate/up and one down launch (moe_gate_up_cols: a row's plan each)
-        gf::moe_gate_up_cols(D->etype, D->cols_d, kB, K, E, FF, D->clamp, D->xq, q8e, D->hq, D->hq_n, S.sh_down.q,
-                             S.sh_down.type, D->sh_hq, (size_t) (FF / 32) * kQ8, FF, D->sh_out, E, s);
+        gf::moe_gate_up_cols(D->etype, D->cols_d, kB, K, E, FF, D->clamp, D->xq, q8e, D->hq, D->hq_n,
+                             shared_bf16 ? nullptr : S.sh_down.q, S.sh_down.type, D->sh_hq,
+                             (size_t) (FF / 32) * kQ8, FF, D->sh_out, E, s);
         gf::moe_down_cols(D->etype, D->cols_d, kB, K, E, FF, D->down_off, D->hq, D->hq_n, D->sh_out, D->ffn, E, s);
     }
     // ---- the head: the last write half, the hc head, the target's output rows, the Markov chain
@@ -988,7 +1035,7 @@ bool Ds41Model::dspark_draft(int32_t y, int32_t* drafts, float* conf, std::strin
     for (int i = 0; i < kB; ++i) {
         if (D->v41)
             ds::dspark_markov_f16(D->logits + (size_t) i * V, D->markov_w2h, D->markov_w1, V, D->dtok + i, D->conf_proj,
-                                  D->conf_b, D->head_h + (size_t) i * E, E, D->biased, D->conf + i, s);
+                                  D->conf_b, D->head_h + (size_t) i * E, E, D->biased, D->conf + i, s, D->dflash);
         else
             ds::dspark_markov(D->logits + (size_t) i * V, D->markov_w2.q, D->markov_w1, V, D->dtok + i, D->conf_proj,
                               D->head_h + (size_t) i * E, E, D->biased, D->conf + i, s);
