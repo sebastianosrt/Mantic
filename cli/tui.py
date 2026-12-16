@@ -1,6 +1,6 @@
 """./mantic.sh: pick a model, set up what it still needs, start it, and watch it - on one screen.
 
-    ./mantic.sh                 the models of mantic.yaml; Enter starts one, `a` adds a folder of shards
+    ./mantic.sh                 Enter starts a model, `d` downloads one, `a` adds a folder of shards
     ./mantic.sh --port 18031    ... on another port than the file's
 
 A model that was never served here gets its pack built and its prefill calibration measured first
@@ -47,7 +47,8 @@ from cli.tui_dash import Dashboard
 from cli.tui_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INK, LINE, MUTED, OK, OK_TEXT, SETUP_CSS, THEME,
                           TINT, WARN, Card, EntryScreen, Output, StopScreen, clock, hints, serving_card, setup_card,
                           splash, styled, title)
-from tools import setup_model
+from tools import restore_assets, setup_model
+from tools.hub_download import disk_space
 
 # the flow's steps as tabs, then Mantic running: its dashboard, its log
 STEPS = {1: "Model", 2: "Pack", 3: "Calibration", 4: "Start", 5: "Dashboard", 6: "Log"}
@@ -57,6 +58,7 @@ READY = re.compile(r"(?:^|\s|\x1b\[[0-9;]*m)ready: http")      # the server's "r
 PROBE_S = 3.0                                       # while it loads: ask /health this often (a missed "ready:" line)
 DONE = re.compile(r"\] done: (\d+) tokens in [\d.]+ s \(([\d.]+) tok/s\)")   # the server, after an answer
 HASHING = re.compile(r"hashing the model files: ([\d.]+) of ([\d.]+) GB")     # tools/prepare_assets.py
+TRANSFER = re.compile(r"(Downloading|Verifying) (\d+/\d+) (\d+)/(\d+) bytes")
 MEASURED = re.compile(r'^\{"name": "agent\d+", "repetition": \d+')            # tools/bench_ds41_prefill.py, a run
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 DRAIN_S, IDLE_DRAIN_S = 0.05, 0.25                        # the flow's events: looked for this often / when quiet
@@ -215,6 +217,54 @@ class Quit(Exception):
     """Quit was picked: the screen closes, nothing runs."""
 
 
+DOWNLOADS = [
+    (restore_assets.FLASH_1214, "Flash 1214 IQ2_XXS", ["--1214"]),
+    ("base", "Flash 1017 Base IQ2_XXS", []),
+    ("small", "Flash 1017 Small IQ1_M", ["--small"]),
+    ("coder", "Flash 1017 Coder IQ2_XXS", ["--coder"]),
+]
+
+
+def download_model(ui, config):
+    """Download, verify and select a pinned model, with the Engram that came with it."""
+    options = []
+    for model, label, _ in DOWNLOADS:
+        try:
+            plan = restore_assets.inventory(config, model)
+            size = sum(a.size for a in plan.files)
+            options.append((label.ljust(26), f"{size / 1e9:.1f} GB", str(plan.folder)))
+        except (OSError, ValueError) as e:
+            options.append((label, "unavailable", str(e)))
+    pick = ui.choose("Download a model", ["Full sizes include the Engram and DSpark. Existing files are verified."],
+                     options + [("Back", None, "")], 0, keys={"b": len(options)})
+    if pick == len(options):
+        return None
+    model, label, flags = DOWNLOADS[pick]
+    plan = restore_assets.inventory(config, model)
+    space = disk_space(plan.files)
+    if model == restore_assets.FLASH_1214:
+        destination = f"{plan.folder}\nCompanion files go in its parent folder."
+    else:
+        destination = "\n".join(dict.fromkeys(str(a.path.parent) for a in plan.files))
+    summary = "\n".join(f"{need / 1e9:.2f} GB to download · {free / 1e9:.2f} GB free"
+                        + (f" on {where}" if len(space) > 1 else "") for where, need, free in space)
+    if any(need > free for _, need, free in space):
+        ui.ask(f"Insufficient disk space for {label}.\n{summary}", ["Back"], "Back")
+        return None
+    question = f"{label}\n{destination}\n{summary}\nDownload, verify, prepare and start?"
+    if ui.ask(question, ["y", "n"], "n") != "y":
+        return None
+    ui.say(f"Restoring {label} ...")
+    code = command(ui, [sys.executable, "-m", "tools.restore_assets", "--config", str(config), *flags])
+    if code:
+        ui.ask("Download or verification failed. See the output above. Press d again to resume.", ["Back"], "Back")
+        return None
+    if restore_assets.inventory(config, model) != plan:
+        raise ValueError("The configured model files changed. Reload the picker.")
+    ui.ok(f"Verified {label}")
+    return plan.model
+
+
 def add_model(ui, config):
     """`a`: a folder of shards as a model of mantic.yaml -> its name (None: given up)."""
     base, known = model_folders(config)
@@ -291,41 +341,56 @@ def pick_model(ui, config, default=None):
     added shows the list again.  The Engram is asked for when there is more than the checkpoint's own."""
     while True:
         try:
-            removed = setup_model.prune_missing_models(config)
+            removed = setup_model.prune_missing_models(config, keep=(restore_assets.FLASH_1214,))
             if removed:
                 ui.ok("Removed missing model folders from the list — " + ", ".join(removed))
         except (OSError, ValueError) as e:
             ui.ok(f"Could not update the model list in {Path(config).name}. {e}")
         rows = model_rows(config)
-        options = [row_option(row) for row in rows] + [
-            ("Add a model folder ...", None, "A folder with another quant's shards becomes a model of mantic.yaml."),
-            ("Add an Engram folder ...", None, "A folder with the Engram tables at another quantization becomes a "
-                                               "choice for every model."),
-            ("Quit", None, "")]
+        actions = {
+            "d": ("Download a model ...", None, "Download a supported Flash model from Hugging Face and start it."),
+            "a": ("Add a model folder ...", None, "Register a folder of local model shards."),
+            "e": ("Add an Engram folder ...", None, "Add an alternative Engram table for Flash 1017."),
+            "q": ("Quit", None, ""),
+        }
+        options = [row_option(row) for row in rows] + list(actions.values())
+        keys = {key: len(rows) + i for i, key in enumerate(actions)}
         preferred = default or setup_model.configured(config).get("default_model", "base")
         at = next((i for i, row in enumerate(rows) if row["name"] == preferred), 0)
-        pick = ui.choose("Which model?", ["Enter starts it. A model that was never served here is set up first: its "
-                                          "pack, then its prefill calibration."], options, at,
-                         keys={"a": len(rows), "e": len(rows) + 1, "q": len(rows) + 2})
-        if pick == len(rows) + 2:
+        pick = ui.choose("Which model?", ["Press d to download or Enter to start a local model. "
+                                          "First use includes packing and prefill calibration."], options, at, keys=keys)
+        if pick == keys["q"]:
             raise Quit
-        if pick == len(rows):
+        if pick == keys["a"]:
             try:
                 default = add_model(ui, config) or default
             except (OSError, ValueError) as e:
                 ui.ask(f"Could not add that model. {e}", ["Back"], "Back")
             continue
-        if pick == len(rows) + 1:
+        if pick == keys["e"]:
             add_engram(ui, config)
             continue
-        row = rows[pick]
+        downloading = pick == keys["d"]
+        if downloading:
+            try:
+                name = download_model(ui, config)
+                if name is None:
+                    continue
+                row = next((r for r in model_rows(config) if r["name"] == name), None)
+                if not row:
+                    raise ValueError(f"{name} is missing from the model list.")
+            except (OSError, ValueError) as e:
+                ui.ask(f"Could not download that model. {e}", ["Back"], "Back")
+                continue
+        else:
+            row = rows[pick]
         default = row["name"]
         tables = engram_rows(config, row["name"])
         chosen = tables[0]
         if row["blocked"] == "its folder is missing":   # (nothing an Engram changes)
             ui.ask(f"{row['name']} cannot be started: {row['blocked']}", ["Back"], "Back")
             continue
-        if len(tables) > 1:
+        if len(tables) > 1 and not downloading:
             at = next((i for i, t in enumerate(tables) if t["default"]), 0)
             pick = ui.choose("Which Engram tables?",
                              [f"The n-gram memory {row['name']} reads: the same rows at another quantization. Each "
@@ -559,6 +624,7 @@ class ManticApp(App):
         self.screen.set_class(event.size.height < 32, "short")      # (the logo goes first,
         self.screen.set_class(event.size.height < 44, "tight")      # and while a question needs the room)
         self.call_after_refresh(self.draw_tabs)
+        self.call_after_refresh(self.show_keys)
         self.call_after_refresh(self.reflow)
 
     def reflow(self) -> None:
@@ -667,7 +733,9 @@ class ManticApp(App):
         self.last = msg
 
     def ev_out(self, line: str) -> None:
-        if m := HASHING.search(line):
+        if m := TRANSFER.fullmatch(line):
+            self.transfer_progress(m)
+        elif m := HASHING.search(line):
             done, total = float(m.group(1)), float(m.group(2))
             took = time.monotonic() - self.bar_since if self.bar else 0.0
             left = f" · about {clock(took * (total - done) / done)} left" if took > 15 and done > total * 0.03 else ""
@@ -677,8 +745,17 @@ class ManticApp(App):
             runs = len(setup_model.CASES) * setup_model.REPETITIONS
             self.set_bar(min(1.0, self.reads / runs), f"{self.reads} of {runs} prompt reads")
 
+    def transfer_progress(self, match) -> None:
+        action, index, done, size = match.groups()
+        label = f"{action} file {index}"
+        if self.doing != label:
+            self.set_doing(label)
+        self.set_bar(int(done) / max(int(size), 1), f"{int(done) / 1e9:.2f} of {int(size) / 1e9:.2f} GB")
+
     def ev_status(self, line: str) -> None:
-        if self.serving and is_ready(line):             # (a "ready:" that came with a carriage return: still ready)
+        if m := TRANSFER.fullmatch(line):
+            self.transfer_progress(m)
+        elif self.serving and is_ready(line):           # (a "ready:" that came with a carriage return: still ready)
             self.ev_live(line)
         elif line.strip():
             self.last = line.strip()
@@ -993,9 +1070,10 @@ class ManticApp(App):
         if kind == "yn":
             keys = [("Enter", "Choose"), ("y n", "Answer")]
         elif kind == "choose":
-            keys = [("Enter", "Start" if self.hotkeys else "Choose"), ("↑↓", "Move"),
-                    *((key, {"a": "Add a model", "e": "Add an Engram", "q": "Quit", "b": "Back"}.get(key, "Pick"))
-                      for key in self.hotkeys)]
+            labels = {"d": "Download", "a": "Add a model", "e": "Add an Engram", "q": "Quit", "b": "Back"}
+            if self.size.width < 100:
+                labels.update(a="Model", e="Engram")
+            keys = [("Enter", "Choose"), ("↑↓", "Move"), *((key, labels.get(key, "Pick")) for key in self.hotkeys)]
         elif kind:
             keys = [("Enter", "Choose"), ("↑↓", "Move")]
         live, serving = self.view is None, self.serving is not None
@@ -1048,6 +1126,8 @@ def run(body, log_path: Path | None = None) -> int:
         if bridge.interrupted is not None:
             print("  Stopping ...", flush=True)
             bridge.finish()
+        if app.cur == PICK:
+            return 130 if bridge.interrupted is not None else 0
         # what a stopped setup may have left on the GPU: the measurement's container, a start that was under way
         for name in (setup_model.CONTAINER, *([SERVICE] if app.cur == START else [])):
             if subprocess.run(["podman", "container", "exists", name], capture_output=True).returncode == 0:
@@ -1060,7 +1140,7 @@ def run(body, log_path: Path | None = None) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="mantic.sh", description="Pick a model, set it up, start it and watch it.")
+    ap = argparse.ArgumentParser(prog="mantic.sh", description="Pick or download a model, set it up, start it and watch it.")
     ap.add_argument("--config", help="another configuration than mantic.yaml")
     ap.add_argument("--port", type=int, help="serve on another port than the configuration's")
     a = ap.parse_args(argv)

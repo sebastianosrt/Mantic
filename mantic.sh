@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pick the model Mantic serves (or add a folder of shards as one), set up what it still needs - its pack, its prefill
-# calibration - start it, and watch its dashboard. ./mantic.sh --help lists the options; ./mantic is the plain launcher.
+# Pick, download or add a local model, prepare it and watch its dashboard.
+# ./mantic.sh --help lists the options. ./mantic is the plain launcher.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 if ! .venv/bin/python -c 'import textual' 2>/dev/null; then

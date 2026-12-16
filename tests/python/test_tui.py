@@ -1,6 +1,7 @@
 """./mantic.sh's screen (cli/tui.py): the flow against a scripted screen, the dashboard's boxes against /metrics, and
 the screen itself driven by Textual's pilot."""
 from contextlib import contextmanager
+import hashlib
 import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -149,7 +150,8 @@ class Flow(unittest.TestCase):
             self.assertEqual(ui.did('again'), [()])                     # stopped on the screen: the picker again,
             names, states, default, keys = ui.did('choose')[1]
             self.assertEqual(default, names.index('ud'))                # with the model it served under the cursor
-            self.assertEqual(keys, {'a': names.index('Add'), 'e': names.index('Add') + 1, 'q': names.index('Quit')})
+            self.assertEqual(keys, {'d': names.index('Download'), 'a': names.index('Add'),
+                                    'e': names.index('Add') + 1, 'q': names.index('Quit')})
             self.assertEqual(len(ui.did('choose')), 2)                  # one Engram only: no second question
 
     def test_a_model_never_served_here_gets_its_pack_and_calibration_first(self):
@@ -226,11 +228,76 @@ class Flow(unittest.TestCase):
             with patch.object(T, 'running_service', return_value=None):
                 self.assertEqual(T.flow(ui, config), 0)
             self.assertEqual(ui.checked, [None, None])
-            self.assertEqual(ui.did('choose')[0][0], ['Add', 'Add', 'Quit'])
+            self.assertEqual(ui.did('choose')[0][0], ['Download', 'Add', 'Add', 'Quit'])
             result = S.configured(config)
             self.assertEqual(result['models'], {'ud-iq1_m': str(other)})
             self.assertEqual(result['default_model'], 'base')
             self.assertEqual(result['mmproj_file'], 'old.gguf')
+
+    def test_download_confirms_and_starts_the_1214_model_without_another_prompt(self):
+        from mantic_config import DRAFT_1214, PREFIX_1214, model_files, verify_1214
+        with checkout() as (root, config, folder):
+            name = T.restore_assets.FLASH_1214
+            quant = T.restore_assets.inventory(config, name).folder
+            parent = quant.parent
+
+            def run(cmd):
+                if 'tools.restore_assets' in cmd:
+                    self.assertEqual(cmd[3:], ['--config', str(config), '--1214'])
+                    shards = fixture.shards(quant, 7, present=range(1, 8), prefix=PREFIX_1214)
+                    draft = parent / DRAFT_1214
+                    draft.write_bytes(b'draft')
+                    sources = [*shards, draft]
+                    (parent / 'SHA256SUMS').write_text(''.join(
+                        f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(parent)}\n' for p in sources))
+                    verify_1214({'draft_dir': parent}, sources, prepare=True)
+                    S.register_model(config, name, quant)
+                elif 'tools.prepare_assets' in cmd:
+                    self.assertEqual(cmd[-2:], ['--model', name])
+                    shards, tables = model_files(load(config, model=name))
+                    fixture.pack(quant, [*shards, *tables])
+
+            ui = ScriptedUI(['Download', 'Flash 1214', 'y', 'Quit'], on_run=run, on_serve=stopped_here)
+            with patch.object(T, 'running_service', return_value=None), patch.object(S, 'SETTLE_S', 0), \
+                 patch.object(S, 'calibrate', side_effect=lambda cfg, run, note: note('measured')), \
+                 patch.object(T, 'disk_space', return_value=[(root, 257497825510, 400000000000)]):
+                self.assertEqual(T.flow(ui, config, port=18031), 0)
+            self.assertEqual(len(ui.did('ask')), 1)
+            for detail in (str(quant), '257.50 GB', '400.00 GB', 'start?'):
+                self.assertIn(detail, ui.did('ask')[0][0])
+            self.assertEqual(ui.did('choose')[1][1], ['257.5 GB', '253.8 GB', '236.2 GB', '187.6 GB', None])
+            self.assertEqual([s for _, s in ui.did('step')], ['Model', 'Pack', 'Calibration', 'Start', 'Model'])
+            self.assertEqual(ui.did('run')[-1][0][-9:], ['serve', '--model', name, '--engram', 'iq4_nl',
+                                                         '--port', '18031', '--detach', '--no-wait'])
+            self.assertEqual(ui.did('serve')[0][1]['model'], name)
+
+    def test_download_cancel_space_and_transfer_errors_return_to_picker(self):
+        with checkout() as (root, config, folder):
+            config.write_text('{}')
+            ui = ScriptedUI(['Download', 'Back', 'Download', 'Flash 1017 Base', 'n',
+                             'Download', 'Flash 1017 Small', 'Back', 'Download', 'Flash 1017 Coder', 'y',
+                             'Back', 'Quit'], codes=[2])
+            space = [[(root, 10, 20)], [(root, 20, 10)], [(root, 10, 20)]]
+            with patch.object(T, 'running_service', return_value=None), patch.object(T, 'disk_space', side_effect=space):
+                self.assertEqual(T.flow(ui, config), 0)
+            self.assertIn('Insufficient disk space', ui.did('ask')[1][0])
+            self.assertIn('failed', ui.did('ask')[-1][0])
+            self.assertEqual(ui.did('run'), [([sys.executable, '-m', 'tools.restore_assets',
+                                               '--config', str(config), '--coder'],)])
+            self.assertEqual(ui.did('serve'), [])
+            self.assertEqual(config.read_text(), '{}')
+
+    def test_configured_1214_destination_survives_before_first_download(self):
+        with checkout() as (root, config, _):
+            before = 'default_model: 1214-iq2_xxs\nmodels:\n  1214-iq2_xxs: extra/drive/IQ2_XXS\n'
+            config.write_text(before)
+            ui = ScriptedUI(['Download', 'Flash 1214', 'n', 'Quit'])
+            with patch.object(T, 'running_service', return_value=None), \
+                 patch.object(T, 'disk_space', return_value=[(root, 10, 20)]):
+                self.assertEqual(T.flow(ui, config), 0)
+            self.assertIn(str(root / 'extra/drive/IQ2_XXS'), ui.did('ask')[0][0])
+            self.assertFalse((root / 'extra').exists())
+            self.assertEqual(config.read_text(), before)
 
     def test_a_folder_is_added_from_the_picker(self):
         with checkout() as (root, config, folder):
@@ -520,6 +587,28 @@ class Screen(unittest.IsolatedAsyncioTestCase):
         self.bridge = Bridge(None)
         self.addCleanup(self.bridge.log.close)
         return T.ManticApp(self.bridge, body, '0.0.0', None)
+
+    async def test_download_hotkey_and_progress(self):
+        with checkout() as (root, config, _):
+            config.write_text('{}')
+            app = self.app(lambda ui: T.flow(ui, config))
+            with patch.object(T, 'running_service', return_value=None):
+                async with app.run_test(size=(80, 24)) as pilot:
+                    await self.until(pilot, lambda: 'd' in app.hotkeys, 'download in the picker')
+                    self.assertIn('Download', str(app.query_one('#main').border_subtitle))
+                    await pilot.press('d')
+                    await self.until(pilot, lambda: 'b' in app.hotkeys, 'the four builds')
+                    self.assertEqual(len(app.abouts), 5)
+                    await pilot.press('b')
+                    await self.until(pilot, lambda: 'd' in app.hotkeys, 'the picker again')
+                    app.ev_status('Downloading 2/9 2500000000/10000000000 bytes')
+                    self.assertEqual(app.doing, 'Downloading file 2/9')
+                    self.assertEqual(app.bar, (0.25, '2.50 of 10.00 GB'))
+                    app.ev_out('Verifying 2/9 10000000000/10000000000 bytes')
+                    self.assertEqual(app.doing, 'Verifying file 2/9')
+                    self.assertEqual(app.bar[0], 1)
+                    await pilot.press('q')
+                    await self.until(pilot, lambda: app.return_value is not None, 'quit')
 
     async def test_questions_are_answered_with_keys(self):
         got = []

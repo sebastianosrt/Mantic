@@ -4,7 +4,7 @@ Mantic is an hybrid inference engine that serves **DeepSeek V4.1 Flash 1214 IQ2_
 Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. The API supports OpenAI chat completions and Anthropic
 messages, including streaming and optional image inputs.
 
-[1214 setup](#flash-1214-iq2_xxs) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
+[Download a model](#download-a-model) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
 [Session benchmarks](#benchmarks) · [Validation limits](docs/IMPLEMENTATION.md)
 
 **Numerical qualification failed on the dual-GPU configuration.**
@@ -12,20 +12,25 @@ See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using t
 
 ## Quick start
 
-The local source archive includes both pinned llama.cpp trees. Install Git
-and Python 3.12 with `venv` and `pip`. From the directory with the archive
-and checksum, run the following commands.
+Install Git and Python 3.12 with `venv` and `pip`. For a Git checkout, run
+`git submodule update --init` from the repository root. The source archive
+already includes both pinned llama.cpp trees. To use the archive, run
 
 ```bash
 sha256sum -c mantic-0.1.0.tar.gz.sha256
 tar -xzf mantic-0.1.0.tar.gz
 cd mantic-0.1.0
+```
+
+From the repository root, install the Python packages and create your local
+configuration. This includes the Hugging Face downloader. For an existing
+installation, rerun the pip command to add it.
+
+```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock
 test -e mantic.yaml || cp mantic.example.yaml mantic.yaml
 ```
-
-For a Git checkout, initialize both dependencies with `git submodule update --init` before building.
 
 To try the API without GPUs or weights, run `./mantic serve --mock --port 18031`.
 In another terminal, run `./mantic chat --port 18031 -p 'Hello'` for a scripted reply.
@@ -34,69 +39,87 @@ Press Ctrl+C in the server terminal to stop it.
 ## Setup
 
 **Tested hardware** — Ryzen AI Max+ 395, Radeon 8060S, RTX 3090 (24 GB),
-128 GB RAM and local NVMe. Allow about **258 GB for 1214 IQ2_XXS and DSpark**,
-plus space for the build, container images and caches.
+128 GB RAM and local NVMe. Allow space for the [model](#download-a-model),
+its pack, the build, container images and caches.
 
 On Linux x86_64, install rootless Podman with `keep-groups` support, NVIDIA
 Container Toolkit and drivers for both GPUs. Check that `nvidia-smi` sees the RTX 3090 and your user
 has access to `/dev/kfd` and `/dev/dri`. The container supplies CUDA and ROCm.
 
-Build, test and install from the repository root with Mantic stopped.
+With Mantic stopped, build, test and install the engine, then open the model picker.
 
 ```bash
 ./tools/build.sh
 ./tools/test.sh
 .venv/bin/python -m tools.install_build
+./mantic.sh
 ```
+
+### Download a model
+
+1. Press **`d`** in `./mantic.sh` and choose a model.
+2. Check the destination folders, remaining download and free space. Press
+   **`y`** to download and start. Mantic verifies each file, builds the pack,
+   calibrates prefill if needed, starts the service and opens its dashboard.
+3. When the dashboard says **Ready**, run `./mantic chat -p 'Hello'` in another
+   terminal. Press `q` to leave the service running or `s` to stop it.
+
+| Model | Quantization | Full text download | Headless restore flag |
+| --- | --- | ---: | --- |
+| Flash 1214 | IQ2_XXS | 257.5 GB | `--1214` |
+| Flash 1017 Base | IQ2_XXS | 253.8 GB | none |
+| Flash 1017 Small | IQ1_M | 236.2 GB | `--small` |
+| Flash 1017 Coder | IQ2_XXS | 187.6 GB | `--coder` |
+
+Sizes include DSpark and the Engram table. The three 1017 builds can share
+both. To enable [images](docs/REFERENCE.md#images), set `mmproj_file` before
+downloading. Mantic fetches the matching projector (about 1 GB extra).
+
+To resume after an interruption, press `d` and choose the same model again.
+Keep the hidden `.part` files in place. Mantic checks existing files and stops
+on a mismatch. Move the file named in the error aside before retrying.
+See `logs/setup.log` for details.
 
 ### Flash 1214 IQ2_XXS
 
-Use the local GSQ-RCO bundle. Keep all seven GGUF shards under `IQ2_XXS/`,
-including the standalone Engram table. Its parent directory must contain
-`SHA256SUMS` and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`. To enable images,
-place `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` alongside the drafter and
-set `mmproj_file`. The 1214 model uses its own drafter, Engram and projector.
-It can run without any 1017 files.
+By default, the download goes beside `model_dir`, under
+`DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/`. Mantic registers the
+verified `IQ2_XXS/` folder as `1214-iq2_xxs` in `mantic.yaml`. To choose another
+drive, set the `1214-iq2_xxs` entry under `models:` to your preferred `IQ2_XXS/`
+path before opening the picker. Mantic reuses an existing registration and
+leaves `default_model` unchanged.
 
-In `./mantic.sh`, press `a` to register the model folder. Alternatively, add
-these settings to `mantic.yaml`, adjusting the path to your copy.
-
-```yaml
-models:
-  1214-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
-default_model: 1214-iq2_xxs
-```
-
-The picker removes registrations for deleted folders when you open the list.
-It keeps incomplete downloads and inaccessible directories. Setup verifies
-the bundle checksums and prepares a separate pack and prefill calibration.
-Continue to [Start the service](#start-the-service).
+Already have the bundle? Press `a` to register the folder with all seven
+shards, including its own Engram. Its parent must contain `SHA256SUMS`
+and `DeepSeek-V4.1-Flash-1214-DSpark.gguf`. For images, keep
+`mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` alongside the drafter.
+Flash 1214 runs independently of 1017.
 
 ### Flash 1017
 
-Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
-and download the base model and drafter.
-
-```bash
-.venv/bin/python -m tools.restore_assets
-```
-
-If you already have the weights, set `model_dir` and `draft_dir` in `mantic.yaml`
-(see the [example](mantic.example.yaml)) and add `--verify-only` to the command above.
+Set `model_dir`, `small_dir`, `coder_dir` and `draft_dir` as needed in
+[`mantic.yaml`](mantic.example.yaml) before downloading, or point them at
+existing files. Press Enter on a local model to prepare and start it.
 
 ### Start the service
 
-Run **`./mantic.sh`** to select, prepare and monitor a model. For headless setup, use the commands below.
+For headless setup, this example downloads and registers Flash 1214, then
+starts it. Add `--verify-only` to the restore command to check existing
+files without downloading or changing registrations.
 
 ```bash
-.venv/bin/python -m tools.prepare_assets
-./mantic check
-./mantic serve --detach
+.venv/bin/python -m tools.restore_assets --1214
+.venv/bin/python -m tools.prepare_assets --model 1214-iq2_xxs
+./mantic check --model 1214-iq2_xxs
+./mantic serve --model 1214-iq2_xxs --detach
 curl -fsS http://127.0.0.1:18030/health
 ./mantic chat -p 'Hello'
 ```
 
-Stop the detached server with `podman stop mantic`.
+If the restore command reports an existing name, use that name with
+`--model`. For 1017, use the restore flag in the table and pass
+`--model base`, `--model small` or `--model coder` to the remaining model
+commands. Stop the detached server with `podman stop mantic`.
 
 [Model options](docs/REFERENCE.md#model-files) ·
 [Technical reference](docs/REFERENCE.md) · [Release notes](RELEASE_NOTES.md) ·

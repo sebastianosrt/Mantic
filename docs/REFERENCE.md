@@ -213,8 +213,47 @@ token for token.
 
 ## Model files
 
-The [model lock](../config/models.lock.yaml) records exact filenames, revisions,
-sizes and SHA-256 digests for the supported downloads. The base setup uses
+Press **`d`** in `./mantic.sh` to [download a model](../README.md#download-a-model).
+The [model lock](../config/models.lock.yaml) records the repositories, revisions,
+filenames, sizes and SHA-256 digests. The Python environment includes the Hub client.
+The picker shows the full size of each build, then the bytes left to download and
+free space on each destination filesystem. Allow extra space for the pack and caches.
+Confirm with `y` to download, verify and start with the checkpoint's own Engram.
+For other Engram tables, select an installed 1017 model from the main picker.
+
+The headless downloader reads the same configuration. Run one of these commands
+from the repository root.
+
+```bash
+.venv/bin/python -m tools.restore_assets --1214   # Flash 1214 IQ2_XXS
+.venv/bin/python -m tools.restore_assets          # Flash 1017 Base
+.venv/bin/python -m tools.restore_assets --small  # Flash 1017 Small
+.venv/bin/python -m tools.restore_assets --coder  # Flash 1017 Coder
+```
+
+Use `--config PATH` for another configuration, `--report PATH` for a JSON record,
+or `--verify-only` to check files offline without registering a model. Headless
+restore stops after verification and registration. See the [startup commands](../README.md#start-the-service).
+
+Press Ctrl+C and confirm to interrupt the picker. Repeat the same download to
+resume from hidden `.part` files beside the targets. Only complete files that pass
+SHA-256 verification appear at their final paths. A size or digest mismatch stops
+the operation. Check the named file and move it aside before retrying.
+
+### Flash 1214
+
+The [pinned AtomicChat bundle](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/8ebd5685c00539a003fbb429018072a561609d60)
+goes beside `model_dir` by default. It includes `SHA256SUMS`, DSpark and all seven
+`IQ2_XXS/` shards, one containing the Engram. After verification, the downloader
+registers the shard folder as `1214-iq2_xxs` under `models:`. To download elsewhere,
+set `models.1214-iq2_xxs` to your desired `IQ2_XXS/` directory before opening
+the picker. The downloader reuses an existing registration for the bundle
+and preserves `default_model`. For an existing local
+copy, see [Flash 1214 IQ2_XXS](../README.md#flash-1214-iq2_xxs).
+
+### Flash 1017 Base
+
+The base setup uses
 
 - `models/ds41/` for the five [ISTA-DASLab IQ2_XXS shards](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF)
   numbered 00001 through 00005 of 00006 and `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`.
@@ -260,11 +299,10 @@ expert-selection JSON is only needed for a custom routing prior.
 
 ### Other quants (`models:`) and the model picker (`./mantic.sh`)
 
-For [Flash 1214 IQ2_XXS](../README.md#flash-1214-iq2_xxs), register the
-seven-shard bundle and keep its own Engram and DSpark together. A registered
-`default_model` applies to setup, the picker, `check` and `serve`. An explicit
-`--model` takes precedence. The picker drops deleted directories and resets a
-deleted default to `base`. It preserves inaccessible or incomplete directories.
+The `default_model` setting applies to setup, the picker, `check` and `serve`. An explicit
+`--model` takes precedence. The picker drops deleted local directories and resets
+a deleted default to `base`. It keeps the `1214-iq2_xxs` download destination,
+inaccessible folders and incomplete downloads.
 
 **Flash 1017 variants.** Any other GGUF quant of the same 1017 checkpoint that keeps all 384 experts a layer is served from a folder of its
 own: the shard set as its release ships it, `<name>-00001-of-0000N.gguf` and so on. `mantic.yaml` names it:
@@ -288,8 +326,8 @@ means building the pack again. Its calibration is `runtime/calibration/<name>.js
 
 `./mantic.sh` does all of this on one screen (`./mantic.sh --port 18031` on another port than the file's):
 
-1. **Pick.** The built-in models and the ones of `models:`, each with what it needs: `ready`, `first run: pack and
-   calibration`, or why it cannot start (a folder or a shard that is missing). `a` adds a folder: it asks for the
+1. **Pick.** Press `d` to download a supported build or Enter to start a local model. Each local row shows
+   `ready`, `first run: pack and calibration`, or why it cannot start. Press `a` to add a folder. The picker asks for the
    path (Tab completes it), checks the shard set, its geometry and where its Engram table comes from, proposes a
    name and writes it into `mantic.yaml` - only the `models:` block; every other line of the file stays as it is.
 2. **Set up, what is missing.** The pack (`tools/prepare_assets.py`: every shard is read once to hash it - minutes
@@ -486,17 +524,17 @@ and 0.014 from the exact engine's logits, two of the build before at 0.014 and 0
 
 ### Images
 
-DS4.1 reads pictures with its checkpoint's own vision encoder. Set `mmproj_file`
-in `mantic.yaml` to ISTA's `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` (972 MB,
-one file for the base, `--small` and `--coder` builds; `config/models.lock.yaml`
-pins its repository, revision, size and SHA-256 - check it once with
-`sha256sum`):
+DS4.1 reads pictures with its checkpoint's own vision encoder. Uncomment the
+following setting in `mantic.yaml`, then use `d` in the picker or rerun the
+[headless restore command](#model-files) for your model. The downloader
+verifies existing weights and fetches the matching projector (about 972 MB).
 
-```sh
-hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF \
-  mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf \
-  --revision 65d53bc8be65123e255ff02f3ded958b6dbf54fd --local-dir models/ds41
+```yaml
+mmproj_file: models/ds41/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
 ```
+
+The three 1017 builds share the configured path. For Flash 1214 the setting
+enables its own `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` beside DSpark.
 
 Without the key the service reads text only and refuses a request with a picture.
 The file is checked when the service starts; deleted or moved while it runs, a

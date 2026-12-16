@@ -387,8 +387,8 @@ def replace_config(config, before, after):
         temporary.unlink(missing_ok=True)
 
 
-def prune_missing_models(config):
-    """Forget deleted additions only. An unreadable directory or an incomplete download may recover."""
+def prune_missing_models(config, *, keep=()):
+    """Forget deleted additions, except configured download destinations that may not exist yet."""
     config = Path(config).resolve()
     text = config.read_text()
     raw = yaml.safe_load(text)
@@ -402,7 +402,8 @@ def prune_missing_models(config):
         try:
             (config.parent / Path(folder).expanduser()).lstat()
         except FileNotFoundError:
-            missing.append(name)
+            if name not in keep:
+                missing.append(name)
         except OSError:
             continue
     if not missing:

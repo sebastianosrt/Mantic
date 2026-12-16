@@ -24,9 +24,10 @@ def stamped_hash(path):
         return None
 
 
-def file_hash(path, expected=None, progress=None):
+def file_hash(path, expected=None, progress=None, *, publish_as=None):
     """The file's SHA-256: its stamp's when one speaks for the file as it is, else read now (progress(bytes) as the
-    reading goes on - a model's shards take minutes) and stamped."""
+    reading goes on - a model's shards take minutes) and stamped. A download can be published at a new path only
+    after it matches the pin, with a stamp for its final inode and times."""
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
         raise ValueError(f'Expected an independent regular source: {path}')
@@ -63,7 +64,19 @@ def file_hash(path, expected=None, progress=None):
         if fingerprint() != before:
             raise ValueError(f'Source changed during verification: {path}')
     if expected is not None and digest != expected:
-        raise ValueError(f'Source content changed: {path}')
+        raise ValueError(f'Source content changed (SHA-256 mismatch): {path}')
+    if publish_as is not None:
+        # Both names are in the same folder. link fails if another process already populated the destination.
+        if expected is None or digest is None or fingerprint() != before:
+            raise ValueError(f'Cannot publish unverified download: {path}')
+        os.link(path, publish_as, follow_symlinks=False)
+        path.unlink()
+        path = Path(publish_as)
+        after = fingerprint()
+        if after[:4] != before[:4] or path.is_symlink() or path.stat().st_nlink != 1:
+            raise ValueError(f'Source changed during publication: {path}')
+        before = after
+        stamp = path.with_name(path.name + '.sha256-verified.json')
     if digest is not None:
         temporary = stamp.with_suffix('.tmp')
         temporary.write_text(json.dumps({'version': 1, 'file': before, 'sha256': digest}) + '\n')

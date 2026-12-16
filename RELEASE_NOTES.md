@@ -18,7 +18,8 @@ Radeon 8060S, 128 GB RAM and local NVMe.
 
 The local archive includes both pinned llama.cpp dependency trees.
 Verify the accompanying SHA-256 checksum and follow the [quick start](README.md#quick-start).
-The archive contains source only. Supply your own model files and configuration.
+The archive contains source only. In this checkout, [download a model](README.md#download-a-model)
+with `d` in `./mantic.sh` or add an existing model folder with `a`.
 The mock API runs without weights or GPUs.
 
 ## Validation and limits

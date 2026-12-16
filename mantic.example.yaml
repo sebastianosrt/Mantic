@@ -1,15 +1,19 @@
 # Relative asset paths start in the directory containing this file.
+# Press d in ./mantic.sh to download, verify and start a supported model.
+# The 1017 builds share draft_dir and can share model_dir's Engram table.
 model_dir: models/ds41
+# small_dir: models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M
+# coder_dir: models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
 draft_dir: models/dspark
 overlay_file: models/overlay/attention.gguf
-# Optional: pictures. The checkpoint's own vision encoder (ISTA's mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf, one file
-# for the base, --small and --coder builds; config/models.lock.yaml pins it). With it, requests may carry JPEG and PNG
-# pictures as base64 data: URLs (README, "Images"); without it the service reads text only.
+# Uncomment to enable pictures, then download the model to fetch its matching projector.
+# Flash 1017 uses this path. Flash 1214 uses its own projector beside its DSpark.
 # mmproj_file: models/ds41/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
-# Add one directory per model. The picker removes registrations for deleted folders.
-# A 1214 IQ2_XXS bundle uses its own DSpark, Engram and, if enabled, projector.
+# Add one directory per model. The picker removes deleted local folders except the 1214 download destination.
+# The 1214 download goes beside model_dir and registers its IQ2_XXS folder after verification.
+# Selecting a download leaves default_model unchanged.
 # default_model: base
-# `./mantic serve --model <name>` serves one; ./mantic.sh lists them, adds a folder (`a`) and sets a new one up.
+# Use ./mantic serve --model <name> to start one. Press a in ./mantic.sh to add an existing folder.
 # models:
 #   1214-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
 #   ud-iq1_m: models/DeepSeek-V4.1-Flash-1017-UD/UD-IQ1_M

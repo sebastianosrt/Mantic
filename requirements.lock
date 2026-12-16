@@ -15,3 +15,16 @@ linkify-it-py==2.2.0
 platformdirs==4.12.4
 pygments==2.21.0
 typing-extensions==4.16.0
+# Pinned model downloads on the host
+huggingface_hub==2.0.0
+hf-xet==1.8.2
+click==8.5.1
+filelock==4.6.1
+fsspec==2026.9.0
+httpx2==2.18.1
+httpcore2==2.18.1
+packaging==26.4
+anyio==4.16.0
+idna==3.22
+truststore==0.10.5
+h11==0.16.0
