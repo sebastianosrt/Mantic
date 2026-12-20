@@ -14,12 +14,12 @@ See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using t
 
 Install Git and Python 3.12 with `venv` and `pip`. For a Git checkout, run
 `git submodule update --init` from the repository root. The source archive
-already includes both pinned llama.cpp trees. To use the archive, run
+attached to the release includes both pinned llama.cpp trees. To use it, run
 
 ```bash
-sha256sum -c mantic-0.1.0.tar.gz.sha256
-tar -xzf mantic-0.1.0.tar.gz
-cd mantic-0.1.0
+sha256sum -c mantic-0.2.0.tar.gz.sha256
+tar -xzf mantic-0.2.0.tar.gz
+cd mantic-0.2.0
 ```
 
 From the repository root, install the Python packages and create your local

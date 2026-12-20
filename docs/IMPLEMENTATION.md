@@ -1,6 +1,6 @@
 # Implementation status
 
-The v0.1.0 source archive targets Linux x86_64, CUDA `sm_86` and HIP
+The source release targets Linux x86_64, CUDA `sm_86` and HIP
 `gfx1151`. See the [quick start](../README.md#quick-start) for installation.
 Both dynamic allocation settings are enabled. The native code uses the
 scheduler from before the throughput experiments and the 1214 drafter
