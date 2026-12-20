@@ -6,6 +6,12 @@ Both dynamic allocation settings are enabled. The native code uses the
 scheduler from before the throughput experiments and the 1214 drafter
 changes. There is no throughput preset.
 
+## NemoChonk Nano
+
+The [DFlash2 engine](NEMOCHONK.md) uses its own GGUF loader, target kernels,
+draft weights, Tekken tokenizer and scheduler for up to four sessions. Its measurements
+and qualification limits are tracked separately from DeepSeek.
+
 ## Unsloth and Maya Flash 1214
 
 On 18 December 2026 the full Unsloth UD-IQ2_XXS model passed source

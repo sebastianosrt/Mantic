@@ -393,7 +393,7 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
-def openai_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  dsv4 (ChatTemplate.dsv4):
     the request is for DeepSeek V4's template, which gets what its encoder reads (DSV4_PART_SEP above)."""
     sep = DSV4_PART_SEP if dsv4 else ""
@@ -409,7 +409,7 @@ def openai_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], list[
                                          else _text_of(content, sep))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if dsv4 and role == "tool" and isinstance(m.get("tool_call_id"), str) and m["tool_call_id"]:
+        if (dsv4 or nemo) and role == "tool" and isinstance(m.get("tool_call_id"), str) and m["tool_call_id"]:
             out["tool_call_id"] = m["tool_call_id"]   # (the template orders parallel results by their calls)
         if m.get("tool_calls"):
             calls = []
@@ -419,7 +419,7 @@ def openai_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], list[
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if dsv4 and isinstance(c.get("id"), str) and c["id"]:
+                if (dsv4 or nemo) and isinstance(c.get("id"), str) and c["id"]:
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -441,14 +441,19 @@ def openai_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], list[
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
     # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
-    if tools and tc == "required":
+    if (tools or nemo) and tc == "required":
         kwargs["_force_tool"] = ""
-    elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
-        kwargs["_force_tool"] = tc["function"]["name"]
+    elif (tools or nemo) and isinstance(tc, dict) and tc.get("type") == "function":
+        fn = tc.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if nemo and (not isinstance(name, str) or not name):
+            raise ValueError("tool_choice requires a function name")
+        if name:
+            kwargs["_force_tool"] = name
     return (messages if dsv4 else _late_system_to_user(messages)), tools, kwargs
 
 
-def anthropic_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  dsv4: as openai_to_messages."""
     sep = DSV4_PART_SEP if dsv4 else ""
     messages = []
@@ -473,11 +478,11 @@ def anthropic_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], li
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}}})
-                if dsv4 and isinstance(block.get("id"), str) and block["id"]:
+                if (dsv4 or nemo) and isinstance(block.get("id"), str) and block["id"]:
                     calls[-1]["id"] = block["id"]
             elif kind == "tool_result":   # (its pictures too: a screenshot a tool took)
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"), sep)})
-                if dsv4 and isinstance(block.get("tool_use_id"), str) and block["tool_use_id"]:
+                if (dsv4 or nemo) and isinstance(block.get("tool_use_id"), str) and block["tool_use_id"]:
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         pictures = any(p["type"] == "image" for p in parts)
         if text or calls or reasoning or pictures:
@@ -503,10 +508,13 @@ def anthropic_to_messages(req: dict, dsv4: bool = False) -> tuple[list[dict], li
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     tc = req.get("tool_choice") if isinstance(req.get("tool_choice"), dict) else {}
-    if tools and tc.get("type") == "any":            # a call is required: the answer starts with it
+    if (tools or nemo) and tc.get("type") == "any":
         kwargs["_force_tool"] = ""
-    elif tools and tc.get("type") == "tool" and tc.get("name"):
-        kwargs["_force_tool"] = tc["name"]
+    elif (tools or nemo) and tc.get("type") == "tool":
+        if nemo and (not isinstance(tc.get("name"), str) or not tc["name"]):
+            raise ValueError("tool_choice requires a tool name")
+        if tc.get("name"):
+            kwargs["_force_tool"] = tc["name"]
     return (messages if dsv4 else _late_system_to_user(messages)), tools, kwargs
 
 

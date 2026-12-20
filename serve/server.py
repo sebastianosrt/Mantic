@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # support direct script and module execution
+from serve.nemochonk import NemoParser, NemoTemplate, Tekken, tool_names
 from serve.frontend import (CALL_START, DSML_CALLS, DSML41_CALLS, ChatTemplate, Event, OutputParser, ShieldedPrompt,  # noqa: E402
                             anthropic_to_messages, effort_kwargs, effort_level, images_as_text, openai_to_messages)
 from serve.vision import MAX_IMAGES, EncoderError, Vision, block_rows, picture_bytes, picture_size  # noqa: E402
@@ -397,12 +398,19 @@ class Service:
         # quarter of max_tokens): a reasoning block that reaches it is closed with the template's </think> and the
         # answer follows
         self.think_budget = 0
-        end = _special_ids("</think>")
+        self.nemo = isinstance(self.template, NemoTemplate)
+        if self.nemo:
+            self.stop_ids = {2}
+            self.think_budget = None
+        # Tekken generates the opening and closing delimiters. Leave a
+        # usable answer when the model would spend most of a tiny limit on them.
+        self.short_limit = 5 if self.nemo else 2
+        end = _special_ids("[/THINK]" if self.nemo else "</think>")
         self.think_end_id = end[0] if end else None
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, nemo=self.nemo)
         if self.shared_path:
             try:
                 if self.shared:
@@ -453,6 +461,8 @@ class Service:
         """The dashboard's Context size: the range it offers and the engine's measured cost of the current one."""
         info = dict(getattr(self.engine, "info", {}) or {})
         top = self.trained_context or CONTEXT_FALLBACK_MAX
+        if self.nemo:
+            top = min(top, 262144)
         with self.status_lock:
             reload = dict(self.reload) if self.reload else None
         return {"context": self.engine.max_context, "min": CONTEXT_MIN, "max": max(top, self.engine.max_context),
@@ -689,6 +699,7 @@ class Service:
             "elapsed_s": round(now - st["started"], 1) if st.get("started") else None,
             "tok_s": round(self._rate_of(st, rate, now), 1) if st.get("first_token") else None,
             "prompt_read": (getattr(view, "progress", None) or (None, None))[0] if st.get("first_token") is None else None,
+            "prompt_cache": dict(getattr(view, "cache_info", None) or {}),
         } for st, rate, view in flights]
         engine = {"model": self.model, "max_context": self.engine.max_context, "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "mantic_version": MANTIC_VERSION,
@@ -755,7 +766,7 @@ class Service:
         _, _, _, size, thinking, _ = result
         room = self.engine.max_context - CTX_SLACK - size
         # A fitted request may have less room than its original limit suggested.
-        if thinking and self.think_budget != 0 and 0 < room <= 2 and (
+        if thinking and self.think_budget != 0 and 0 < room <= self.short_limit and (
                 max_new is None or max_new <= 0 or self.fit_max_tokens):
             return self._render_prompt(messages, tools, kwargs, room)
         return result
@@ -763,7 +774,13 @@ class Service:
     def _render_prompt(self, messages, tools, kwargs, max_new):
         force = kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if not k.startswith("_")}
-        if (force is not None and tools) or (max_new and 0 < max_new <= 2 and self.think_budget != 0):
+        names = tool_names(tools) if self.nemo else None
+        if self.nemo and force is not None:
+            if not names or (force and force not in names):
+                raise ValueError("tool_choice must select a declared tool")
+            # Keep the header stable through the follow-up with the result.
+            kwargs["skip_thinking"] = True
+        elif (force is not None and tools) or (max_new and 0 < max_new <= self.short_limit and self.think_budget != 0):
             kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
@@ -781,7 +798,9 @@ class Service:
             prompt += "</think>"
         prefill = ""
         if force is not None and tools:
-            if getattr(self.template, "dsv4", False):
+            if self.nemo:
+                prefill = "[TOOL_CALLS]" + (force + "[ARGS]" if force else "")
+            elif getattr(self.template, "dsv4", False):
                 v41 = getattr(self.template, "dsml41", False) or DSML41_CALLS in self.template.source
                 prefill = (DSML41_CALLS if v41 else DSML_CALLS) + "\n"
                 if force:
@@ -796,7 +815,8 @@ class Service:
         parts = [shielded.encode(piece) if piece else [] for piece in pieces]
         rows = [block_rows(*picture_size(data)) for data in pictures]
         size = sum(map(len, parts)) + sum(rows)
-        return parts, pictures, rows, size, kwargs.get("enable_thinking", True) is not False, prefill
+        thinking = kwargs.get("enable_thinking", True) is not False and not kwargs.get("skip_thinking")
+        return parts, pictures, rows, size, thinking, prefill
 
     def prepare(self, messages, tools, kwargs, max_new=None):
         """Return prompt IDs, thinking and output allowance. Keep image leases in the request."""
@@ -839,7 +859,8 @@ class Service:
         as prepare(), with nothing run: a picture counts the rows of its block, which its size decides
         (serve/vision.py block_rows), so the count is exact without the encoder.  (Abyss's web app asked for it at
         POST /api/tokens; Mantic routes no such endpoint.)"""
-        messages, tools, kw = openai_to_messages(req, dsv4=getattr(self.template, "dsv4", False))
+        messages, tools, kw = openai_to_messages(req, dsv4=getattr(self.template, "dsv4", False),
+                                                nemo=self.nemo)
         limit = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
         _, pictures, _, size, _, _ = self._prompt(messages, tools, kw, limit)
         return {"tokens": size, "images": len(pictures), "approximate": False, "max_context": self.engine.max_context}
@@ -951,8 +972,11 @@ class Service:
             self._penalty_noted = True
             print("[mantic] a request set a repetition, frequency or presence penalty: this engine applies none, so "
                   "its answer is sampled without them (said once)", flush=True)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True,
-                              think_token=self.think_end_id is not None)
+        # Collectors receive only validated calls. SSE clients can consume
+        # argument fragments while the model is still generating them.
+        parser = (NemoParser(tools, stream_tools=bool((sampling or {}).get("stream"))) if self.nemo else
+                  OutputParser(thinking=thinking, tools=tools, stream_tools=True,
+                               think_token=self.think_end_id is not None))
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
@@ -1061,7 +1085,8 @@ class Service:
                         break
                     raw_ids.append(t)
                     text, stopped = detok.push(t), False
-                    stops = self.stop_texts + (client_stops if parser.state != "reasoning" else [])
+                    in_answer = parser.state == "content" if self.nemo else parser.state != "reasoning"
+                    stops = self.stop_texts + (client_stops if in_answer else [])
                     if is_think_end and parser.state == "reasoning":   # the real end: past the stop scan,
                         text, held, stops = held + text, "", []         # with what it held back
                     if stops:
@@ -1075,7 +1100,7 @@ class Service:
                             k = max((j for s in stops for j in range(1, len(s))
                                      if held.endswith(s[:j])), default=0)
                             text, held = held[:len(held) - k], held[len(held) - k:]
-                    evs = parser.feed(text, think_end=is_think_end)
+                    evs = parser.feed(text, think_end=is_think_end, **({"token": t} if self.nemo else {}))
                     self._note(n, evs, flight)
                     last_print = self._progress(last_print, flight=flight)
                     for ev in evs:
@@ -1120,6 +1145,8 @@ class Service:
                             getattr(self.engine, "last", None)
                             if getattr(self.engine, "last", None) is not engine_last0 else None)
                         last = dict(own or {})
+                        if self.nemo and finish == "length" and last.get("finish") == "stop":
+                            finish = "stop"
                         # A successful zero-output request has no first-token boundary. Only its
                         # own DONE can confirm completion; cancelled/failed prefills stay partial.
                         if (first_token_at is None and last.get("finish") in {"stop", "length"}
@@ -1142,6 +1169,8 @@ class Service:
                             if last.get("prompt_ms") and len(ids) > (last.get("reused") or 0) else None,
                             "prompt_tokens": len(ids), "reused": last.get("reused"), "output_tokens": n,
                             "prompt_cache": last.get("cache"),
+                            **{k: last[k] for k in ("joint_rounds", "peak_batch", "kv_bytes", "host_bytes",
+                                                   "hot_ranks") if k in last},
                             "engine_generated": last.get("generated"),
                             "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                             "decode_tok_s": round((last["generated"] - 1) / (last["decode_ms"] / 1000), 1)
@@ -1223,6 +1252,8 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **{k: round(last[k], 2) for k in ("draft_ms", "verify_ms", "spec_rounds", "joint_rounds",
+                                             "peak_batch", "kv_bytes", "host_bytes", "hot_ranks") if k in last},
             # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
@@ -1303,6 +1334,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             elif ev.kind == "tool_args":
                 yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
+                del streamed[ev.call.id]
                 continue
             elif ev.kind == "tool_call":
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
@@ -1312,7 +1344,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         else:
             if held:
                 yield chunk({"content": json_from_text("".join(held))})
-            finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
+            finish = "tool_calls" if calls and not streamed and x["finish"] == "stop" else \
+                {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
@@ -1377,13 +1410,14 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
+                streamed.remove(ev.call.id)
+                used_tool = True
                 continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
             if ev.kind == "tool_start":
                 streamed.add(ev.call.id)
-                used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
                     yield close()
@@ -1409,7 +1443,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         else:
             if open_kind is not None:
                 yield close()
-            stop = "tool_use" if used_tool and x["finish"] == "stop" else \
+            stop = "tool_use" if used_tool and not streamed and x["finish"] == "stop" else \
                 "stop_sequence" if x.get("stop_sequence") else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
             # the final counts, Anthropic's way: input_tokens leaves out what the conversation cache already held,
@@ -1874,6 +1908,10 @@ def make_handler(svc: Service):
 
         def _diagnostic_request(self, req):
             req = {k: v for k, v in req.items() if k not in ("_mantic_timings", "_mantic_request_id")}
+            if svc.nemo:
+                for key in ("top_k", "seed"):
+                    if req.get(key) is not None:
+                        req[key] = nemo_sampler_integer(key, req[key])
             if self.headers.get("X-Abyss-Timings") != "1":
                 return req
             request_id = self.headers.get("X-Abyss-Request-ID", "")
@@ -1884,7 +1922,8 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = self._diagnostic_request(svc.with_shared(req, "openai"))
             req["_api"] = "openai"   # the Monitor's request table
-            messages, tools, kw = openai_to_messages(req, dsv4=getattr(svc.template, "dsv4", False))
+            messages, tools, kw = openai_to_messages(req, dsv4=getattr(svc.template, "dsv4", False),
+                                                    nemo=svc.nemo)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
             req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
@@ -1922,7 +1961,8 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             req = self._diagnostic_request(svc.with_shared(req, "anthropic"))
             req["_api"] = "anthropic"
-            messages, tools, kw = anthropic_to_messages(req, dsv4=getattr(svc.template, "dsv4", False))
+            messages, tools, kw = anthropic_to_messages(req, dsv4=getattr(svc.template, "dsv4", False),
+                                                       nemo=svc.nemo)
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
             req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
@@ -2080,7 +2120,14 @@ SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max
                "uncensor")
 
 
-def clean_shared_defaults(d) -> dict:
+def nemo_sampler_integer(key, value):
+    maximum = 262144 if key == "top_k" else (1 << 64) - 1
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError(f"{key} must be an integer between 0 and {maximum}")
+    return value
+
+
+def clean_shared_defaults(d, *, nemo=False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -2104,6 +2151,8 @@ def clean_shared_defaults(d) -> dict:
         elif key == "min_p":                            # the Chat's Min-p (the Creative preset's 0.05)
             if not number or not 0 <= value < 1:
                 raise ValueError("min_p: 0 <= min_p < 1")
+        elif nemo and key in ("top_k", "seed"):
+            value = nemo_sampler_integer(key, value)
         elif key == "top_k":
             if not number or value != int(value) or not 0 <= value <= 64:
                 raise ValueError("top_k: an integer 0..64 (0: no top-k, the whole vocabulary)")
@@ -2160,6 +2209,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or not 0 <= value <= 1:
                 raise SystemExit(f"[mantic] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
+        elif cfg.get("checkpoint") == "nemochonk" and key in ("top_k", "seed"):
+            try:
+                out[key] = nemo_sampler_integer(key, value)
+            except ValueError as exc:
+                raise SystemExit(f"[mantic] config sampling.{exc}") from exc
         elif key == "top_k":
             if not number or value != int(value) or not 0 <= value <= 64:
                 raise SystemExit(f"[mantic] config sampling.top_k={value!r}: the sampled path takes 0 (no top-k: the "
@@ -2267,7 +2321,7 @@ def main() -> int:
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
     if any(cfg.get(k) for k in ("vision", "mcp_servers", "mcpServers", "layer_split")):
-        ap.error("Mantic supports DS4.1 only: MCP execution and layer splitting are disabled, and pictures are read "
+        ap.error("MCP execution and layer splitting are disabled, and pictures are read "
                  "with mmproj_file (not a vision entry)")
     apply_server_env(cfg)
     if a.gpu is not None:
@@ -2299,9 +2353,12 @@ def main() -> int:
             a.tokenizer = cfg["tokenizer"]
         tok = ByteTokenizer()
         tpath = Path(a.tokenizer)
-        if a.engine == "mantic" and not (tpath / "vocab.json").exists():
+        nemo = cfg.get("checkpoint") == "nemochonk"
+        if nemo:
+            tok = Tekken(tpath / "tekken.json")
+        elif a.engine == "mantic" and not (tpath / "vocab.json").exists():
             ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-        if (tpath / "vocab.json").exists():
+        elif (tpath / "vocab.json").exists():
             import mantic_tokenizer as ST
             tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
         if a.engine == "mantic":
@@ -2318,14 +2375,16 @@ def main() -> int:
         else:
             # (as many requests at once as the real engine keeps sessions)
             engine, sampling_defaults = MockEngine(tok, a.script or [
-                "Thinking about it.</think>\n\nHello from the mock engine."], parallel=4), {}
+                "Thinking about it.</think>\n\nHello from the mock engine."],
+                parallel=cfg.get("nemochonk_sessions", 4) if nemo else 4), {}
         # the model's own chat template (exported with its tokenizer), else the original model's
         tpl = tpath / "chat_template.jinja"
         bos_id = (getattr(tok, "special_ids", None) or {}).get("tokenizer.ggml.bos_token_id")
         bos = tok.tokens[bos_id] if isinstance(bos_id, int) and 0 <= bos_id < len(tok.tokens) else ""
         # a V4.1 pack (iq_pack.py writes engram.txt for deepseek41 only), relative to the engine's working directory
         dsml41 = (Path(cfg.get("cwd") or ".") / engine_model_path(cfg.get("args") or []) / "engram.txt").exists()
-        template = ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja", bos_token=bos, dsml41=dsml41)
+        template = (NemoTemplate(tpl) if nemo else
+                    ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja", bos_token=bos, dsml41=dsml41))
         svc = Service(engine, tok, template,
                       model_name=cfg.get("model_name", "ds41"),
                       sampling_defaults=sampling_defaults,
@@ -2376,7 +2435,12 @@ def main() -> int:
                 pass
             threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),
                              daemon=True).start()
-        name, quant = model_label(svc.model_dir)
+        if nemo:
+            svc.model_dir = tpath
+            svc.trained_context = 1048576
+            name, quant = "NemoChonk Nano 95B-A7B", "MXFP4_MOE + DFlash2"
+        else:
+            name, quant = model_label(svc.model_dir)
         # the quant: the GGUF name's, else the installer's pick (its model list's name: "Maya-S-v2-IQ2_XXS", "EXL3-3.05bpw")
         svc.label = {"display_name": name or (cfg.get("installer") or {}).get("quant") or None,
                      "quant": quant or (cfg.get("installer") or {}).get("quant") or None,
@@ -2389,7 +2453,8 @@ def main() -> int:
         print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
               f"context {engine.max_context} tokens"
               f"{', API key required' if svc.api_key else ''})", flush=True)
-        print(f"       CLI: ./mantic chat --port {a.port}", flush=True)
+        selector = f" --model {cfg['model']}" if nemo and cfg.get("model") else ""
+        print(f"       CLI: ./mantic chat{selector} --port {a.port}", flush=True)
         if a.host not in ("127.0.0.1", "localhost", "::1"):
             # issue #26: reachable from other devices - say at which address, and what can still block it
             ips = lan_addresses()

@@ -1,6 +1,7 @@
 [
   "logpos_writer_test",
   "gguf_reader_test",
+  "nemochonk_host_test",
   "ds41_prefill_layout_test",
   "ds41_engram_compact_test",
   "ds41_engram_staging_test",

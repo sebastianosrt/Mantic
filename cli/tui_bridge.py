@@ -24,6 +24,7 @@ TAIL = 40                                               # the output lines a sum
 # of 13.4 GB, 11 s)", then "glm fast: CUDA0 tiers warm: 1152 experts (13.4 GB) in 29 s"
 WARMING = re.compile(r"glm fast: (\S+?)(\d+) warming the expert tiers \d+% \(([\d.]+) of ([\d.]+) GB")
 WARMED = re.compile(r"glm fast: (\S+?)(\d+) tiers warm: \d+ experts \(([\d.]+) GB\)")
+NEMO_LOAD = re.compile(r"\[nemo\] loaded (\d+)/(\d+) blocks")
 
 
 def describe(cmd: list) -> str:
@@ -55,6 +56,7 @@ class LoadWatch:
     def reset(self) -> None:
         """A start (or a reload) begins: nothing warm yet."""
         self.parts, self.t0 = {}, time.monotonic()      # the part's number -> [GB warm, GB in all]
+        self.blocks = None
 
     def read(self) -> None:
         """The log's new lines (on the screen's thread, once a second: a few KB)."""
@@ -71,6 +73,8 @@ class LoadWatch:
                 self.parts[int(m.group(2))] = [float(m.group(3)), float(m.group(4))]
             elif m := WARMED.search(line):
                 self.parts[int(m.group(2))] = [float(m.group(3))] * 2
+            elif m := NEMO_LOAD.search(line):
+                self.blocks = int(m.group(1)), int(m.group(2))
 
     def total(self) -> tuple:
         """(the GB the start warms in all, whether it is known)."""
@@ -84,6 +88,8 @@ class LoadWatch:
         """The share of the start done (None: no engine log to tell)."""
         if not self.path:
             return None
+        if self.blocks:
+            return self.blocks[0] / self.blocks[1]
         if not self.parts:
             return 0.0
         return min(1.0, sum(done for done, _ in self.parts.values()) / max(self.total()[0], 1e-9))

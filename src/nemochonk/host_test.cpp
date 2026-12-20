@@ -1,0 +1,199 @@
+#include "experts.hpp"
+#include "scheduler.hpp"
+#include "strata/nc_sampling.hpp"
+#include <bit>
+#include <cassert>
+
+namespace {
+void check_clamp_edges() {
+    using namespace mantic::nemo;
+    std::vector<unsigned> edges(clamp_bins);
+    build_clamp_edges(edges.data());
+    auto activation=[](unsigned input) {
+        float y=16*std::tanh(std::bit_cast<float>(input)/16);
+        auto u=std::bit_cast<unsigned>(y);
+        unsigned fraction=u&0xffff, hi=u>>16;
+        return hi+unsigned(fraction>32768 || (fraction==32768 && (hi&1)));
+    };
+    for (unsigned i=0;i<edges.size();++i) {
+        assert(edges[i]>0 && (!i || edges[i]>edges[i-1]));
+        assert(activation(edges[i]-1)==i);
+        assert(activation(edges[i])==i+1);
+    }
+}
+
+void check_prompt_cache() {
+    using namespace mantic::nemo;
+    std::vector<int> ids(96,1025);
+    ids[93]=4;
+    ids[94]=34;
+    ids[95]=35;
+    auto turn=prompt_block(ids,512);
+    assert(turn.rows==94 && turn.sealed);
+    assert(reusable_prefix(ids,turn.rows,ids)==96);
+    auto follow=ids;
+    follow[94]=1026;
+    assert(reusable_prefix(ids,turn.rows,follow)==94);
+    follow[21]=1027;
+    assert(reusable_prefix(ids,turn.rows,follow)==0);
+    ids[93]=8;
+    assert(prompt_block(ids,512).rows==94);
+    ids.resize(19);
+    ids[16]=4;
+    auto short_turn=prompt_block(ids,512);
+    assert(short_turn.rows==19 && !short_turn.sealed);
+    ids.resize(527,1025);
+    assert(prompt_block(ids,512).sealed && prompt_block(ids,512).rows==512);
+    assert(reusable_prefix(ids,512,std::span(ids).first(512))==0);
+    assert(reusable_prefix(ids,512,std::span(ids).first(526))==512);
+    assert(reusable_prefix(ids,512,std::span(ids).first(511))==0);
+}
+
+void check_grouping() {
+    using namespace mantic::nemo;
+    Group jobs[10]{}, sorted[10]{};
+    int widths[]={8,1,3,7,5,4,6,2,1,8};
+    for (int i=0;i<10;++i) {
+        jobs[i].count=widths[i];
+        jobs[i].single=widths[i]==1;
+        jobs[i].output=8*i;
+        for (int j=0;j<widths[i];++j) jobs[i].slots[j]=i+10*j;
+    }
+    auto counts=group_by_width(jobs,10,sorted);
+    int index=0;
+    for (int width=1;width<=8;++width) {
+        assert(counts[width]==1+(width==1 || width==8));
+        for (int i=0;i<10;++i) if (widths[i]==width) {
+            const auto& job=sorted[index++];
+            assert(job.count==width && job.output==8*i && job.single==(width==1));
+            for (int j=0;j<width;++j) assert(job.slots[j]==i+10*j);
+        }
+    }
+    assert(index==10);
+    assert(group_by_width(nullptr,0,nullptr)==Widths{});
+}
+
+void check_demand() {
+    using namespace mantic::nemo;
+    Demand demand;
+    Demand::Counts slots, loads{};
+    slots.fill(-1);
+    slots[1]=0;
+    slots[3]=1;
+    loads[1]=3;
+    loads[3]=1;
+    loads[5]=12;
+    assert(demand.observe(loads,slots).incoming==-1);
+    loads[5]=0;
+    loads[7]=3;
+    assert(demand.observe(loads,slots).incoming==-1);
+    loads[9]=loads[7];
+    auto change=demand.observe(loads,slots);
+    assert(change.incoming==7 && change.outgoing==3);
+    loads[3]=2;
+    assert(demand.observe(loads,slots).incoming==-1);
+    slots.fill(-1);
+    assert(demand.observe(loads,slots).incoming==-1);
+    slots.fill(0);
+    assert(demand.observe(loads,slots).incoming==-1);
+}
+
+void check_scheduler() {
+    using namespace mantic::nemo;
+    Controller a,b,c,d;
+    Controller* models[]={&a,&b,&c,&d};
+    int limits[]={7,7,7,7};
+    for (int n=2;n<=4;++n) for (int budget=8;budget<=16;++budget) {
+        auto plan=depths(models,limits,n,budget);
+        int rows=n;
+        for (int i=0;i<n;++i) {
+            assert(plan[i]>=1 && plan[i]<=limits[i]);
+            rows+=plan[i];
+            assert(std::abs(plan[i]-plan[0])<=1);
+        }
+        assert(rows<=budget);
+    }
+    // Starving one history of proposals must never turn drafting off.
+    for (int i=0;i<32;++i) a.observe(0,true);
+    b.observe(5,false);
+    limits[2]=1;
+    auto plan=depths(models,limits,4,12);
+    assert(plan[0]==1 && plan[1]>1 && plan[2]==1);
+    Cadence schedule;
+    assert(schedule.budget(2,131072,false)==8);
+    assert(schedule.budget(2,262140,false)==12);
+    assert(schedule.budget(3,65536,false)==8);
+    assert(schedule.budget(4,131072,false)==12);
+    schedule.decode_ms[3]=90;
+    assert(schedule.budget(3,261120,true)==6);
+    assert(schedule.budget(3,261120,false)==12);
+    auto short_plan=depths(models,limits,3,6);
+    assert(short_plan[0]==1 && short_plan[1]==1 && short_plan[2]==1);
+    assert(!schedule.yield(0,3,512,200,65));
+    for (int i=0;i<32;++i) schedule.observe(3,64,5);
+    assert(schedule.yield(2,3,512,35,65));
+    assert(!schedule.yield(2,3,64,35,65));
+    schedule.observe(4,384,12);
+    assert(schedule.estimate(4,512)==16);
+    assert(!schedule.yield(2,4,384,33,65));
+    assert(schedule.yield(2,4,384,34,65));
+    assert(schedule.yield(2,4,384,10,20));
+    schedule.observe(3,512,49);
+    assert(schedule.yield(2,3,512,49,65));
+    schedule.decode_ms[2]=100;
+    assert(schedule.yield(2,3,64,35,65));
+    assert(schedule.bucket(1)==0 && schedule.bucket(1024)==10);
+}
+
+void check_repack() {
+    using namespace mantic::nemo;
+    constexpr size_t blocks = matrix_bytes / 17;
+    std::vector<uint8_t> original(matrix_bytes), packed(matrix_bytes);
+    std::mt19937 rng(44);
+    for (auto& byte : original) byte = uint8_t(rng());
+    pack_ordered(original.data(), packed.data());
+    for (size_t block = 0; block < blocks; ++block) {
+        const auto* src = original.data() + block * 17;
+        assert(packed[blocks * 16 + block] == src[0]);
+        // Decode the four values consumed by each lane in the GPU loop.
+        // GGUF keeps columns 0..15 in the low nibbles and 16..31 in the high.
+        for (size_t lane = 0; lane < 8; ++lane) {
+            size_t offset = (block / 8 * 8 + lane) * 16 + (block % 8) * 2;
+            assert(packed[offset] == src[1 + lane]);
+            assert(packed[offset + 1] == src[9 + lane]);
+        }
+    }
+}
+
+void check_sampling() {
+    using namespace strata::nemochonk;
+    std::vector<float> logits(262144, -100.f);
+    logits[65536] = logits[262143] = 4;
+    logits[0] = 3;
+    NcSamplingDist dist;
+    nc_sampling_dist(logits.data(), logits.size(), {1, 1, .01f, 0}, dist);
+    assert(dist.ids == std::vector<int>({65536, 262143, 0}));
+    const double peak = 1.0 / (2 + std::exp(-1.0));
+    assert(std::abs(dist.total - 1) < 1e-12);
+    assert(std::abs(dist.w[0] - peak) < 1e-12 && dist.w[1] == dist.w[0]);
+    assert(std::abs(dist.w[2] - peak * std::exp(-1.0)) < 1e-12);
+    nc_sampling_dist(logits.data(), logits.size(), {1, .75f, 0, 3}, dist);
+    assert(dist.ids == std::vector<int>({65536, 262143}));
+    assert(std::abs(dist.total - 2 * peak) < 1e-12);
+    nc_sampling_dist(logits.data(), logits.size(), {1, 1, 0, 1}, dist);
+    assert(dist.ids == std::vector<int>({65536}));
+    std::mt19937_64 rng(77), untouched = rng;
+    assert(nc_sample_logits(logits.data(), logits.size(), {0, 1, 0, 0}, rng) == 65536);
+    assert(rng == untouched);
+}
+}
+
+int main() {
+    check_clamp_edges();
+    check_prompt_cache();
+    check_scheduler();
+    check_grouping();
+    check_demand();
+    check_repack();
+    check_sampling();
+}

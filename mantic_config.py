@@ -11,7 +11,7 @@ import warnings
 
 import yaml
 
-from tools import flash1214
+from tools import flash1214, nemochonk
 from tools.flash1214 import DRAFT_1214, PREFIX_1214, PROJECTOR_1214
 
 ROOT = Path(__file__).resolve().parent
@@ -168,6 +168,8 @@ def builtin_shards(model):
 def model_files(cfg):
     """Weight shards and Engram files in pack manifest order."""
     folder = Path(cfg["model_dir"])
+    if cfg.get("checkpoint") == "nemochonk":
+        return [folder / nemochonk.GGUF], []
     chosen = None
     if cfg.get("engram", OWN_ENGRAM) != OWN_ENGRAM:   # another table than the checkpoint's own: an `engrams:` entry
         where = cfg["engrams"][cfg["engram"]]
@@ -274,6 +276,10 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
                           ("overlay_file", "models/overlay/attention.gguf")):
         cfg[name] = resolve(cfg.get(name, default))
     added = added_models(cfg, resolve)
+    local = Path(cfg["model_dir"]).parent / (nemochonk.TARGET + "-GGUF")
+    if (local / nemochonk.GGUF).is_file() and str(local) not in added.values():
+        added.setdefault("nemochonk", str(local))
+        cfg["models"] = added
     if model is None:
         model = "base" if ablate else cfg.get("default_model", "base")
     if not isinstance(model, str):
@@ -295,7 +301,8 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
         cfg["model_dir"] = cfg[MODELS[model]["key"]] if model in MODELS else added[model]
     cfg["model"] = model
     folder = Path(cfg["model_dir"])
-    cfg["layout_1214"] = flash1214.identify(folder, model) if model in added else None
+    nemo = model in added and (folder / nemochonk.GGUF).is_file()
+    cfg["layout_1214"] = flash1214.identify(folder, model) if model in added and not nemo else None
     cfg["checkpoint"] = "1214" if cfg["layout_1214"] else "1017"
     if cfg["layout_1214"]:
         layout = flash1214.LAYOUTS.get(cfg["layout_1214"], flash1214.ATOMIC)
@@ -304,7 +311,7 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
         projector = flash1214.projector_path(folder, layout, raw)
         if projector:
             cfg["mmproj_file"] = str(projector)
-    elif "mmproj_file" not in raw:
+    elif not nemo and "mmproj_file" not in raw:
         for directory in (folder, Path(cfg.get("base_model_dir", folder))):
             projector = directory / "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf"
             if projector.is_file():
@@ -314,7 +321,7 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
     engrams = added_engrams(cfg, resolve)
     if "engrams" in cfg:
         cfg["engrams"] = engrams
-    preferred = OWN_ENGRAM if cfg["checkpoint"] == "1214" else cfg.get("engram", OWN_ENGRAM)
+    preferred = OWN_ENGRAM if nemo or cfg["checkpoint"] == "1214" else cfg.get("engram", OWN_ENGRAM)
     chosen = engram if engram is not None else preferred
     if chosen != OWN_ENGRAM and chosen not in engrams:
         raise ValueError(f"unknown Engram {chosen!r}: {OWN_ENGRAM} is the checkpoint's own; mantic.yaml's `engrams:` "
@@ -359,6 +366,10 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
                cwd=str(ROOT), gpu=[0])
     if type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535:
         raise ValueError("port must be an integer between 1 and 65535")
+    if nemo:
+        if chosen != OWN_ENGRAM:
+            raise ValueError("NemoChonk has no Engram table")
+        return nemochonk.configure(cfg, ROOT, resolve)
     if cfg["model_name"] != "ds41":
         raise ValueError("the supported served model name is ds41")
     pack = pack_dir(cfg)
@@ -489,6 +500,8 @@ def pinned_pack(cfg):
 
 
 def validate_assets(cfg, *, binary=True):
+    if cfg.get("checkpoint") == "nemochonk":
+        return nemochonk.assets(cfg, binary=binary)
     shards, engrams = model_files(cfg)
     required = [*shards, *engrams]
     count = len(required)   # the pack's sources: the shards, then the file or files with the Engram tables

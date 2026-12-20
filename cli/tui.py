@@ -121,10 +121,13 @@ def service_info(cfg: dict) -> dict:
     engram = cfg.get("engram")
     try:
         shards, tables = model_files(cfg)
-        quant = setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"])
+        quant = (mantic_config.nemochonk.LABEL if cfg.get("checkpoint") == "nemochonk" else
+                 setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"]))
         engram = setup_model.engram_label(tables) or engram
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if cfg.get("checkpoint") == "nemochonk":
+        engram = None
     return {"model": cfg.get("model", "base"), "quant": quant, "engram": engram, "context": cfg.get("max_context"),
             "api": base + "/v1", "metrics": base + "/metrics", "key": (cfg.get("api_key") or "").split(",")[0],
             "log": cfg.get("log"), "gpus": [0], "vram": {0: 24}}
@@ -153,7 +156,8 @@ def model_rows(config) -> list:
                 row["blocked"] = "its folder is missing"
             else:
                 shards, _ = model_files(cfg)
-                row["quant"] = setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"])
+                row["quant"] = (mantic_config.nemochonk.LABEL if cfg.get("checkpoint") == "nemochonk" else
+                                setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"]))
                 row["bytes"] = sum(p.stat().st_size for p in shards if p.is_file())
                 row["steps"], row["blocked"] = setup_model.pending(cfg)
         except (OSError, ValueError) as e:
@@ -174,6 +178,9 @@ def engram_rows(config, model: str) -> list:
                "default": name == preferred}
         try:
             cfg = load(config, model=model, engram=name)
+            if cfg["checkpoint"] == "nemochonk":
+                row["steps"], row["blocked"] = setup_model.pending(cfg)
+                return [dict(row, default=True)]
             own_only = cfg["checkpoint"] == "1214"
             if own_only:
                 row["default"] = True
@@ -288,7 +295,7 @@ def add_model(ui, config):
             return "lowercase letters, digits, '.', '_' and '-' (at most 40), and not a built-in model's name"
         return f"{value} is a model already" if value in known else None
     folder = ui.text("Add a model folder",
-                     "Choose a DeepSeek V4.1 Flash shard folder or its parent if it has one quantization. "
+                     "Choose a NemoChonk MXFP4_MOE folder or a DeepSeek V4.1 Flash shard folder. "
                      "1214 needs all shards and its own companions. A 1017 model can use the installed Engram table.",
                      str(Path(base["model_dir"]).parent) + "/", folder_problem, folders=True)
     if folder is None:
@@ -301,7 +308,7 @@ def add_model(ui, config):
         return None
     setup_model.register_model(config, name, found["folder"])
     tables = ", ".join(str(p) for p in found["engrams"])
-    ui.ok(f"{name} added to {Path(config).name} ({size}). Engram files are {tables}")
+    ui.ok(f"{name} added to {Path(config).name} ({size})" + (f". Engram files are {tables}" if tables else ""))
     return name
 
 
@@ -365,7 +372,8 @@ def pick_model(ui, config, default=None):
         preferred = default or setup_model.configured(config).get("default_model", "base")
         at = next((i for i, row in enumerate(rows) if row["name"] == preferred), 0)
         pick = ui.choose("Which model?", ["Press d to download or Enter to start a local model. "
-                                          "First use includes packing and prefill calibration."], options, at, keys=keys)
+                                          "DeepSeek models need packing and prefill calibration on first use."],
+                         options, at, keys=keys)
         if pick == keys["q"]:
             raise Quit
         if pick == keys["a"]:

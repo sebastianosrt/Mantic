@@ -5,7 +5,7 @@ from mantic_config import load
 
 
 def main():
-    p = argparse.ArgumentParser(prog="mantic", description="DS4.1 on RTX 3090 and Strix Halo")
+    p = argparse.ArgumentParser(prog="mantic", description="DS4.1 and NemoChonk on RTX 3090 and Strix Halo")
     p.add_argument("--config")
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("serve", "check"):
@@ -19,8 +19,8 @@ def main():
         which.add_argument("--coder", dest="model", action="store_const", const="coder",
                            help="serve the Coder build (coder_dir): 192 of 384 experts a layer, kept for code")
         which.add_argument("--model", dest="model", metavar="NAME",
-                           help="serve a model of mantic.yaml's `models:` (a name: the folder with its shards; "
-                                "./mantic.sh adds one), or base, small, coder")
+                           help="serve base, small, coder, a detected nemochonk installation "
+                                "or a model added with ./mantic.sh")
         q.add_argument("--engram", metavar="NAME",
                        help="read these Engram tables: iq4_nl (the checkpoint's own) or one of mantic.yaml's "
                             "`engrams:` (default: the file's `engram:`, else iq4_nl)")
@@ -32,6 +32,7 @@ def main():
                                 "(GET /health says how far it is)")
     q = sub.add_parser("chat")
     q.add_argument("--port", type=int)
+    q.add_argument("--model")
     q.add_argument("-p", "--prompt")
     a = p.parse_args()
     try:

@@ -18,7 +18,9 @@ free RAM and GPU memory before loading. The launcher acquires the shared
 `/tmp/abyss-ds41-gpu.lock` itself. For a standalone GPU test that does not
 acquire the lock, use `flock` on that file. Keep the service idle between tests.
 
-Install only with Mantic stopped. Verify the selected bundle checksums, prepare the
+Install only with Mantic stopped. For NemoChonk, follow the
+[DFlash2 checks](NEMOCHONK.md#reproduce-the-checks) with the direct GGUF loader.
+For DeepSeek, verify the selected bundle checksums, prepare the
 pack and run `./mantic check`. Start `./mantic serve` in the foreground. In a
 second terminal check `/health` for the expected version, model, context and
 `ok` status. Request a short completion, check the text and token counts,

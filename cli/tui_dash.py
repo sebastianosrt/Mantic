@@ -185,7 +185,8 @@ def speed(m: dict, width: int):
     if isinstance(cal, dict) or live.get("capacity"):
         said = "–" if not isinstance(cal, dict) else f"{fmt(cal.get('pairs'))} type pairs" if cal.get("accepted") \
             else "not used"
-        grid.add_row(label("Calibration", said),
+        grid.add_row(label("Peak batch", (last or {}).get("peak_batch"))
+                     if eng.get("family") == "nemochonk" else label("Calibration", said),
                      label("Answering", f"{flights} of {live['capacity']}") if live.get("capacity") else Text(""))
     return Group(*lines, grid)
 
@@ -374,6 +375,10 @@ def loading(w: LoadWatch, width: int):
         k = now[-1] if now else max(parts) + 1
         what = f"warming the experts on {gpu(k)}" + (f" (part {k + 1} of {n})" if n > 1 else "")
     left = f" · about {clock(took * (1 - frac) / frac)} left" if frac and 0.03 < frac < 1 and took > 10 else ""
+    if w.blocks:
+        done, total = w.blocks
+        return Group(Text(f"NemoChonk Nano · {done} of {total} blocks loaded", f"bold {INK}"),
+                     bar(frac, width), Text(f"{clock(took)} so far{left}", MUTED))
     warm, (total, known) = sum(done for done, _ in parts.values()), w.total()
     of = f"{fmt(total, 1)}" if known else f"about {fmt(total)}"
     side = [Text(f"{fmt(warm, 1)} of {of} GB of experts warm" if total else "Starting the engine",

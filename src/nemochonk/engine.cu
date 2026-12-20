@@ -1,0 +1,1223 @@
+// Mantic's continuous batching NemoChonk backend. Model geometry is fixed to
+// the local 95B-A7B MXFP4_MOE conversion, with 40 blocks and no NextN.
+#include "engine.hpp"
+#include "runtime.cuh"
+#include "index.cuh"
+#include "expert_kernel.cuh"
+#include "strata/nc_elastic.hpp"
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include "program/session_choice.hpp"
+
+namespace mantic::nemo {
+namespace {
+constexpr int conv_dim=16896, state_dim=24*128*64, sparse=2048;
+constexpr size_t layer_bytes=E*expert_bytes;
+constexpr int tile=128;
+using Clock=std::chrono::steady_clock;
+double elapsed(Clock::time_point t) {
+    return std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+}
+struct Connection {
+    float *read, *write, *mix;
+    BF* norm;
+};
+struct Block {
+    Connection attn{}, ffn{};
+    BF *input{}, *output{}, *up{}, *down{};
+    BF *conv{}, *gated{}, *cstate{}, *chist{};
+    float *decay{}, *bias{}, *state{}, *history{};
+    BF *qi{}, *qn{}, *qb{}, *kn{}, *kb{};
+    NcVmmRange kv[max_sessions][3];
+    struct Spill {
+        BF *host=nullptr,*device=nullptr;
+        size_t bytes=0;
+    } spill[max_sessions][2];
+    BF* cache(int slot,int i) {
+        return i<2 && spill[slot][i].device ? spill[slot][i].device : reinterpret_cast<BF*>(kv[slot][i].base());
+    }
+    float *shortcut{}, *router_bias{};
+    BF *pre{}, *gate{}, *latent_down{}, *latent_up{}, *routed_norm{};
+    uint8_t* host{};
+    const uint8_t* mapped{};
+    int moe=-1;
+    std::array<int,E> slot{}, order{};
+    Demand demand;
+    cudaGraphExec_t graphs[2*(W+1)]{};
+    ~Block() {
+        for (auto g:graphs) if (g) cudaGraphExecDestroy(g);
+        if (host) munmap(host,layer_bytes);
+    }
+};
+struct Backup {
+    void *live;
+    size_t bytes;
+};
+struct Session {
+    int id=0, mapped=0, pos=0, layer=0, chunk=0;
+    uint64_t used=0;
+    Job* job=nullptr;
+    std::vector<int> checkpoint;
+    int sealed=0;
+    std::vector<Backup> backup;
+    size_t bytes=0, recurrent_bytes=0;
+    uint8_t *saved=nullptr,*stable=nullptr;
+    bool host=false;
+    NcRollbackDesc* rollback=nullptr;
+    // Only the residual and the five taps live across a prefill yield.
+    BF* features=nullptr;
+    float* wide=nullptr;
+    Stats stats;
+    bool decoding=false, thinking=false, sampling=false;
+    int pending=0, thought=0;
+    size_t compared=0;
+    Clock::time_point start, first;
+    Controller controller;
+    std::mt19937_64 rng;
+    Request& req() { return job->request; }
+    bool more() {
+        return !job->cancel && stats.finish!="stop" && stats.generated<req().limit;
+    }
+    void snapshot(bool save,bool rewind,cudaStream_t stream) {
+        // Draft rings cover the unfinished block too. Only recurrence
+        // needs a separate copy at the start of that block.
+        size_t offset=0;
+        for (auto& a:backup) {
+            if (rewind && save && offset>=recurrent_bytes) break;
+            auto p=(rewind && offset<recurrent_bytes ? stable : saved)+offset;
+            check(cudaMemcpyAsync(save ? p : a.live,save ? a.live : p,a.bytes,cudaMemcpyDefault,stream));
+            offset+=a.bytes;
+        }
+    }
+};
+
+struct Routing {
+    float* latent;
+    int* ids;
+    float* weight;
+};
+__global__ void sum_routes(const float* local, const float* remote, const int* mask,
+                           const float* weight, float* out) {
+    int t=blockIdx.y, d=blockIdx.x*256+threadIdx.x;
+    float sum=0;
+    #pragma unroll
+    for (int j=0; j<K; ++j) {
+        int entry=mask[t*K+j];
+        int route=(entry&0xffff)>>1;
+        int offset=entry>>16;
+        auto src=(entry&1) ? local : remote;
+        sum+=__fmul_rn(weight[route],src[offset*L+d]);
+    }
+    out[t*L+d]=sum;
+}
+__global__ void gather_embeddings(const BF* table, const int* ids, BF* output) {
+    int t=blockIdx.y, j=blockIdx.x*128+threadIdx.x;
+    if (j<H/8) reinterpret_cast<uint4*>(output)[t*(H/8)+j]=
+        reinterpret_cast<const uint4*>(table)[ids[t]*(H/8)+j];
+}
+__global__ void short_paths(const Path* paths, int pos, int* indices) {
+    int t=blockIdx.y;
+    for (int j=threadIdx.x;j<pos+paths[t].size;j+=blockDim.x)
+        indices[t*sparse+j]=j<pos ? j : pos+paths[t].rows[j-pos];
+}
+__global__ void compact_rows(BF* rows, int width, Path path) {
+    // Paths are strictly increasing. A column can compact in place.
+    int d=blockIdx.x*256+threadIdx.x;
+    if (d>=width) return;
+    for (int j=0;j<path.size;++j) rows[j*width+d]=rows[path.rows[j]*width+d];
+}
+
+struct Model final : Engine {
+    Options opts;
+    Arena arena;
+    NcGgufDir gguf;
+    cudaStream_t s{};
+    cublasHandle_t blas{};
+    cudaEvent_t routed{}, promoted{};
+    cudaEvent_t marks[41]{};
+    uint8_t* promotion=nullptr;
+    bool learn=false;
+    uint64_t bulk_hits=0, bulk_routes=0, swaps=0;
+    Block blocks[40];
+    BF *emb{}, *head{}, *final_norm{};
+    float* readout{};
+    Draft draft{};
+    std::unique_ptr<Helper> helper;
+    void* lib{};
+    std::vector<uint8_t*> hot;
+    Session sessions[max_sessions];
+    Session* batch[max_sessions]{};
+    SequenceSpan spans[max_sessions]{}, *layout=nullptr;
+    BF* decode_features=nullptr;
+    float* decode_wide=nullptr;
+    size_t capacity=0, kv_bytes=0, host_bytes=0;
+    int target_slots=0, sequences=0, rotation=0;
+    uint64_t serial=0;
+    Cadence schedule;
+    BF *input, *normed, *mix, *fused, *proj, *conv_out, *recur, *gated, *ff, *shared, *extra, *features;
+    BF *idx_kn, *idx_in, *idx_q, *latent, *shortcut;
+    float *wide, *scores, *split, *ml, *router, *sum, *logits;
+    int *idx, *token_ids, *argmax;
+    float *max_val;
+    Proposal* proposal;
+    index::Scratch* search;
+    Routing host, device;
+    float *local, *remote, *cpu_out, *inter;
+    int *local_mask, *mask;
+    Group *jobs, *sorted, *resident;
+    std::vector<float> cpu_inter, logit_row;
+    std::vector<Group> cpu, hip;
+    std::vector<int> offsets;
+    std::vector<float> control[max_sessions];
+    int rows=0;
+    int owners[W]{};
+    bool verify=false;
+    std::string error;
+
+    explicit Model(const Options& o):opts(o) {}
+    ~Model() override {
+        cudaStreamSynchronize(s);
+        if (opts.benchmark)
+            fprintf(stderr,"[nemo] bulk CUDA routes %lu/%lu, promotions %lu (%lu bytes)\n",
+                    bulk_hits,bulk_routes,swaps,swaps*expert_bytes);
+        for (auto event:marks) if (event) cudaEventDestroy(event);
+        if (promoted) cudaEventDestroy(promoted);
+        helper.reset();
+        if (lib) dlclose(lib);
+        for (auto p:hot) cudaFree(p);
+        if (blas) cublasDestroy(blas);
+        if (routed) cudaEventDestroy(routed);
+        if (s) cudaStreamDestroy(s);
+    }
+
+    void tensor(const std::string& name, void* dest, size_t bytes, unsigned type) {
+        auto t=gguf.find(name);
+        require(t && t->gguf_type==type && t->nbytes==bytes,"missing or incompatible tensor "+name);
+        if (!gguf.read_tensor(name,dest,bytes,error)) throw std::runtime_error(error);
+    }
+    BF* matrix(const std::string& name, int n, int k, BF* dest=nullptr) {
+        auto t=gguf.find(name);
+        require(t && t->dims==std::vector<int64_t>({k,n}),"bad matrix shape "+name);
+        size_t size=size_t(n)*k;
+        std::vector<BF> tmp(size);
+        tensor(name,tmp.data(),size*2,30);
+        if (!dest) dest=arena.device<BF>(size);
+        check(cudaMemcpy(dest,tmp.data(),size*2,cudaMemcpyHostToDevice));
+        return dest;
+    }
+    BF* norm(const std::string& name,int n) {
+        std::vector<float> tmp(n);
+        tensor(name,tmp.data(),n*4,0);
+        std::vector<BF> b(tmp.begin(),tmp.end());
+        return arena.upload(b.data(),n);
+    }
+    float* floats(const std::string& name, int n) {
+        std::vector<float> tmp(n);
+        tensor(name,tmp.data(),n*4,0);
+        return arena.upload(tmp.data(),n);
+    }
+    Connection connection(const std::string& p, std::string kind) {
+        const auto key=p+"hc_"+kind;
+        float m[9];
+        tensor(key+"_mix.weight",m,sizeof(m),0);
+        float diag[]={m[0],m[4],m[8]};
+        return {floats(key+"_read.weight",3),floats(key+"_write.weight",3),arena.upload(diag,3),
+                norm(p+kind+"_norm.weight",H)};
+    }
+    void saveable(Session& c,void* ptr,size_t bytes) {
+        c.backup.push_back({ptr,bytes});
+        c.bytes+=bytes;
+    }
+    void load_block(int i,int& experts) {
+        auto& b=blocks[i];
+        std::string p="blk."+std::to_string(i)+".";
+        b.attn=connection(p,"attn");
+        bool gdp=gguf.has(p+"ssm_a.weight");
+        int off=0;
+        b.input=arena.device<BF>(H*(gdp ? 18528 : 4740));
+        auto add=[&](std::string name,int n) {
+            matrix(p+name+".weight",n,H,b.input+off);
+            off+=n*H;
+        };
+        add("attn_q",gdp ? 3072 : 4096);
+        add("attn_k",gdp ? 9216 : 256);
+        add("attn_v",gdp ? 4608 : 256);
+        b.output=matrix(p+"attn_output.weight",H,gdp ? 1536 : 4096);
+        if (gdp) {
+            add("attn_gate",1536);
+            add("ssm_alpha",24);
+            add("ssm_beta",72);
+            b.decay=floats(p+"ssm_a.weight",24);
+            b.bias=floats(p+"ssm_dt.bias",24);
+            b.gated=norm(p+"ssm_norm.weight",1536);
+            b.conv=norm(p+"ssm_conv1d.weight",4*conv_dim);
+            b.state=arena.device<float>(opts.parallel*state_dim);
+            b.history=arena.device<float>(W*state_dim);
+            b.cstate=arena.device<BF>(opts.parallel*3*conv_dim);
+            b.chist=arena.device<BF>(W*3*conv_dim);
+        } else {
+            add("indexer.attn_k",128);
+            add("indexer.proj",4);
+            b.qi=matrix(p+"indexer.attn_q_b.weight",512,H);
+            b.qn=norm(p+"indexer.q_norm.weight",H);
+            b.qb=norm(p+"indexer.q_norm.bias",H);
+            b.kn=norm(p+"indexer.k_norm.weight",128);
+            b.kb=norm(p+"indexer.k_norm.bias",128);
+            for (int slot=0;slot<opts.parallel;++slot) for (int j=0;j<3;++j)
+                require(b.kv[slot][j].reserve(0,size_t(opts.context)*(j==2 ? 256 : 512)),"CUDA VMM reservation failed");
+        }
+        if (!gguf.has(p+"ffn_norm.weight")) return;
+        b.ffn=connection(p,"ffn");
+        if (gguf.has(p+"ffn_up.weight")) {
+            b.up=matrix(p+"ffn_up.weight",12288,H);
+            b.down=matrix(p+"ffn_down.weight",H,12288);
+            return;
+        }
+        b.moe=experts++;
+        b.up=matrix(p+"ffn_up_shexp.weight",I,H);
+        b.down=matrix(p+"ffn_down_shexp.weight",H,I);
+        b.gate=matrix(p+"ffn_gate_inp.weight",E,H);
+        b.shortcut=floats(p+"hc_moe_read.weight",3);
+        b.router_bias=floats(p+"exp_probs_b.bias",E);
+        b.pre=norm(p+"ffn_pre_exp_norm.weight",H);
+        b.latent_down=matrix(p+"ffn_latent_down.weight",L,H);
+        b.routed_norm=norm(p+"ffn_routed_norm.weight",L);
+        b.latent_up=matrix(p+"ffn_latent_up.weight",H,L);
+        auto mem=mmap(nullptr,layer_bytes,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+        require(mem!=MAP_FAILED,"expert host allocation failed");
+        b.host=static_cast<uint8_t*>(mem);
+        madvise(mem,layer_bytes,MADV_HUGEPAGE);
+        // Keep GGUF low/high nibbles intact. Only separate exponent bytes.
+        std::vector<uint8_t> buf(8*matrix_bytes);
+        for (int side=0;side<2;++side) {
+            std::string name=p+(side ? "ffn_down_exps.weight" : "ffn_up_exps.weight");
+            auto t=gguf.find(name);
+            require(t && t->gguf_type==39 && t->dims==std::vector<int64_t>({side ? I:L,side ? L:I,E}),
+                    "invalid MXFP4 expert layout "+name);
+            for (int e=0;e<E;e+=8) {
+                if (!gguf.read_slice(name,e*matrix_bytes,buf.data(),buf.size(),error)) throw std::runtime_error(error);
+                #pragma omp parallel for num_threads(8) schedule(static)
+                for (int j=0;j<8;++j) {
+                    auto w=b.host+(e+j)*expert_bytes+side*matrix_bytes;
+                    auto src=buf.data()+j*matrix_bytes;
+                    if (opts.prefill=="ordered") {
+                        pack_ordered(src,w);
+                        continue;
+                    }
+                    for (int k=0;k<L*I/32;++k) {
+                        w[L*I/2+k]=src[17*k];
+                        memcpy(w+16*k,src+17*k+1,16);
+                    }
+                }
+            }
+        }
+        if (helper) b.mapped=helper->map(mem,layer_bytes);
+        b.slot.fill(-1);
+        std::iota(b.order.begin(),b.order.end(),0);
+    }
+
+    static constexpr size_t rank_bytes=28*expert_bytes;
+    void refill(int limit) {
+        while (int(hot.size())<target_slots && limit-->0) {
+            uint8_t* dest=nullptr;
+            check(cudaMalloc(&dest,rank_bytes));
+            for (auto& b:blocks) if (b.host) {
+                int id=b.order[hot.size()];
+                check(cudaMemcpy(dest+b.moe*expert_bytes,b.host+id*expert_bytes,expert_bytes,cudaMemcpyHostToDevice));
+                b.slot[id]=hot.size();
+            }
+            hot.push_back(dest);
+        }
+    }
+
+    void init_sessions(int n) {
+        for (int i=0;i<opts.parallel;++i) {
+            auto& c=sessions[i];
+            c.id=i;
+            c.features=arena.device<BF>(n*5*H);
+            c.wide=arena.device<float>(n*3*H);
+            std::vector<NcRollbackDesc> descriptors;
+            for (auto& b:blocks) if (b.state) {
+                auto state=b.state+i*state_dim;
+                auto conv=b.cstate+i*3*conv_dim;
+                saveable(c,state,state_dim*4);
+                saveable(c,conv,conv_dim*6);
+                descriptors.push_back({state,b.history,state_dim*4});
+                int at=0;
+                for (int width:{3072,9216,4608}) {
+                    descriptors.push_back({conv+at*3,b.chist+at*3*W,size_t(width)*6});
+                    at+=width;
+                }
+            }
+            require(descriptors.size()==128,"unexpected recurrent layout");
+            c.recurrent_bytes=c.bytes;
+            c.rollback=arena.upload(descriptors.data(),descriptors.size());
+            for (auto& a:draft.layers) {
+                saveable(c,a.keys+i*a.ring*1024,a.ring*2048);
+                saveable(c,a.values+i*a.ring*1024,a.ring*2048);
+            }
+            saveable(c,logits,V*4);
+            c.saved=arena.device<uint8_t>(c.bytes);
+            c.stable=arena.host<uint8_t>(c.recurrent_bytes);
+        }
+        size_t free,total;
+        check(cudaMemGetInfo(&free,&total));
+        require(free>size_t(2)<<30,"insufficient VRAM for expert cache");
+        capacity=free-(size_t(1)<<30);
+        resize(sessions[0],1);
+        refill(E);
+    }
+
+    // Benchmark-only pressure injection for exercising spills on short prompts.
+    size_t cache_limit() const {
+        return opts.cache_mib ? size_t(opts.cache_mib)<<20 : SIZE_MAX;
+    }
+
+    void size_experts() {
+        size_t budget=std::min(capacity,cache_limit());
+        target_slots=std::min<size_t>(E,(std::max(budget,kv_bytes)-kv_bytes)/rank_bytes);
+        while (int(hot.size())>target_slots) {
+            for (auto& b:blocks) if (b.host) b.slot[b.order[hot.size()-1]]=-1;
+            check(cudaFree(hot.back()));
+            hot.pop_back();
+        }
+    }
+
+    void resize_spill(Block::Spill& spill,size_t bytes) {
+        if (bytes==spill.bytes) return;
+        auto p=bytes ? arena.host<BF>(bytes/2) : nullptr;
+        if (spill.host) {
+            if (p) std::memcpy(p,spill.host,std::min(bytes,spill.bytes));
+            arena.release_host(spill.host);
+            host_bytes-=spill.bytes;
+        }
+        spill={p,nullptr,bytes};
+        if (p) check(cudaHostGetDevicePointer(&spill.device,p,0));
+        host_bytes+=bytes;
+    }
+
+    // The RTX cache and all mapped attention extents share one byte budget.
+    // Free complete expert ranks before mapping new pages. When even that
+    // isn't enough, move checkpoint copies, then the minimum number of
+    // K/V arrays to mapped host memory. Keep the index keys on the RTX.
+    void resize(Session& c,int end) {
+        int need=(end+4095)/4096;
+        if (need==c.mapped) return;
+        check(cudaStreamSynchronize(s));
+        c.mapped=need;
+        auto extent=[&](NcVmmRange& kv,int pages,int j) {
+            size_t bytes=size_t(pages)*4096*(j==2 ? 256 : 512);
+            auto g=kv.granularity();
+            return std::min<int64_t>(kv.chunks(),(bytes+g-1)/g);
+        };
+        kv_bytes=0;
+        size_t budget=std::min(capacity,cache_limit());
+        for (auto& b:blocks) if (!b.state)
+            for (int slot=0;slot<opts.parallel;++slot) for (int j=0;j<3;++j) {
+                auto& kv=b.kv[slot][j];
+                auto n=extent(kv,sessions[slot].mapped,j);
+                for (auto old=kv.mapped_prefix();old>n;) nc_vmm_chunk_free(kv.unmap(--old));
+                if (j==2 || !b.spill[slot][j].host) kv_bytes+=n*kv.granularity();
+            }
+        size_experts();
+        for (int i=opts.parallel-1;i>=0 && kv_bytes>budget;--i) {
+            auto& seq=sessions[i];
+            if (seq.host || budget==cache_limit()) continue;
+            auto p=arena.host<uint8_t>(seq.bytes);
+            if (!seq.checkpoint.empty())
+                check(cudaMemcpy(p,seq.saved,seq.bytes,cudaMemcpyDeviceToHost));
+            std::erase(arena.allocations,static_cast<void*>(seq.saved));
+            check(cudaFree(seq.saved));
+            seq.saved=p;
+            seq.host=true;
+            capacity+=seq.bytes;
+            budget=std::min(capacity,cache_limit());
+            host_bytes+=seq.bytes;
+        }
+        // Prefer the growing sequence. If all of its K/V already lives
+        // on the host, a different slot can make room for its index.
+        for (int i=0;i<opts.parallel && kv_bytes>budget;++i) {
+            int slot=(c.id+i)%opts.parallel, pages=sessions[slot].mapped;
+            if (!pages) continue;
+            for (auto& b:blocks) if (!b.state && kv_bytes>budget)
+                for (int j=0;j<2 && kv_bytes>budget;++j) {
+                    auto& kv=b.kv[slot][j];
+                    auto& ptr=b.spill[slot][j];
+                    if (ptr.host) continue;
+                    size_t bytes=extent(kv,pages,j)*kv.granularity();
+                    resize_spill(ptr,bytes);
+                    if (kv.mapped_bytes())
+                        check(cudaMemcpy(ptr.host,kv.base(),kv.mapped_bytes(),cudaMemcpyDeviceToHost));
+                    for (auto n=kv.mapped_prefix();n>0;) nc_vmm_chunk_free(kv.unmap(--n));
+                    kv_bytes-=bytes;
+                }
+        }
+        require(kv_bytes<=budget,"insufficient memory for attention index");
+        // Return spilled arrays as soon as the mapped extents permit it,
+        // including spill belonging to a different, still active session.
+        if (host_bytes) for (int slot=0;slot<opts.parallel;++slot)
+            for (auto& b:blocks) if (!b.state) for (int j=0;j<2;++j) {
+                auto& ptr=b.spill[slot][j];
+                if (!ptr.host) continue;
+                auto& kv=b.kv[slot][j];
+                auto n=extent(kv,sessions[slot].mapped,j);
+                size_t bytes=n*kv.granularity();
+                if (kv_bytes+bytes>budget) {
+                    if (slot==c.id) resize_spill(ptr,bytes);
+                    continue;
+                }
+                kv_bytes+=bytes;
+                size_experts();
+                require(kv.map_range(0,n,[]{return uint64_t(0);}),"out of memory restoring attention cache");
+                check(cudaMemcpy(kv.base(),ptr.host,std::min(bytes,ptr.bytes),cudaMemcpyHostToDevice));
+                resize_spill(ptr,0);
+            }
+        for (auto& seq:sessions) if (seq.host && kv_bytes<=capacity-seq.bytes) {
+            capacity-=seq.bytes;
+            size_experts();
+            auto p=arena.device<uint8_t>(seq.bytes);
+            if (!seq.checkpoint.empty()) check(cudaMemcpy(p,seq.saved,seq.bytes,cudaMemcpyHostToDevice));
+            arena.release_host(seq.saved);
+            seq.saved=p;
+            seq.host=false;
+            host_bytes-=seq.bytes;
+        }
+        size_experts();
+        for (auto& b:blocks) if (!b.state) for (int j=0;j<3;++j) {
+            auto& kv=b.kv[c.id][j];
+            auto n=j<2 && b.spill[c.id][j].host ? 0 : extent(kv,need,j);
+            auto old=kv.mapped_prefix();
+            require(kv.map_range(old,n,[]{return uint64_t(0);}),"out of memory growing attention cache");
+        }
+    }
+
+    void init() {
+        if (!gguf.open(opts.model,error)) throw std::runtime_error(error);
+        const auto* arch=gguf.get_meta("general.architecture");
+        require(arch && arch->str=="nemochonk","expected NemoChonk");
+        check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&routed,cudaEventDisableTiming));
+        for (auto& event:marks) check(cudaEventCreate(&event));
+        require(cublasCreate(&blas)==CUBLAS_STATUS_SUCCESS,"cuBLAS initialization failed");
+        require(cublasSetStream(blas,s)==CUBLAS_STATUS_SUCCESS,"cuBLAS stream failed");
+        if (opts.prefill=="ordered") {
+            promotion=arena.host<uint8_t>(expert_bytes);
+            check(cudaEventCreateWithFlags(&promoted,cudaEventDisableTiming));
+        }
+        int n=opts.chunk;
+        std::vector<unsigned> edges(clamp_bins);
+        build_clamp_edges(edges.data());
+        check(cudaMemcpyToSymbol(clamp_edges,edges.data(),edges.size()*sizeof(unsigned)));
+        if (opts.prefill!="cpu" || opts.decode!="cpu") {
+            auto so=std::filesystem::canonical("/proc/self/exe").parent_path()/"libmantic_nemo_hip.so";
+            lib=dlopen(so.c_str(),RTLD_LOCAL|RTLD_NOW);
+            if (!lib) throw std::runtime_error(dlerror());
+            auto make=reinterpret_cast<MakeHelper>(dlsym(lib,"nemo_helper_v3"));
+            require(make,"missing Radeon helper");
+            helper.reset(make(n,edges.data()));
+        }
+        // The embedding table is accessed by row, unlike the dense output
+        // head. Its mapped host copy saves 1.5 GiB at high occupancy.
+        if (opts.parallel>1) {
+            auto table=arena.host<BF>(size_t(V)*H);
+            tensor("token_embd.weight",table,size_t(V)*H*2,30);
+            check(cudaHostGetDevicePointer(&emb,table,0));
+        } else emb=matrix("token_embd.weight",V,H);
+        head=matrix("output.weight",V,H);
+        final_norm=norm("output_norm.weight",H);
+        readout=floats("hc_head_read.weight",3);
+        draft.load(arena,opts.drafter,s,blas,n,opts.vocab,opts.parallel);
+        int experts=0;
+        for (int i=0;i<40;++i) {
+            load_block(i,experts);
+            if (i%5==4) fprintf(stderr,"[nemo] loaded %d/40 blocks\n",i+1);
+        }
+        require(experts==28,"unexpected block layout");
+        layout=arena.device<SequenceSpan>(max_sessions);
+        input=arena.device<BF>(n*H);
+        normed=arena.device<BF>(n*H);
+        mix=arena.device<BF>(n*H);
+        fused=arena.device<BF>(n*18528);
+        proj=arena.device<BF>(n*18528);
+        conv_out=arena.device<BF>(n*conv_dim);
+        recur=arena.device<BF>(n*1536);
+        gated=arena.device<BF>(n*1536);
+        ff=arena.device<BF>(n*12288);
+        shared=arena.device<BF>(n*H);
+        extra=arena.device<BF>(n*H);
+        decode_features=arena.device<BF>(W*5*H);
+        decode_wide=arena.device<float>(W*3*H);
+        idx_kn=arena.device<BF>(n*128);
+        idx_in=arena.device<BF>(n*H);
+        idx_q=arena.device<BF>(n*512);
+        idx=arena.device<int>(n*sparse);
+        scores=arena.device<float>(size_t(tile)*opts.context);
+        search=arena.device<index::Scratch>(W);
+        split=arena.device<float>(std::max(W*32,n)*4096);
+        ml=arena.device<float>(n*32*32);
+        router=arena.device<float>(n*E);
+        shortcut=arena.device<BF>(n*H);
+        latent=arena.device<BF>(n*L);
+        sum=arena.device<float>(n*L);
+        logits=arena.device<float>(V*W);
+
+        argmax=arena.device<int>(W+32);
+        max_val=arena.device<float>(W+32);
+        token_ids=arena.device<int>(n);
+        proposal=arena.device<Proposal>(1);
+        host={arena.host<float>(n*L),arena.host<int>(n*K),nullptr};
+        device={arena.device<float>(n*L),arena.device<int>(n*K),arena.device<float>(n*K)};
+        local=arena.device<float>(n*K*L);
+        remote=arena.device<float>(n*K*L);
+        cpu_out=arena.host<float>(n*K*L);
+        cpu_inter.resize(n*K*I);
+        inter=arena.device<float>(n*K*I);
+        local_mask=arena.device<int>(n*K);
+        mask=arena.host<int>(n*K);
+        jobs=arena.host<Group>(n*K);
+        sorted=arena.host<Group>(n*K);
+        resident=arena.device<Group>(n*K);
+        init_sessions(n);
+        fprintf(stderr,"[nemo] %zu/512 slots per layer, %d CPU threads, prefill=%s decode=%s\n",
+                hot.size(),opts.threads,opts.prefill.c_str(),opts.decode.c_str());
+    }
+
+    // Keep decode on one reduction order for every candidate width.
+    template<class T>
+    void linear(BF* x,BF* w,T* out,int n,int k) {
+        for (int r=0;r<rows;) {
+            int m=verify ? std::min(rows-r,8) : rows;
+            if constexpr (std::is_same_v<T,BF>)
+                nc_bf16_linear(blas,x+r*k,w,out+r*n,m,n,k,s);
+            else nc_bf16_linear_f32(blas,x+r*k,w,out+r*n,m,n,k,s);
+            r+=m;
+        }
+    }
+
+    void gdp(Block& b) {
+        linear(normed,b.input,fused,18528,H);
+        auto q=proj, k=q+rows*3072, v=k+rows*9216, gate=v+rows*4608;
+        auto decay=gate+rows*1536, beta=decay+rows*24;
+        nc_split_6_bf16(fused,q,3072,k,9216,v,4608,gate,1536,decay,24,beta,72,rows,s);
+        auto parents=verify ? proposal->parent : nullptr;
+        auto cq=conv_out, ck=cq+rows*3072, cv=ck+rows*9216;
+        int count=sequences>1 ? max_sessions : 1;
+        nc_gdp_conv1d_silu_qkv(q,cq,b.cstate,b.conv,3072,
+                              k,ck,b.cstate+3072*3,b.conv+3072*4,9216,
+                              v,cv,b.cstate+12288*3,b.conv+12288*4,4608,
+                              rows,s,verify ? b.chist : nullptr,
+                              verify ? b.chist+3072*3*W : nullptr,
+                              verify ? b.chist+12288*3*W : nullptr,parents,layout,count);
+        nc_gdp_recurrence(cq,ck,cv,decay,beta,b.decay,b.bias,b.state,recur,
+                          rows,24,128,64,3,-1e30f,s,verify ? b.history : nullptr,true,true,parents,layout,count);
+        nc_gdp_o_norm_gated(recur,gate,b.gated,gated,rows,24,64,eps,s);
+        linear(gated,b.output,mix,H,1536);
+    }
+
+    void attention(Block& b) {
+        linear(normed,b.input,fused,4740,H);
+        auto q=proj,k=q+rows*4096,v=k+rows*256,ik=v+rows*256,iw=ik+rows*128;
+        nc_split_5_bf16(fused,q,4096,k,256,v,256,ik,128,iw,4,rows,s);
+        nc_layernorm_bf16(ik,b.kn,b.kb,idx_kn,rows,128,1e-6f,s);
+        int longest=0;
+        for (int j=0;j<sequences;++j) longest=std::max(longest,batch[j]->pos+spans[j].count);
+        bool indexed=longest>sparse;
+        if (indexed) {
+            nc_layernorm_bf16(normed,b.qn,b.qb,idx_in,rows,H,1e-6f,s);
+            linear(idx_in,b.qi,idx_q,512,H);
+        }
+        // Share the radix selection across rows. The target-only control
+        // retains the original serial selection for numerical comparisons.
+        bool joint=verify && indexed && mode(*batch[0])!="off";
+        int stride=joint ? opts.context : 0;
+        for (int j=0;j<sequences;++j) {
+            auto [base,n,slot]=spans[j];
+            int pos=batch[j]->pos;
+            auto keys=b.cache(slot,0), vals=b.cache(slot,1), history=b.cache(slot,2);
+            nc_kv_cache_append(k+base*256,v+base*256,keys,vals,pos,n,256,s);
+            nc_idx_k_cache_append(idx_kn+base*128,history,pos,n,128,s);
+            auto paths=verify ? proposal->paths+base : nullptr;
+            if (pos+n>sparse) {
+                for (int t=0;t<n;t+=tile)
+                    nc_dsa_indexer_topk(idx_q+(base+t)*512,iw+(base+t)*4,history,
+                                        scores+base*stride,idx+(base+t)*sparse,
+                                        pos+t,std::min(tile,n-t),4,128,sparse,s,nullptr,!verify,paths,stride);
+            } else if (verify && !joint) {
+                short_paths<<<dim3(1,n),256,0,s>>>(paths,pos,idx+base*sparse);
+            }
+        }
+        if (joint) index::select(scores,stride,rows,longest,proposal,search,idx,s);
+        for (int j=0;j<sequences;++j) {
+            auto [base,n,slot]=spans[j];
+            int pos=batch[j]->pos;
+            nc_mqa_attention(q+base*4096,b.cache(slot,0),b.cache(slot,1),
+                             verify || pos+n>sparse ? idx+base*sparse : nullptr,
+                             sparse,ff+base*4096,split,ml,pos,n,16,256,s,nullptr,NcKvType::BF16,!verify,
+                             verify ? proposal->paths+base : nullptr);
+        }
+        linear(ff,b.output,mix,H,4096);
+    }
+
+    void tap(int slot) {
+        check(cudaMemcpy2DAsync(features+slot*H,5*H*2,normed,H*2,H*2,
+                                              rows,cudaMemcpyDeviceToDevice,s));
+    }
+    void begin(Block& b,int i,bool capture) {
+        if (b.host) {
+            nc_wide_read_rmsnorm(wide,b.shortcut,b.pre,shortcut,rows,H,3,eps,s,true);
+            linear(shortcut,b.gate,router,E,H);
+            nc_moe_router_topk(router,b.router_bias,device.ids,device.weight,rows,E,K,3.16f,true,s);
+            linear(shortcut,b.latent_down,latent,L,H);
+            nc_bf16_to_f32(latent,device.latent,rows*L,s);
+            check(cudaMemcpyAsync(host.latent,device.latent,rows*L*4,cudaMemcpyDeviceToHost,s));
+            check(cudaMemcpyAsync(host.ids,device.ids,rows*K*4,cudaMemcpyDeviceToHost,s));
+            check(cudaEventRecordWithFlags(routed,s,capture ? cudaEventRecordExternal : 0));
+        }
+        nc_wide_read_rmsnorm(wide,b.attn.read,b.attn.norm,normed,rows,H,3,eps,s,true);
+        if (i==1) tap(0);
+        if (i==11) tap(1);
+        if (i==20) tap(2);
+        if (i==30) tap(3);
+        if (b.state) gdp(b);
+        else attention(b);
+        nc_wide_write(wide,mix,nullptr,b.attn.write,b.attn.mix,.1f,rows,H,3,s,true);
+        if (b.up) {
+            int width=b.host ? I : 12288;
+            nc_wide_read_rmsnorm(wide,b.ffn.read,b.ffn.norm,normed,rows,H,3,eps,s,true);
+            linear(normed,b.up,ff,width,H);
+            nc_clamped_relu2_inplace(ff,int64_t(rows)*width,16,s);
+            linear(ff,b.down,shared,H,width);
+            if (!b.host) nc_wide_write(wide,shared,nullptr,b.ffn.write,b.ffn.mix,.1f,rows,H,3,s,true);
+        }
+    }
+
+    void finish(Block& b) {
+        check(cudaEventSynchronize(routed));
+        cpu.clear();
+        hip.clear();
+        cpu.reserve(rows*K);
+        hip.reserve(rows*K);
+        Group* last[E]={};
+        Demand::Counts demand{};
+        int count=0,width=1;
+        const auto& policy=verify ? opts.decode : opts.prefill;
+        const bool remote_only=opts.compare_placement && mode(*batch[0])=="off";
+        for (int r=0;r<rows*K;++r) {
+            int id=host.ids[r];
+            if (unsigned(id)>=E) throw std::runtime_error("invalid expert index");
+            Group*& g=last[id];
+            int slot=remote_only ? -1 : b.slot[id];
+            if (learn) {
+                ++demand[id];
+                ++bulk_routes;
+                bulk_hits+=slot>=0;
+            }
+            if (!g || g->count==group_size) {
+                if (slot>=0) {
+                    g=&jobs[count++];
+                    g->w=hot[slot]+b.moe*expert_bytes;
+                } else if (policy=="cpu" || (policy=="mixed" && id%3==0)) {
+                    g=&cpu.emplace_back();
+                    g->w=b.host+id*expert_bytes;
+                } else {
+                    g=&hip.emplace_back();
+                    g->w=b.mapped+id*expert_bytes;
+                }
+                g->count=0;
+            }
+            g->slots[g->count++]=r;
+            g->single=verify || g->count==1;
+            // Keep the reference's expert-ID order even across devices.
+            int at=r;
+            while (rows>1 && !verify && at%K && host.ids[mask[at-1]>>1]>id) {
+                mask[at]=mask[at-1];
+                --at;
+            }
+            mask[at]=(r<<1)|(slot>=0);
+            if (slot>=0) width=std::max(width,g->count);
+            if (verify) {
+                auto& stats=batch[owners[r/K]]->stats;
+                stats.hits+=slot>=0;
+                ++stats.routes;
+            }
+        }
+
+        bool ordered=policy=="ordered";
+        // K * chunk <= 10,240. Keep the original route for its weight
+        // and reduction order, with the result index in the high half.
+        int transferred=rows*K;
+        offsets.resize(rows*K);
+        if (ordered) {
+            transferred=0;
+            for (auto& g:hip) {
+                g.output=transferred;
+                for (int j=0;j<g.count;++j) offsets[g.slots[j]]=transferred++;
+            }
+        }
+        for (int i=0;i<rows*K;++i) {
+            int route=mask[i]>>1;
+            int index=ordered && !(mask[i]&1) ? offsets[route] : route;
+            mask[i]|=index<<16;
+        }
+        if (count) {
+            bool bulk=ordered && rows>W;
+            Widths counts{};
+            if (bulk) counts=group_by_width(jobs,count,sorted);
+            check(cudaMemcpyAsync(resident,bulk ? sorted : jobs,count*sizeof(Group),cudaMemcpyHostToDevice,s));
+            // The route sum is dead until the final merge and has exactly
+            // the right extent for the transposed latent input.
+            if (bulk) launch_grouped(resident,counts.data(),device.latent,sum,rows,inter,local,s);
+            else launch_experts(resident,count,width,device.latent,inter,local,s,ordered);
+        }
+        if (!hip.empty()) helper->start(hip.data(),hip.size(),host.latent,rows,ordered,verify);
+        // Queue behind the last local reader, overlapping the upload with
+        // Radeon execution. On this single coordinator no other block can
+        // resize the cache or reuse the staging buffer until finish returns.
+        auto change=learn ? b.demand.observe(demand,b.slot) : Demand::Swap{};
+        int victim=-1;
+        if (change.incoming>=0) {
+            victim=b.slot[change.outgoing];
+            std::memcpy(promotion,b.host+change.incoming*expert_bytes,expert_bytes);
+            check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,promotion,expert_bytes,
+                                  cudaMemcpyHostToDevice,s));
+            check(cudaEventRecord(promoted,s));
+        }
+        cpu_experts(cpu.data(),cpu.size(),host.latent,cpu_inter.data(),cpu_out,opts.threads);
+        if (!hip.empty()) helper->finish(cpu_out);
+        if (victim>=0) {
+            check(cudaEventSynchronize(promoted));
+            auto old=std::find(b.order.begin()+hot.size(),b.order.end(),change.incoming);
+            require(old!=b.order.end(),"invalid expert permutation");
+            std::swap(*old,b.order[victim]);
+            b.slot[change.outgoing]=-1;
+            b.slot[change.incoming]=victim;
+            ++swaps;
+        }
+        if (!hip.empty() || !cpu.empty())
+            check(cudaMemcpyAsync(remote,cpu_out,transferred*L*4,cudaMemcpyHostToDevice,s));
+        check(cudaMemcpyAsync(local_mask,mask,rows*K*4,cudaMemcpyHostToDevice,s));
+        sum_routes<<<dim3(3,rows),256,0,s>>>(local,remote,local_mask,device.weight,sum);
+        nc_rmsnorm_f32_to_bf16(sum,b.routed_norm,latent,rows,L,eps,s);
+        linear(latent,b.latent_up,extra,H,L);
+        nc_wide_write(wide,extra,shared,b.ffn.write,b.ffn.mix,.1f,rows,H,3,s,true);
+    }
+
+    void embed(const int* ids) {
+        check(cudaMemcpyAsync(token_ids,ids,rows*4,cudaMemcpyHostToDevice,s));
+        gather_embeddings<<<dim3(3,rows),128,0,s>>>(emb,token_ids,input);
+        nc_embed_to_wide_streams(input,wide,rows,H,3,s);
+    }
+    void block(int i) {
+        auto& b=blocks[i];
+        if (verify && opts.graphs && b.state) {
+            // Graphs refer to a stable device descriptor, never to the
+            // particular slots or parents in the first captured batch.
+            auto& exec=b.graphs[rows+(sequences>1 ? W+1 : 0)];
+            if (!exec) {
+                cudaGraph_t graph;
+                check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+                begin(b,i,true);
+                check(cudaStreamEndCapture(s,&graph));
+                check(cudaGraphInstantiate(&exec,graph,0));
+                check(cudaGraphDestroy(graph));
+            }
+            check(cudaGraphLaunch(exec,s));
+        } else begin(b,i,false);
+        if (b.host) finish(b);
+    }
+    void output(bool need_logits=true) {
+        nc_wide_read_rmsnorm(wide,readout,final_norm,normed,rows,H,3,eps,s,true);
+        tap(4);
+        if (verify) linear(normed,head,logits,V,H);
+        else if (need_logits) nc_bf16_linear_f32(blas,normed+(rows-1)*H,head,logits,1,V,H,s);
+        check(cudaGetLastError());
+    }
+
+    void commit(Session& c,const Proposal& p,int base,int row) {
+        auto path=p.paths[row];
+        if (row!=p.size-1) nc_rollback_copy(c.rollback,128,base+row,state_dim*4,s);
+        auto taps=features+base*5*H;
+        if (row+1!=path.size) {
+            for (auto& b:blocks) if (!b.state) for (int j=0;j<3;++j) {
+                int width=j==2 ? 128 : 256;
+                compact_rows<<<1,256,0,s>>>(b.cache(c.id,j)+c.pos*width,width,path);
+            }
+            compact_rows<<<5*H/256,256,0,s>>>(taps,5*H,path);
+        }
+        draft.absorb(c.id,taps,c.pos,path.size);
+        c.pos+=path.size;
+        c.stats.accepted+=path.size-1;
+        c.stats.offered+=p.size-1;
+        ++c.stats.rounds;
+    }
+    const std::string& mode(Session& c) {
+        return c.req().mode.empty() ? opts.mode : c.req().mode;
+    }
+    int best[W];
+    void prepare(int count) {
+        for (int r=0;r<count;++r) nc_argmax_f32(logits+r*V,V,argmax+r,max_val+r,s);
+        check(cudaMemcpyAsync(best,argmax,count*4,cudaMemcpyDeviceToHost,s));
+        check(cudaStreamSynchronize(s));
+    }
+    void draw(Session& c,int row) {
+        auto& req=c.req();
+        if (opts.check_rows || c.sampling) {
+            logit_row.resize(V);
+            check(cudaMemcpyAsync(logit_row.data(),logits+row*V,V*4,cudaMemcpyDeviceToHost,s));
+            check(cudaStreamSynchronize(s));
+            if (opts.check_rows) {
+                auto& scores=control[req.control];
+                if (mode(c)=="off") scores.insert(scores.end(),logit_row.begin(),logit_row.end());
+                else if (scores.size()<c.compared+V || memcmp(scores.data()+c.compared,logit_row.data(),V*4))
+                    throw std::runtime_error("target logits differ for control "+std::to_string(req.control)+
+                                             " at draw "+std::to_string(c.compared/V));
+                c.compared+=V;
+            }
+        }
+        // Exactly one target draw per visited node. Other sessions and
+        // rejected branches never advance this request's random stream.
+        if (c.thinking && req.budget>0 && c.thought>=req.budget) c.pending=35;
+        else if (!c.sampling) c.pending=best[row];
+        else c.pending=nc_sample_logits(logit_row.data(),V,req.sampling,c.rng);
+        if (c.pending==2) { c.stats.finish="stop"; return; }
+        if (c.pending==34) c.thinking=true;
+        if (c.thinking) ++c.thought;
+        if (c.pending==35) c.thinking=false;
+        c.job->send("T "+std::to_string(c.pending));
+        ++c.stats.generated;
+    }
+    void complete(Session& c) {
+        auto& a=c.stats;
+        if (c.job->cancel) a.finish="cancel";
+        else if (opts.check_rows && control[c.req().control].size()!=c.compared)
+            throw std::runtime_error("target draw count differs");
+        // Independent processes can compare every visited row, including EOS.
+        // The benchmark issues the plain controls serially in fixture order.
+        if (!opts.export_controls.empty() && !c.job->cancel && mode(c)=="off") {
+            const auto& scores=control[c.req().control];
+            std::ofstream out(opts.export_controls,std::ios::binary|std::ios::app);
+            out.write(reinterpret_cast<const char*>(scores.data()),scores.size()*sizeof(float));
+            out.close();
+            require(bool(out),"control export failed");
+        }
+        if (c.decoding) a.decode=elapsed(c.first);
+        else a.pp=elapsed(c.start);
+        std::ostringstream line;
+        line<<"DONE "<<a.generated<<" "<<c.req().prompt.size()<<" "<<a.pp<<" "<<a.decode
+            <<" "<<a.finish<<" "<<a.accepted<<" "<<a.offered<<" "<<a.reused<<" "
+            <<a.hits<<" "<<a.routes<<" "<<a.rounds<<" "<<a.draft<<" "<<a.verify<<" "
+            <<a.joint<<" "<<a.peak<<" "<<kv_bytes<<" "<<host_bytes<<" "<<hot.size();
+        c.job->send(line.str());
+        c.job->done=true;
+        c.job=nullptr;
+        c.used=++serial;
+    }
+    void submit(Job& job) override {
+        auto& req=job.request;
+        auto& ids=req.prompt;
+        program::SessionView views[max_sessions]{};
+        bool fresh=req.fresh.value_or(opts.benchmark && !req.mode.empty());
+        for (int j=0;j<opts.parallel;++j) {
+            auto& c=sessions[j];
+            if (c.job) continue;
+            auto& v=views[j];
+            v.idle=true;
+            v.last_used=c.used;
+            auto& history=c.checkpoint;
+            v.holds=v.conversation=history.size();
+            v.blank=history.empty();
+            if (fresh) continue;
+            // Decode commits use verification arithmetic. Rebuild historical
+            // answers as prefill rows, just as on a cold conversation.
+            v.skip=reusable_prefix(history,c.sealed,ids);
+            v.common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
+        }
+        int slot=program::choose_session(views,opts.parallel).index;
+        require(slot>=0,"no idle session");
+        auto& c=sessions[slot];
+        c.job=&job;
+        c.start=Clock::now();
+        c.stats={};
+        c.controller={};
+        c.decoding=false;
+        c.layer=c.chunk=c.thought=c.compared=0;
+        c.sampling=req.sampling.temp>0;
+        c.rng.seed(req.seed);
+        c.thinking=ids.back()==34;
+        if (opts.check_rows && mode(c)=="off") control[req.control].clear();
+        if (job.cancel) return;
+        c.pos=views[slot].skip;
+        std::string kind="miss";
+        if (!c.pos) {
+            c.checkpoint.clear();
+            c.sealed=0;
+            resize(c,1);
+            for (auto& b:blocks) if (b.state) {
+                check(cudaMemsetAsync(b.state+slot*state_dim,0,state_dim*4,s));
+                check(cudaMemsetAsync(b.cstate+slot*3*conv_dim,0,conv_dim*6,s));
+            }
+        } else if (c.pos==int(c.checkpoint.size())) {
+            c.snapshot(false,false,s);
+            kind="prompt";
+        } else {
+            c.snapshot(false,true,s);
+            // The extension overwrites KV after this boundary. Cancellation
+            // must never resurrect the previous full prompt.
+            c.checkpoint.clear();
+            c.sealed=0;
+            kind="anchor";
+        }
+        c.stats.reused=c.pos;
+        check(cudaStreamSynchronize(s));
+        if (!opts.benchmark || req.mode.empty()) {
+            job.send("CACHE kind="+kind+" matched="+std::to_string(views[slot].common)+
+                     " reused="+std::to_string(c.pos)+" fresh="+std::to_string(ids.size()-c.pos)+
+                     " restore_ms="+std::to_string(elapsed(c.start)));
+        }
+        if (c.pos==int(ids.size())) first_token(c);
+    }
+
+    void first_token(Session& c) {
+        if (!opts.dump.empty()) {
+            logit_row.resize(V);
+            check(cudaStreamSynchronize(s));
+            check(cudaMemcpy(logit_row.data(),logits,V*4,cudaMemcpyDeviceToHost));
+            std::ofstream out(opts.dump,std::ios::binary|std::ios::app);
+            out.write(reinterpret_cast<char*>(logit_row.data()),V*4);
+            require(bool(out),"logits write failed");
+        }
+        if (!c.sampling) prepare(1);
+        draw(c,0);
+        c.stats.pp=elapsed(c.start);
+        c.first=Clock::now();
+        c.decoding=true;
+        if (c.chunk) {
+            c.snapshot(true,false,s);
+            c.checkpoint=c.req().prompt;
+        }
+    }
+
+    void prefill(Session& c,int decoders,const std::atomic<bool>& incoming) {
+        auto& ids=c.req().prompt;
+        auto start=Clock::now();
+        if (!c.layer) {
+            auto block=prompt_block(std::span<const int>(ids).subspan(c.pos),opts.chunk);
+            c.chunk=block.rows;
+            resize(c,c.pos+c.chunk);
+            if (c.pos+c.chunk==int(ids.size()) && c.pos && !block.sealed) {
+                // Invalidate before overwriting. Publish a new boundary
+                // only after every layer has completed.
+                c.sealed=0;
+                c.snapshot(true,true,s);
+            }
+        }
+        sequences=1;
+        batch[0]=&c;
+        rows=c.chunk;
+        spans[0]={0,rows,c.id};
+        check(cudaMemcpyAsync(layout,spans,sizeof(SequenceSpan),cudaMemcpyHostToDevice,s));
+        verify=false;
+        learn=promotion && !decoders && rows>=256 && !opts.compare_placement && !hot.empty();
+        wide=c.wide;
+        features=c.features;
+        if (!c.layer) embed(ids.data()+c.pos);
+        // Queue consecutive layers without blocking the host after each
+        // one. Account for queued CUDA work even when enqueueing is fast.
+        const int first=c.layer;
+        double queued=0;
+        if (decoders) check(cudaEventRecord(marks[first],s));
+        auto observe=[&] {
+            for (int i=first;i<c.layer;++i) {
+                float ms;
+                check(cudaEventElapsedTime(&ms,marks[i],marks[i+1]));
+                schedule.observe(i,rows,ms);
+            }
+        };
+        while (c.layer<40) {
+            block(c.layer);
+            if (decoders) {
+                check(cudaEventRecord(marks[c.layer+1],s));
+                queued+=schedule.estimate(c.layer,rows);
+            }
+            ++c.layer;
+            if (c.job->cancel) return;
+            int slice=c.req().slice ? c.req().slice : opts.slice;
+            // Even when all slots are prefilling, admit a new cached
+            // request without waiting for a full 512-token chunk.
+            if (c.layer<40 && (incoming || schedule.yield(decoders,c.layer,rows,
+                                                         std::max(elapsed(start),queued),slice))) {
+                if (decoders) {
+                    check(cudaEventSynchronize(marks[c.layer]));
+                    observe();
+                }
+                if (opts.benchmark && decoders)
+                    c.job->send("BLOCK "+std::to_string(c.pos)+" "+std::to_string(c.layer));
+                return;
+            }
+        }
+        output(c.pos+rows==int(ids.size()));
+        draft.absorb(c.id,features,c.pos,rows);
+        check(cudaStreamSynchronize(s));
+        if (decoders) observe();
+        c.pos+=rows;
+        c.layer=0;
+        double ms=elapsed(c.start);
+        std::ostringstream pp;
+        pp<<"PP "<<c.pos<<" "<<ids.size()<<" "<<ms<<" "
+          <<1000.*(c.pos-c.stats.reused)/ms<<" "<<c.stats.reused<<" 0";
+        c.job->send(pp.str());
+        if (!c.job->cancel && c.pos==int(ids.size())) {
+            auto last=std::span<const int>(ids).last(rows);
+            c.sealed=prompt_block(last,opts.chunk).sealed ? c.pos : c.pos-rows;
+            first_token(c);
+        }
+    }
+    void decode(int n) {
+        auto before=Clock::now();
+        DraftInput inputs[max_sessions]{};
+        Proposal plans[max_sessions]{};
+        Controller* models[max_sessions]{};
+        int limits[max_sessions]{}, budget=opts.width, total_positions=0;
+        for (int j=0;j<n;++j) {
+            auto& c=*batch[j];
+            auto& r=c.req();
+            if (r.width) budget=r.width;
+            total_positions+=c.pos;
+            models[j]=&c.controller;
+            limits[j]=std::min({mode(c)=="auto" ? 7 : (r.depth ? r.depth : opts.depth),
+                                opts.context-c.pos-1,r.limit-c.stats.generated});
+        }
+        if (!budget) {
+            bool reading=false;
+            for (auto& c:sessions) reading|=c.job && !c.decoding;
+            budget=schedule.budget(n,total_positions/n,reading);
+        }
+        auto count=depths(models,limits,n,budget);
+        int drafts=0, map[max_sessions]{};
+        bool greedy=false;
+        for (int j=0;j<n;++j) {
+            auto& c=*batch[j];
+            greedy|=!c.sampling;
+            bool automatic=mode(c)=="auto";
+            int depth=n>1 ? count[j] : std::min(limits[j],automatic ? c.controller.choose().depth : limits[j]);
+            if (mode(c)=="off") {
+                plans[j].size=1;
+                plans[j].ids[0]=c.pending;
+                plans[j].parent[0]=-1;
+                plans[j].paths[0].size=1;
+            } else {
+                map[drafts]=j;
+                inputs[drafts++]={c.id,c.pending,c.pos,depth,automatic ? depth>2 : mode(c)=="tree"};
+            }
+        }
+        if (drafts) {
+            Proposal proposed[max_sessions]{};
+            draft.propose(inputs,drafts,emb,head,proposed);
+            for (int j=0;j<drafts;++j) plans[map[j]]=proposed[j];
+        }
+        double draft_ms=elapsed(before);
+        auto verify_start=Clock::now();
+        Proposal packed{};
+        rows=0;
+        sequences=n;
+        verify=true;
+        learn=false;
+        features=decode_features;
+        wide=decode_wide;
+        for (int j=0;j<n;++j) {
+            auto& c=*batch[j];
+            auto& p=plans[j];
+            spans[j]={rows,p.size,c.id};
+            if (c.pos+p.size>4096*c.mapped) resize(c,c.pos+p.size);
+            for (int r=0;r<p.size;++r) {
+                owners[rows]=j;
+                packed.ids[rows]=p.ids[r];
+                packed.position[rows]=c.pos;
+                packed.parent[rows]=r ? spans[j].first+p.parent[r] : -1;
+                packed.paths[rows++]=p.paths[r];
+            }
+        }
+        for (int j=n;j<max_sessions;++j) spans[j]={};
+        check(cudaMemcpyAsync(layout,spans,sizeof(spans),cudaMemcpyHostToDevice,s));
+        check(cudaMemcpyAsync(proposal,&packed,sizeof(packed),cudaMemcpyHostToDevice,s));
+        embed(packed.ids);
+        for (int i=0;i<40;++i) block(i);
+        output();
+        if (greedy) prepare(rows);
+        for (int j=0;j<n;++j) {
+            auto& c=*batch[j];
+            auto& p=plans[j];
+            int row=0;
+            while (c.more()) {
+                draw(c,spans[j].first+row);
+                int child=row+1;
+                while (child<p.size && (p.parent[child]!=row || p.ids[child]!=c.pending)) ++child;
+                if (child==p.size || !c.more()) break;
+                row=child;
+            }
+            commit(c,p,spans[j].first,row);
+            if (c.more() && p.size>1) {
+                bool had_child=std::find(p.parent+row+1,p.parent+p.size,row)!=p.parent+p.size;
+                c.controller.observe(p.paths[row].size-1,had_child);
+            }
+        }
+        check(cudaStreamSynchronize(s));
+        double total=elapsed(before), verify_ms=elapsed(verify_start);
+        schedule.decode_ms[n]=.8*schedule.decode_ms[n]+.2*total;
+        for (int j=0;j<n;++j) {
+            auto& c=*batch[j];
+            c.stats.draft+=draft_ms;
+            c.stats.verify+=verify_ms;
+            c.stats.joint+=n>1;
+            c.stats.peak=std::max(n,c.stats.peak);
+            if (n==1 && c.more() && mode(c)=="auto") {
+                auto& choice=c.controller;
+                for (auto& shape:choice.choices)
+                    if (shape.depth==plans[j].size-1) shape.ms+=.2*(total-shape.ms);
+            }
+        }
+    }
+
+    void step(const std::atomic<bool>& incoming) override {
+        int n=0;
+        for (int i=0;i<opts.parallel;++i) {
+            auto& c=sessions[(i+rotation)%opts.parallel];
+            if (!c.job) continue;
+            if (!c.more()) complete(c);
+            else if (c.decoding) batch[n++]=&c;
+        }
+        rotation=(rotation+1)%opts.parallel;
+        if (n) decode(n);
+        int active=0;
+        for (auto& c:sessions) if (c.job) {
+            if (!c.more()) complete(c);
+            else if (c.decoding) ++active;
+        }
+        for (int i=0;i<opts.parallel;++i) {
+            int j=(schedule.cursor+i)%opts.parallel;
+            auto& c=sessions[j];
+            if (!c.job || c.decoding) continue;
+            schedule.cursor=(j+1)%opts.parallel;
+            prefill(c,active,incoming);
+            if (!c.more()) complete(c);
+            break;
+        }
+        // Repopulate one rank per dispatch after a long sequence is replaced.
+        if (int(hot.size())<target_slots) refill(1);
+    }
+};
+}
+std::unique_ptr<Engine> load(const Options& opts) {
+    auto model=std::make_unique<Model>(opts);
+    model->init();
+    return model;
+}
+}

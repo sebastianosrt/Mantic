@@ -14,7 +14,9 @@ def main():
     source, destination = ROOT / 'build-dev', ROOT / 'build'
     # (installed name: built file) - the image encoder helper is a project of its own (src/vision, tools/build.sh)
     files = {'mantic-engine': 'mantic-engine', 'libmantic_igpu.so': 'libmantic_igpu.so',
-             'mantic-vision': 'vision/mantic-vision'}
+             'mantic-vision': 'vision/mantic-vision',
+             'mantic-nemochonk': 'src/nemochonk/mantic-nemochonk',
+             'libmantic_nemo_hip.so': 'src/nemochonk/libmantic_nemo_hip.so'}
     if not all((source / built).is_file() for built in files.values()):
         raise RuntimeError('Build the engine, the HIP library and the image encoder first (tools/build.sh)')
     destination.mkdir(exist_ok=True)

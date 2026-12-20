@@ -1,13 +1,17 @@
 # Mantic
 
-Mantic is a hybrid inference engine for **DeepSeek V4.1 Flash 1214** and **Flash 1017** on Linux.
+Mantic's DeepSeek engine runs **DeepSeek V4.1 Flash 1214** and **Flash 1017** on Linux.
 Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. The API supports OpenAI chat completions and Anthropic
 messages, including streaming and optional image inputs.
+
+The second engine serves [NemoChonk Nano with DFlash2](docs/NEMOCHONK.md)
+for up to four concurrent text conversations. Select `nemochonk` in
+`./mantic.sh` or run `./mantic serve --model nemochonk`.
 
 [Download a model](#download-a-model) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
 [Session benchmarks](#benchmarks) · [Validation limits](docs/IMPLEMENTATION.md)
 
-**Numerical qualification failed on the dual-GPU configuration.**
+**DeepSeek numerical qualification failed on the dual-GPU configuration.**
 See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using this build.
 
 ## Quick start
@@ -275,7 +279,7 @@ excluded from this metric.
 | 512K | 1.75 | — | — | — |
 | 1M | 0.78 | — | — | — |
 
-At 256K, three and four sessions completed about 3.5 turns/min. The engine
+At 256K, three and four sessions completed about 3.5 turns/min. The DeepSeek engine
 reads fresh prompts one at a time, pausing active decoders during each
 read. The longest observed gaps between output tokens were 81.5 s at 60K,
 178.6 s at 128K and 411.3 s at 256K. These measurements cover throughput.

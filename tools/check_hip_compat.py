@@ -97,6 +97,10 @@ def unmapped(repo: Path) -> list:
     for top in ("src", "include", "tests"):
         for pat in SOURCES:
             for f in sorted((repo / top).rglob(pat)):
+                # NemoChonk has a separate hipcc translation unit. Its CUDA
+                # coordinator and imported CUDA kernels never enter hip_compat.
+                if (repo / "src/nemochonk") in f.parents and f.name not in ("expert_kernel.cuh", "experts.hpp"):
+                    continue
                 if compat in f.parents:
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))

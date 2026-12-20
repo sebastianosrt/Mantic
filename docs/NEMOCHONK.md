@@ -1,0 +1,716 @@
+# NemoChonk Nano with DFlash2
+
+Mantic serves up to four active text generations on the RTX 3090 and Radeon
+8060S. Additional requests wait in the API's FIFO queue. The picker still starts DeepSeek
+by default unless you change `default_model`.
+
+## Start
+
+Follow the [build instructions](../README.md#setup) to install the
+engine and HIP library. Keep these two directories beside your configured
+`model_dir`, or specify the target under `models` and set
+`nemochonk_draft_dir` as shown in [mantic.example.yaml](../mantic.example.yaml).
+
+```text
+NemoChonk-Nano-95B-A7B-Preview-GGUF/
+    NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf
+    tekken.json
+    chat_template.jinja
+NemoChonk-Nano-95B-A7B-DFlash2/
+    config.json
+    model.safetensors
+```
+
+The [asset pins](../tools/nemochonk.py) identify these five files. The first
+check reads each file and writes a verification stamp beside it. Model weights
+and the original four validation shards are separate from this checkout.
+
+Select **nemochonk** in `./mantic.sh`, or run the following commands.
+
+```bash
+./mantic check --model nemochonk
+./mantic serve --model nemochonk
+```
+
+From another terminal, try `./mantic chat --model nemochonk` or send a request.
+
+```bash
+curl -N http://127.0.0.1:18030/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"nemochonk","messages":[{"role":"user","content":"Write a haiku about Rome."}],"reasoning_effort":"none","stream":true,"max_tokens":128,"temperature":0}'
+```
+
+The API accepts reasoning levels `none`, `low`, `high` and `max`. The default
+is high. It streams reasoning, text and structured tool calls. The client
+executes tools and sends results back. Image inputs are unsupported.
+
+Give each parallel tool call a distinct ID and include that ID on its result.
+The API puts results in call order before rendering the positional Tekken
+format. It rejects missing, duplicate or unmatched associations. A named tool
+choice restricts the response to that tool. Disabling tools suppresses calls.
+The collected response includes only complete JSON objects. Streaming clients
+should wait for a successful tool finish before acting on argument deltas.
+A token limit can cut off a streamed argument.
+
+NemoChonk accepts `top_k` from 0 through 262,144 and unsigned 64-bit seeds,
+including 0, in configuration, shared settings and requests. Zero top-k
+keeps the whole vocabulary eligible. With the default reasoning budget,
+limits of five tokens or fewer suppress optional thinking to leave room for
+an answer.
+
+## Concurrent conversations
+
+The picker and API use four sessions by default. Set `nemochonk_sessions` in
+`mantic.yaml` to an integer from 1 to 4 to lower the limit. The setting is
+specific to this engine. Each session has the full configured context, up to
+262,144 tokens including the reply. A single client can use the engine on
+its own without waiting for a batch to fill.
+
+Send the full message history on each turn. The engine finds a matching idle
+session by token prefix. Each holds its own recurrent state, attention keys
+and values, draft history and last prompt snapshot. Simultaneous branches
+require separate histories. A fifth unrelated conversation can replace an idle one.
+
+An exact repeat restores the full prompt and logits. For an extension, the
+engine restores the last complete prefill block and processes the remainder
+again. Blocks end at 512 tokens or at a user or tool-result boundary after
+at least 32 tokens. This keeps short prompts together and makes the prefill
+shapes reproducible after eviction. A follow-up processes the preceding
+assistant answer as part of the new prompt. This costs more prompt work
+than retaining speculative verification state. The API reports only the
+tokens actually reused. A forced call suppresses thinking for that answer
+while keeping the history's reasoning setting stable.
+
+The native scheduler interleaves prompt work at transformer block boundaries.
+It rotates through prompts, with a separate residual and saved readouts for
+each unfinished chunk. During decode, DFlash2 batches its projections across
+sessions. The target verifies their candidates together. Attention, convolution,
+recurrence, branch rollback, sampling and cancellation are isolated by request.
+The verifier reserves a root and at least one proposal per decoder, then
+allocates spare rows by observed acceptance. Its starting order rotates.
+Pairs normally share eight target rows. They can use twelve at a mean
+context of 196,608 tokens or more. Three or four decoders can use twelve
+from 98,304 tokens. Slow rounds reduce that budget. While another prompt
+is being read, the budget stays at eight rows or drops to six for a slow
+pair or trio. The scheduler estimates layer times separately for different
+chunk sizes. During decoding it budgets up to 45 ms between rounds for
+chunks of at least 256 tokens and up to 65 ms for smaller ones. It records
+CUDA events across a slice and waits once at its end. These budgets guide
+when to yield. An individual layer can run longer.
+
+`/metrics` reports capacity and current clients under `live.sessions` and
+`live.capacity`. The dashboard shows the peak verification batch on the last
+request. Completed requests report `joint_rounds`, `peak_batch`, total mapped
+GPU attention bytes (`kv_bytes`), additional host spill (`host_bytes`) and
+resident expert ranks per layer (`hot_ranks`). A joint round counts one
+target verification shared with at least one other decoder.
+
+## Execution
+
+* The CUDA coordinator keeps the BF16 dense weights, FP32 wide residuals and
+  recurrent state and the five-layer BF16 drafter on the RTX 3090. With
+  multiple sessions, the embedding lookup uses mapped host memory to free
+  1.5 GiB for inference. The target uses all 262,144 vocabulary entries.
+  The pinned GGUF stores target normalization and convolution coefficients
+  in FP32. All 2,620,416 of those entries were checked to have zero low
+  16 bits, so loading them in BF16 preserves their values exactly.
+* Routed experts stay in MXFP4. The loader separates each block's exponent
+  and packed nibbles. It groups up to eight routes for each expert. The
+  Radeon reads host-resident experts directly. The RTX processes its own
+  resident subset. The native benchmark also exposes CPU and mixed paths.
+  At startup the CPU computes BF16 rounding thresholds for the clamped
+  activation using the same FP32 hyperbolic tangent as the shard control.
+  This keeps expert results consistent when a cache resize moves work
+  between CUDA and HIP. The host test checks the exponent and all 32
+  nibbles of every block after repacking a synthetic 768 × 4,096 expert
+  matrix.
+* The ordered expert kernels group jobs by their actual width from one
+  through eight. They transpose each latent block once, preserving the
+  original FP32 operations, including the separate arithmetic for isolated
+  routes and verification. The RTX keeps its original path for up to 16
+  rows. The Radeon returns only the computed routes in a contiguous buffer.
+  The final merge uses the original weight indices and reduction order.
+  Keep the matching engine and Radeon helper together. The helper interface
+  changed to `nemo_helper_v3`.
+* With no decoder active, each routed layer can replace one RTX expert per
+  prompt chunk of at least 256 rows. A candidate's lower route count over
+  two successive eligible chunks must reach twice the resident's higher
+  count, with a minimum of two. The replacement waits for the last local
+  reader. The coordinator publishes the new slot after the copy completes.
+  The GPU memory budget and the order used to shrink and refill the cache
+  continue to account for every slot.
+* The configured context defaults to 262,144 and is capped there for this
+  engine. CUDA virtual memory grows in 4,096-position increments and
+  releases expert slots as needed. The service reserves eight positions
+  when fitting replies. Four full BF16 attention caches take 10 GiB.
+  Under pressure the engine moves prompt snapshots, then individual key
+  and value arrays, to mapped host memory. Attention index keys stay on
+  the RTX. Spill buffers grow with the mapped extent. When shorter histories
+  free enough space, the engine brings arrays and snapshots back to the RTX,
+  releases their pinned buffers and refills the expert cache.
+* The target supplies the first token. DFlash2 consumes readouts from
+  blocks 0, 10, 19, 29 and 39. Intermediate prompt chunks retain all five
+  readouts and skip the vocabulary projection. Its four sliding layers keep 4,096 positions
+  each. The global draft layer keeps a bounded 16,384-position history.
+  Draft prediction uses the first 65,536 head rows and a trained top-32
+  pair selector. These bounds apply only to proposals.
+* The target checks a linear path or a best-first tree. Each row sees
+  only its ancestors. After rejection, the engine restores recurrence and
+  convolution state, compacts accepted KV rows and absorbs only committed
+  features. The controller estimates milliseconds per committed token
+  from observed acceptance and round times. It always drafts during decode.
+  Long-context verification computes the sparse attention cutoff using
+  parallel radix histograms and retains key order across partitions,
+  even at tied scores.
+* For greedy requests the target argmax determines each token. For sampling
+  the target draws once from its full filtered distribution, then follows
+  a matching child if present. An unmatched draw starts the next round.
+  No random draws are spent on unvisited rows. Plain decoding is a benchmark
+  control. The default sampler uses temperature 1, top-p 1 and min-p 0.005.
+
+## Reproduce the checks
+
+Stop the service before measurements. The runner takes
+`/tmp/abyss-ds41-gpu.lock` and uses the installed binary in Mantic's normal
+container. Solo logs, prompt logits and JSON go under `artifacts/nemochonk/`.
+Session measurements go under `artifacts/nemo-sessions-*/` with per-token
+timestamps and results in `results.jsonl`. Run the score checks separately
+from timing.
+
+```bash
+./tools/test.sh
+.venv/bin/python -m tools.bench_nemochonk --check-rows
+.venv/bin/python -m tools.bench_nemochonk --boundary 2048 --tokens 32 --check-rows
+.venv/bin/python -m tools.bench_nemochonk --tokens 56 --check-rows --reference /opt/Strata/build-nemochonk/strata-nemochonk
+.venv/bin/python -m tools.bench_nemochonk --contexts --tokens 32
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite parity --compare-placement
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite parity --cache-mib 96 --lengths 4092
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite anchor
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite spill
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite mixed
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite cached --arrivals
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite agents
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite solo --sessions 1
+```
+
+The reference option needs the original
+`NemoChonk-Nano-95B-A7B-Preview` folder beside the GGUF directory. It compares
+the last prompt logits on the same arithmetic, Python and Italian prompts.
+The checks require equal top tokens, KL at most 0.001 nats and absolute
+NLL change at most 0.01 nats on the reference top token. The paired run
+compares target-only, linear, tree and automatic modes with identical
+placement in one process. It resets the prompt cache between cases.
+`--check-rows` additionally compares all 262,144 FP32 scores before every
+draw to the plain run, byte for byte. It also checks the terminal draw.
+A benchmark that copies scores to the host includes that overhead.
+The boundary check starts four tokens before sparse attention takes over.
+Use `--boundary 4096` to test cache growth and the draft sliding window.
+
+The context run extends one repeated sequence. Its prompt times cover
+newly processed tokens, with reuse reported separately. The other expert
+policies are measurement controls. Specify both `--prefill` and `--decode`
+to compare `cpu`, `hip` and `mixed` against the default `ordered` layout.
+These policies have different reduction orders and may produce different
+logits. The service uses ordered execution for both phases.
+
+The four-slot `parity` suite checks both sampled and
+greedy decoders against independent solo runs. `--compare-placement` runs
+all routed experts on the Radeon for the controls. `--cache-mib` caps the
+dynamic GPU cache budget to force host spills. `anchor` uses one slot to
+compare DFlash2 and plain decoding after restoring the same prefix. It
+requires exact agreement against cold prefill for both conversation turns
+and raw extensions. `spill` runs one slot under a 64 MiB cap, verifies
+replay with host KV and checks memory reclamation after a replacement.
+`mixed` submits cold
+prompts during generation and accepts a list of time budgets in `--slices`.
+
+`cached` sweeps row budgets on repeated input, with optional prompt
+additions to a fourth agent while the others stream. `agents` starts with
+the solo control, fills the other three histories and measures multi-turn
+requests with the preceding generated answers. It renders each chat turn
+with the serving template, including removal of empty thinking markers.
+The `solo` command repeats
+the first part of `agents` with a different slot count. Both long suites process
+over a million tokens and can take over an hour each. Aggregate decode
+speed counts only tokens between the last first token and the first last
+token of the active streams. Turns per minute include prompt work. The
+timings include native transport and exclude HTTP and tokenization.
+
+## Comparing staged NemoChonk builds
+
+Keep the executable and matching HIP library for each build in a separate
+directory under the checkout. Both benchmark tools accept `--binary-dir`.
+The session tool also accepts `--staged` for `build-dev/src/nemochonk`.
+Neither option installs the engine. Each session run records both binary
+hashes, input token hashes, actual reuse, output IDs and timing data.
+
+By default, `throughput` tests one through the configured number of slots.
+Use `--sessions 1` for the one-slot configuration. At each concurrency
+level the suite sends independent fresh prompts
+with a one-token reply, repeats the cached prompts, then appends the
+generated answers and user questions through the chat template.
+With `--arrivals`, a separate cold prompt arrives after all one to three
+active decoders have produced eight tokens. The runner requires prompt
+progress while they generate. Mixed turns/min counts all completions
+through the last reply, including the new arrival. The mixed decode rate
+and gaps cover only the original streams.
+
+For example, with a baseline frozen in `artifacts/base`, run the following
+from the repository root. Choose new output names for each run.
+
+```bash
+bench=(.venv/bin/python -m tools.bench_nemochonk_sessions)
+args=(--suite throughput --lengths 4096 --arrivals --tokens 96 --repeats 3)
+"${bench[@]}" --binary-dir artifacts/base "${args[@]}" --out artifacts/before1
+"${bench[@]}" --staged "${args[@]}" --out artifacts/after1
+.venv/bin/python -m tools.assess_nemochonk --pair artifacts/before1 artifacts/after1
+cat serve/server.py serve/engine.py >artifacts/agent-source.txt
+"${bench[@]}" --staged --suite throughput --lengths 16384 32768 --arrivals \
+  --tokens 96 --repeats 3 --document artifacts/agent-source.txt --out artifacts/long1
+"${bench[@]}" --staged --suite cancel
+"${bench[@]}" --staged --suite capacity --tokens 96 --repeats 3
+```
+
+Pass multiple `--pair` arguments to compare separate processes. The tool
+checks the same cases, inputs, sampler choices, reuse, finish reasons and
+output tokens across runs. It reports medians within each process, then
+the median of paired percentage changes. Run both builds in alternating
+order. `capacity` grows four histories through 65,536, 131,072 and 261,120
+tokens, checks cached decode with the automatic controller, then fills
+four 262,144-token windows. `cancel` interrupts a cached extension while
+three other decoders run and verifies both the survivors and a retry.
+
+For cross-build score checks, run the same `parity` or `anchor` suite
+with `--export-controls` on both builds and compare the two `controls.bin`
+files with `cmp`. Each plain draw appends one 1 MiB FP32 row in fixture
+order, including any terminal draw. A baseline predating the export
+option needs the export instrumentation alone. Speculative draws are
+checked against the corresponding plain rows in each process.
+Keep these checks separate from the timing runs.
+
+## Staged throughput measurements on 20 December 2026
+
+These native measurements compare the ordered NemoChonk engine after
+the cache and API fixes with the optimized build. Both ran with DFlash2,
+the same MXFP4 target and four available slots on the same RTX 3090 and
+Radeon 8060S. Each cell gives baseline → optimized. The runs used three
+separate pairs of processes in baseline-first, optimized-first and
+baseline-first order. Each process measured one fresh group, three
+cached repeats, one arrival where a slot was free and three consecutive
+rendered follow-ups per session count. All paired input IDs, reused
+lengths, output IDs and finish reasons matched.
+
+The 4K run used the repeated Python prompt. The 16K and 32K runs used
+the Python source document above in one process per build and pair.
+Fresh means no prompt state was reused. The expert cache stays live
+across requests. Each decode or follow-up allowed 96 output tokens,
+with greedy and seeded sampling on alternating streams. Prompt rate
+counts input tokens through the last first token. Follow-up turns/min
+includes processing the preceding answer, scheduling and generation.
+Steady decode measures the common generation interval on exact repeats.
+
+| Input per session | Active | Fresh tok/s | Follow-up turns/min | Steady decode tok/s | Slowest follow-up TTFT, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 371 → 1018 | 31.4 → 37.2 | 57.8 → 62.9 | 367 → 206 |
+| 4,096 | 2 | 366 → 1235 | 36.2 → 44.8 | 78.6 → 90.4 | 795 → 416 |
+| 4,096 | 3 | 365 → 1137 | 41.9 → 55.2 | 100.1 → 117.8 | 1216 → 614 |
+| 4,096 | 4 | 366 → 1071 | 47.2 → 63.5 | 109.6 → 128.3 | 1656 → 822 |
+| 16,384 | 1 | 358 → 997 | 29.0 → 33.3 | 55.6 → 59.0 | 370 → 218 |
+| 16,384 | 2 | 351 → 1136 | 36.1 → 43.2 | 76.0 → 80.5 | 801 → 444 |
+| 16,384 | 3 | 351 → 1127 | 41.4 → 49.9 | 96.6 → 102.1 | 1231 → 696 |
+| 16,384 | 4 | 352 → 1126 | 42.4 → 52.9 | 98.3 → 106.1 | 1666 → 932 |
+| 32,768 | 1 | 350 → 1124 | 28.8 → 32.9 | 62.4 → 65.3 | 381 → 220 |
+| 32,768 | 2 | 347 → 1121 | 34.7 → 41.8 | 71.9 → 76.8 | 821 → 458 |
+| 32,768 | 3 | 349 → 1118 | 38.3 → 46.6 | 92.6 → 98.9 | 1250 → 725 |
+| 32,768 | 4 | 350 → 1114 | 42.6 → 52.9 | 95.3 → 103.5 | 1712 → 966 |
+
+In three additional pairs with `--sessions 1 --lengths 4096 32768` and
+the Python source, 4K prefill went from 357 to 864 tokens/s, follow-ups
+from 29.0 to 33.5 turns/min and decode from 53.7 to 56.9 tokens/s.
+At 32K the corresponding rates were 351 → 1,094, 29.3 → 32.6 and
+62.6 → 65.5. Every pair improved all three rates at each session count.
+
+### A new prompt while clients stream
+
+The incoming prompt uses the same length as the existing histories
+and requests eight tokens. First token is measured from its own submission.
+The p95 gap is the largest client p95 in a run. The table gives medians
+across process runs. Generation can finish before the arriving prompt
+does, so these rows describe a finite burst of requests.
+
+| Input | Existing streams | New first token, s | Existing decode tok/s | p95 gap, ms | All turns/min |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 12.59 → 4.78 | 25.8 → 45.3 | 92 → 56 | 9.37 → 24.08 |
+| 4,096 | 2 | 13.53 → 5.32 | 41.3 → 54.1 | 110 → 88 | 13.02 → 32.18 |
+| 4,096 | 3 | 13.99 → 6.00 | 55.4 → 69.5 | 113 → 93 | 16.79 → 38.26 |
+| 16,384 | 1 | 47.87 → 15.85 | 24.2 → 41.9 | 93 → 61 | 2.49 → 7.47 |
+| 16,384 | 2 | 49.28 → 16.64 | 40.0 → 50.2 | 116 → 92 | 3.63 → 10.61 |
+| 16,384 | 3 | 49.81 → 17.21 | 54.0 → 65.0 | 116 → 97 | 4.78 → 13.64 |
+| 32,768 | 1 | 95.41 → 30.52 | 27.7 → 32.3 | 103 → 82 | 1.25 → 3.90 |
+| 32,768 | 2 | 96.97 → 31.23 | 36.9 → 44.8 | 116 → 94 | 1.85 → 5.70 |
+| 32,768 | 3 | 97.61 → 31.89 | 53.1 → 61.2 | 119 → 99 | 2.45 → 7.42 |
+
+The largest measured step came from specializing the Radeon prefill kernels.
+A separate component check with one process per build grew from short prompts to
+three fresh 4K requests on the same repeated body. Their median rates
+were 368 tokens/s on the baseline, 846 with the Radeon prefill kernels,
+893 with expert promotion and intermediate head skipping, 946 with
+packed transfers and 1,244 with the complete build. All 15 prompt
+score vectors in each build matched. These are diagnostic measurements
+with a different cache history from the table above.
+
+### Numerical checks
+
+The baseline with export instrumentation and the staged engine produced
+byte-identical FP32 rows for 576 plain draws in `parity`, 304 in `anchor`
+and 192 in a second `parity` run with `--lengths 32768 --document
+artifacts/agent-source.txt`. Each of the 1,072 rows has 262,144 entries.
+All checks used matching inputs and cache states across builds. The
+staged engine also passed the
+four-stream placement and 96 MiB spill comparisons, 64 MiB one-slot
+reclamation, cancellation and retry, and the 2,048 and 4,096 boundary
+checks. All 1,488 speculative draws in the short original-shard suite
+matched the plain Mantic control. Against the three external shard
+prompts, all top tokens agreed, with maximum KL 0.00055 nats and
+maximum absolute NLL change 0.00551 nats.
+
+### Four long histories
+
+The capacity run used one process per build, with three cached repeats
+at each stage. All four histories grew together. The prompt sizes
+include the question and chat markers. Each next stage incorporates the
+preceding answers. These are aggregate overlapping decode rates in
+tokens/s. Each cell gives the median of three requests or groups.
+
+| Tokens per history | One active | Two active | Three active | Four active |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 54.8 → 61.9 | 69.6 → 78.3 | 89.8 → 100.7 | 93.8 → 106.6 |
+| 131,072 | 50.2 → 58.2 | 63.7 → 72.6 | 73.4 → 85.6 | 79.7 → 94.5 |
+| 261,120 | 46.9 → 51.6 | 54.2 → 58.3 | 63.4 → 71.9 | 71.6 → 81.5 |
+
+In the final single capacity check, four clients each reused 262,112
+tokens and produced 32 more. Aggregate throughput rose from 79.1 to
+88.5 tokens/s. The largest client p95 gap fell from 101 to 90 ms.
+Both runs retained two RTX expert slots per layer and used no additional
+host KV spill. Input IDs, reuse and output tokens matched throughout
+this run. Full score vectors were checked separately through 32K.
+These tests measure throughput and capacity on the stated prompts.
+They do not measure long-document recall or HTTP overhead.
+
+## Checks after the cache and API fixes
+
+On the RTX 3090 and Radeon 8060S, all 48 speculative runs matched six
+plain controls on 1,488 target draws, including their full score vectors.
+The three original-shard controls agreed on the top token. The largest
+KL was 0.00055 nats and the largest absolute change in NLL was 0.00551
+nats, within the thresholds above.
+
+The four one-slot turn-boundary cases reused 94, 511, 512 and 1,958
+tokens. All four 32-token continuations matched cold prefill exactly,
+including every target score. Four raw extensions also passed after
+replaying the unfinished block.
+
+The 12 short conversations from the review and 12 longer versions matched
+fresh decoding on every checked score and token. The short versions
+replayed their entire unfinished block. The longer versions actually
+restored 52–59 tokens each.
+
+With the dynamic GPU cache limited to 96 MiB, four sessions starting at
+4,092 tokens used at most 224 MiB of extra host storage. All 768
+speculative draws matched the solo controls, including every target score.
+This tests mapped KV. The artificial cap excludes any extra space that
+moving prompt snapshots would release, so those stay on the GPU.
+In the separate 64 MiB one-slot test, the 4,140-token prompt used 16 MiB
+of spill. Its repeat reused all 4,140 tokens. Replacing it with a short
+prompt returned the additional pinned allocation to zero.
+
+In a live API run, a forced weather tool followed by the result at
+default reasoning reused 979 of 1,000 tokens. The 21 new tokens took
+0.10 seconds to prefill. Truncating the tool input at 1, 2 or 4 output
+tokens returned HTTP 200 without a partial tool object.
+
+Four independent 2,174-token prompts each generated 96 tokens, two
+greedy and two sampled. Each follow-up reused 2,172 of 2,291 prompt
+tokens and processed 119. First-token times ranged from 1.47 to 1.69 s.
+All four exact repeats matched. With three cached streams and a new
+2,271-token prompt, the existing streams had p95 gaps of 108–110 ms
+between nonempty text chunks. The arriving prompt made progress and
+its first token took 10.37 s. A fifth request queued and completed.
+These are short-context checks on one machine.
+
+With `--suite agents --lengths 1024 --tokens 64 --repeats 1`, four
+follow-ups read 88 or 89 new tokens each. Aggregate decode reached
+119.7 tokens/s. The slowest first token took 1.33 s, and the largest
+per-stream p95 token gap was 54 ms. The synthetic document is much
+shorter than the long-window measurements below.
+
+## Earlier concurrent measurements on 20 December 2026
+
+The following measurements predate the cache and API fixes. In particular,
+the native follow-up test used to append generated IDs directly, retaining
+empty thinking markers that the API removes. Its reuse and timing figures
+do not describe current API follow-ups.
+
+These are synthetic capacity and timing tests on the RTX 3090 and Radeon
+8060S. Each agent has its own rotated, repeated Python prompt body. This
+doesn't establish the quality of long-document recall. Unless specified,
+rates are medians across three runs. Gaps are measured between individual
+token events at the native process boundary. The p95 column takes the
+largest per-stream p95 across those runs.
+
+### Choosing the verification budget
+
+In the initial four-stream sweep, all four prompts were already cached.
+Each cell gives aggregate overlapping tokens/s and p95 gap in ms. The sweep
+predates the parallel sparse cutoff search and the shared activation
+rounding thresholds. These measurements informed the scheduler defaults.
+
+| Approximate history per agent | 8 rows | 12 rows | 16 rows |
+| ---: | ---: | ---: | ---: |
+| 65,536 | 89.8 / 74 | 86.4 / 91 | 88.4 / 104 |
+| 131,072 | 73.2 / 91 | 84.5 / 111 | 85.8 / 125 |
+| 261,120 | 57.5 / 120 | 62.1 / 142 | 67.3 / 159 |
+
+Eight rows gave the best short-context result. At the longest context,
+sixteen rows raised throughput but exceeded the 150 ms p95 target.
+
+### Earlier four-slot build
+
+The `agents` run used automatic DFlash2, four slots and 261,330 or
+261,331 cached tokens per agent. Each steady request generated 128
+greedy tokens. First token is the median of the slowest client in each
+group, measured from sending its input IDs. Rates for individual
+sessions are medians, so their sum can differ from the aggregate.
+
+| Streams | Aggregate tok/s | Individual tok/s | First token | p95 / max gap | Turns/min |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1 | 57.1 | 57.1 | 51 ms | 48 / 51 ms | 26.4 |
+| 2 | 69.0 | 34.5, 34.5 | 104 ms | 78 / 82 ms | 32.4 |
+| 3 | 77.4 | 20.1, 26.8, 30.4 | 144 ms | 88 / 89 ms | 35.2 |
+| 4 | 84.2 | 18.5, 21.4, 23.0, 21.4 | 149 ms | 98 / 100 ms | 39.0 |
+| 4 follow-ups | 99.2 | 23.4, 30.7, 19.3, 25.4 | 775 ms | 99 / 120 ms | 40.1 |
+
+Each four-stream repeat shared 59–64 verification rounds per client.
+The three follow-up turns included each agent's own generated answer.
+Only 25 or 26 tokens needed fresh processing on each turn. The generated
+content and draft acceptance can change between turns.
+
+In a separate capacity check, four simultaneous requests each reused
+262,112 tokens and generated 32 more. Two used greedy decoding and two
+sampled. Together they reached 94.4 tokens/s with a worst p95 gap of
+99 ms and a maximum gap of 101 ms. The mapped BF16 caches occupied 10 GiB
+on the RTX, leaving three resident expert ranks per routed block. No
+additional spill was necessary. The host embedding table and recurrent
+checkpoints remain in use. This check uses the native interface, which
+can fill the eight positions reserved by the API.
+
+The live API check combined two OpenAI and two Anthropic streaming
+requests. A fifth client queued and completed when a slot opened.
+Disconnecting one stream cancelled that request after eight tokens.
+The three remaining clients matched their uninterrupted replies.
+The check also covered reasoning, seeded sampling, forced tool calls
+and a tool result. The tool follow-up reused 1,237 of 1,260 input tokens.
+
+### A new prompt during decoding
+
+The benchmark submitted a cold prompt once every existing stream had
+emitted at least eight tokens. There were three 4,096-token runs and
+one 32,768-token run per group size. Rate and gaps cover the existing
+streams. The last column gives the minimum number of progress reports
+from the new prompt before any original request finished. Reports mark
+an interrupted chunk or a completed chunk.
+
+| Streams | New tokens in prompt | Aggregate tok/s | p95 / max gap | New first token | Progress reports |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,096 | 25.7 | 100 / 107 ms | 13.7 s | 54 |
+| 1 | 32,768 | 25.6 | 101 / 106 ms | 96.1 s | 54 |
+| 2 | 4,096 | 40.6 | 116 / 118 ms | 15.6 s | 52 |
+| 2 | 32,768 | 39.9 | 116 / 118 ms | 103.3 s | 52 |
+| 3 | 4,096 | 48.1 | 125 / 133 ms | 17.2 s | 56 |
+| 3 | 32,768 | 48.0 | 125 / 132 ms | 110.6 s | 59 |
+
+In the preceding run, two and three streams saw p95 gaps of 177 and
+187 ms respectively. Profiling found intermittent high costs on the
+Radeon input path starting at six latent rows. In one process the median
+time to verify eight rows dropped from 115 to 45 ms when the Radeon
+read mapped inputs directly. Bulk prefill was slower with direct reads.
+The installed helper limits each input upload to 15 KiB for batches of
+up to 128 rows and retains large transfers for longer chunks. Across
+the two complete runs all 9,891 emitted token IDs matched. Timing varies
+by process and workload. The 150 ms target is a measurement goal.
+
+### One active client
+
+The same build ran with one and four slots. Each row pools the three
+64-token additions following the initial fill or extension. Decode rate
+divides total tokens after the first by total native decode time. This
+weights longer answers more heavily than short responses that stop
+early. First-token latency is the median including native transport.
+
+| Starting tokens | 1 slot tok/s | 4 slots tok/s | 1 slot first token | 4 slots first token |
+| ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 61.4 | 62.3 | 209 ms | 208 ms |
+| 131,072 | 71.5 | 71.0 | 223 ms | 221 ms |
+| 261,120 | 65.8 | 71.7 | 253 ms | 251 ms |
+
+Across all twelve requests, including the three history fills, all 1,295
+generated tokens matched. The largest observed slowdown from enabling
+four slots was 0.8%. These runs used one process per configuration, so
+the result at 261,120 tokens may include variation between processes.
+The four-slot configuration held five more expert ranks per routed block
+because it maps embeddings from host memory. The initial 65,536-token
+prompt took 176.3 seconds to first token with four slots and 178.2 seconds
+with one slot. Subsequent history fills reused prior input.
+
+### Numerical checks on the earlier four-slot build
+
+The 54-run test used a 56-token limit and included greedy and seeded
+sampling. All 48 speculative runs matched their six plain controls in
+token IDs and every FP32 score on 1,488 visited rows, including terminal
+draws. Strata loaded the four original shards independently and verified
+the same input IDs. Its top token matched on each of the three last
+prompt rows. The table gives KL from the shard distribution to the
+GGUF distribution and the GGUF's change in NLL on the shard top token.
+
+| Prompt | KL in nats | Change in NLL in nats |
+| --- | ---: | ---: |
+| Arithmetic | 0.000195 | −0.000629 |
+| Python | 0.000126 | −0.005503 |
+| Italian | 0.000549 | −0.001804 |
+
+A hardware diagnostic checked every nonnegative FP32 bit pattern below
+64 against the CPU's BF16 rounding thresholds for the clamped activation.
+Direct GPU evaluation missed 1,027 cases on CUDA and 921 on HIP. The
+shared thresholds produced zero mismatches on both devices across
+1,115,684,864 inputs each. A separate GPU check compared sparse index
+selection with a CPU sort for tied and random scores, branched paths,
+mixed lengths up to 262,144 and batches up to 16 rows.
+
+The placement test started four independent streams at each of 96,
+2,044 and 4,092 prompt tokens. Two were greedy and two sampled. Plain
+controls ran all routed experts on the Radeon. The normal placement
+matched the controls on all 2,304 jointly generated tokens and 576
+additional cold-start tokens, including the full score vectors. These
+checks crossed the sparse attention switch and the first KV growth
+and draft window boundaries.
+
+With the dynamic RTX budget artificially capped at 96 MiB, the four
+4,092-token controls forced up to 7,802 MiB of host allocations for
+snapshots and KV buffers. All 768 subsequent speculative draws across
+the four clients matched the solo score vectors and token IDs. This
+exercise measures spill correctness under memory pressure. It does
+not predict performance at full context with host-resident KV.
+
+**Earlier cache discrepancy.** With the same prefix restored, DFlash2
+matched plain decoding on every score and token for four 32-token
+continuations. A separate cold run can use different matrix shapes and
+group expert operations differently when the prefix ends inside a
+512-token prefill chunk. On repeated synthetic input, this changed the
+first greedy token for two of the four prompts. The table compares the
+last prompt row of a cold run with the restored prefix plus 34 new tokens.
+
+| Reused tokens | KL in nats | Same 32 generated IDs |
+| ---: | ---: | :--- |
+| 94 | 0.2547 | Yes |
+| 511 | 2.6431 | No |
+| 512 | 0 | Yes |
+| 1,958 | 2.1000 | No |
+
+The new block boundary and replay checks above cover the tested
+extensions. Broader sampling coverage and long-context comparisons
+with the original shards remain unqualified.
+
+## Earlier single-session measurements on 20 December 2026
+
+On the RTX 3090 and Radeon 8060S, the ordered kernel loaded 108 of 512
+experts per routed block on the RTX at short context. The following
+single-session runs used one warm process, 512-token prefill chunks and
+fresh prompts. Each cell reports one run, so small differences can be noise.
+The first-token column measures the automatic mode from the start of
+native prompt processing through the first token. It includes a prompt
+logit dump and excludes model loading, tokenization, HTTP and queue time.
+Decode rates count tokens after the first. The timing sweep used active
+OpenMP waiting. The service uses passive waiting to avoid spinning at idle.
+
+| Prompt | In / out | First token | Plain tok/s | Linear 1 | Linear 2 | Tree 5 | Auto |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python, greedy | 24 / 56 | 98 ms | 57.1 | 65.9 | 82.9 | 82.8 | 85.6 |
+| Italian, greedy | 18 / 46 | 83 ms | 55.7 | 54.1 | 50.3 | 42.7 | 53.9 |
+| Python, sampled | 24 / 56 | 106 ms | 53.8 | 63.6 | 76.5 | 84.8 | 87.8 |
+| Italian, sampled | 18 / 22 | 84 ms | 51.8 | 45.4 | 42.9 | 37.2 | 46.7 |
+| Repeated text, greedy | 512 / 36 | 1.50 s | 56.1 | 67.7 | 74.1 | 86.6 | 74.2 |
+| Repeated text, greedy | 4,096 / 24 | 12.05 s | 56.2 | — | — | 76.1 | 78.9 |
+
+Sampling used temperature 0.8, top-p 0.95, min-p 0.005 and seed 777.
+DFlash2 helped most with predictable continuations. The Italian requests
+show the cost of keeping it active when few proposals match. The controller
+can also spend several rounds discovering the faster shape.
+
+For context, the local Strata build with MTP depth 2 reported 195 ms prefill
+and 59.7 tok/s on the same GGUF and 24-token greedy Python request. It used
+one GPU, 14 CPU threads, 2 GiB reserved VRAM and no expert profile.
+Each engine reports its own times. The local Project Maya CUDA executable
+rejected this GGUF with an unsupported configuration error. TensorFold
+was a source reference only.
+
+### API run
+
+The local Podman service took about 44 seconds to become ready. For the
+19-token arithmetic prompt, native prompt processing took 170.2 ms on
+the first request, 0.6 ms on an immediate repeat with all 19 tokens reused
+and 82.5 ms on a fresh request after other activity. These are service
+timings from the completion responses. The run covered low-effort reasoning,
+forced and automatic tool calls, streaming, seeded sampling, one queued
+client and cancellation on disconnect. The next request after cancellation
+returned the correct arithmetic result.
+
+### Growing one sequence
+
+The earlier engine used the service environment for this run, with passive
+OpenMP waiting and DFlash2 in automatic mode. Each extension used a synthetic
+repetition of the Python prompt body and requested 32 greedy output tokens.
+The three timing columns measure only the new extension and its response.
+The repeated input tests capacity and prefix reuse. It does not measure
+recall or the quality of an answer about a long document.
+
+| Prompt tokens | Reused | Prompt seconds | New prompt tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 0 | 1.42 | 361.4 | 47.6 |
+| 4,096 | 512 | 9.37 | 382.3 | 48.8 |
+| 32,768 | 4,096 | 75.69 | 378.8 | 48.2 |
+| 131,072 | 32,768 | 263.53 | 373.0 | 57.2 |
+| 262,104 | 131,103 | 360.54 | 363.3 | 64.9 |
+
+The final extension reused 31 matching output tokens from the previous
+request in addition to its 131,072 prompt tokens. It processed 131,001 new
+tokens. The 32 output tokens and eight reserved positions filled the
+configured 262,144-token budget.
+
+### Earlier numerical checks
+
+The single-session build passed the 54-run paired check with a 56-token limit.
+All 48 speculative runs matched their six plain controls in generated IDs
+and every FP32 score on 1,488 visited rows, including the final draws. This
+covers three short prompts with greedy decoding and one sampling seed.
+Another eight runs began with 2,044 prompt tokens and crossed the switch
+to sparse attention. The six speculative runs matched their two plain
+controls on all 192 generated tokens and their full score vectors.
+
+Separately, Strata loaded the original four shards with one CPU worker,
+expert profiling disabled and no expert residency or promotion. All three
+top tokens matched. The GGUF and shard scores differed slightly.
+
+| Last prompt row | KL in nats | Change in NLL in nats |
+| --- | ---: | ---: |
+| Arithmetic | 0.000156 | −0.001304 |
+| Python | 0.000289 | +0.009930 |
+| Italian | 0.000216 | −0.002857 |
+
+An earlier kernel sweep found larger changes for the Python prompt.
+The CPU, vectorized HIP and mixed paths changed NLL by +0.0133, +0.0247
+and +0.0247 nats respectively. This is why the service keeps the ordered
+FP32 reductions even where the alternatives prefilled faster.
+
+These checks cover specific trajectories. They leave broader prompt
+coverage, other sampling seeds and long-context agreement against the
+original shards unqualified. The build remains marked unqualified.

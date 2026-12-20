@@ -1,4 +1,4 @@
-# Mantic: DS4.1 on RTX 3090 + Radeon 8060S.
+# Mantic: DS4.1 and NemoChonk on RTX 3090 + Radeon 8060S.
 cmake_minimum_required(VERSION 3.24)
 project(mantic VERSION 0.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -11,7 +11,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES 
   message(FATAL_ERROR "Mantic requires the supported Linux x86_64 host")
 endif()
 option(MANTIC_ENABLE_CUDA "Build the native engine and HIP lane" ON)
-option(MANTIC_BUILD_TESTS "Build retained DS4.1 checks" ON)
+option(MANTIC_BUILD_TESTS "Build native engine checks" ON)
 option(MANTIC_WERROR "Treat compiler warnings as errors" OFF)
 foreach(unsupported MANTIC_ENABLE_HIP MANTIC_ENABLE_NPU MANTIC_ENABLE_NPU_SHADOW MANTIC_PORTABLE)
   if(${unsupported})
@@ -48,6 +48,7 @@ if(MANTIC_ENABLE_CUDA)
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
+  add_subdirectory(src/nemochonk)
   set(_mantic_gpu_runtime_target CUDA::cudart)
   set(_mantic_gpu_blas_target CUDA::cublas)
   set(_mantic_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

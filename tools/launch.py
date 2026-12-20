@@ -119,7 +119,13 @@ def check(cfg, *, need_image=True):
         errors.append(str(e))
     if not Path("/dev/kfd").exists():
         errors.append("HIP /dev/kfd is unavailable")
-    from serve.server import amd_gpu_nodes
+    from serve.server import amd_gpu_nodes, sampling_defaults_from_config
+
+    if cfg.get("checkpoint") == "nemochonk":
+        try:
+            sampling_defaults_from_config(cfg)
+        except SystemExit as exc:
+            errors.append(str(exc))
 
     nodes = amd_gpu_nodes()
     if not any(node.get("arch") == "gfx1151" for node in nodes):
@@ -137,10 +143,11 @@ def check(cfg, *, need_image=True):
         "ready": not errors,
         "variant": cfg["variant"],
         "checkpoint": cfg.get("model", "base"),
-        "engram": cfg.get("engram", "iq4_nl"),
+        "engram": None if cfg.get("checkpoint") == "nemochonk" else cfg.get("engram", "iq4_nl"),
         **({"engram_format": cfg["engram_format"]} if cfg.get("layout_1214") else {}),
         "model": cfg["model_name"],
         "context": cfg["max_context"],
+        **({"sessions": cfg["nemochonk_sessions"]} if cfg.get("checkpoint") == "nemochonk" else {}),
         "context_pool": cfg.get("context_pool", cfg["max_context"]),
         "dynamic_pool": cfg.get("dynamic_pool", True),
         "dynamic_kv": cfg.get("dynamic_kv", True),
@@ -196,7 +203,8 @@ def command(cfg, config):
     external = {Path(cfg[k]).resolve() for k in ("model_dir", "draft_dir")}
     # every folder the pack reads a shard from (--small: the Engram file in the base model's folder)
     from tools.shard_manifest import read_manifest
-    external |= {source.resolve().parent for _, source in read_manifest(cfg["args"][1])}
+    if cfg.get("checkpoint") != "nemochonk":
+        external |= {source.resolve().parent for _, source in read_manifest(cfg["args"][1])}
     if cfg["variant"] == "ablate":
         external.add(Path(cfg["overlay_file"]).resolve().parent)
     if cfg.get("mmproj_file"):   # (the vision encoder's projector: serve/vision.py)

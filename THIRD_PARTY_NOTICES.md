@@ -65,3 +65,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## NemoChonk Nano
+
+The [Strata subset](src/nemochonk/strata) includes its
+[MIT license](src/nemochonk/strata/LICENSE) and
+[notices](src/nemochonk/strata/NOTICE.md). Mantic adapted the GGUF reader,
+CUDA kernels, cache allocation code and sampler for a single RTX 3090.
+Changes include branch-specific recurrent history and sparse attention,
+stable top-k selection and deterministic sampling tie breaks.
+
+The [TensorFold subset](src/nemochonk/tensorfold) is distributed under the
+[Apache License 2.0](src/nemochonk/tensorfold/LICENSE). Mantic extracted the
+BF16 CUDA helpers and DFlash2 kernels and adapted the forward pass in
+`src/nemochonk/dflash.cu` for Ampere and cuBLAS.
+See [sources.lock.yaml](sources.lock.yaml) for both revisions.

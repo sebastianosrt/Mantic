@@ -196,7 +196,9 @@ def load_progress() -> dict:
 
 def load_line(line: str) -> None:
     """One engine-log line into LOADING (the warm-up of each GPU's expert tiers, in GB)."""
-    if m := WARMING_LINE.search(line):
+    if match := re.search(r"\[nemo\] loaded (\d+)/(\d+) blocks", line):
+        LOADING.update(stage="weights", text=line.strip())
+    elif m := WARMING_LINE.search(line):
         LOADING["parts"][int(m.group(2))] = (float(m.group(3)), float(m.group(4)))
         LOADING["stage"], LOADING["text"] = "warming", line.split("glm fast: ", 1)[-1].strip()[:160]
     elif m := WARMED_LINE.search(line):
@@ -264,6 +266,8 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
 
 def engine_model_path(args: list[str]) -> str:
     """The model the engine's arguments name, for /props: `--native`, `--glm-pack` (GLM, V4.1, Ornith) or `--pack`."""
+    if "--model" in args[:-1]:
+        return args[args.index("--model") + 1]
     paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--glm-pack", "--pack")}
     return paths.get("--native") or paths.get("--glm-pack") or paths.get("--pack", "pack/full")
 
@@ -605,6 +609,11 @@ class ManticEngine:
             last.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 12:                                  # the drafter's verify steps (tokens a step = generated / it)
             last.update(spec_rounds=int(f[11]))
+        if len(f) >= 14 and Path(self.spawn[0]).name == "mantic-nemochonk":
+            last.update(draft_ms=float(f[12]), verify_ms=float(f[13]))
+            if len(f) >= 19:
+                last.update(joint_rounds=int(f[14]), peak_batch=int(f[15]), kv_bytes=int(f[16]),
+                            host_bytes=int(f[17]), hot_ranks=int(f[18]))
         self.last = last
         return last
 
@@ -663,7 +672,7 @@ class ManticEngine:
         hist.append(st)
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, *, nemo=False) -> str:
         keys = ""
         t = sampling.get("temperature")
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
@@ -682,6 +691,8 @@ class ManticEngine:
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
             # sampler key goes (with only a config's top_p the engine took its sampled path: not deterministic)
+            if nemo:
+                return " temperature=0" + think
             return " temperature=0" + think + tune_keys + ManticEngine.projection_key(sampling) + \
                 ManticEngine.uncensor_key(sampling)
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -697,10 +708,15 @@ class ManticEngine:
             tk = 0                                     # (none given: no top-k)
         # 0 is no top-k: with top_p 1 and no min_p the engine draws over the whole vocabulary (else over its widest
         # shortlist, 64); 1..64 as given; a wider list is that shortlist
-        keys += f" top_k={tk if tk <= 64 else 64}"
+        keys += f" top_k={tk if nemo or tk <= 64 else 64}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        if isinstance(mp, (int, float)) and (0.0 < float(mp) <= 1.0 or (nemo and mp == 0)):
             keys += f" min_p={float(mp)!r}"
+        if nemo:
+            seed = sampling.get("seed")
+            if isinstance(seed, int) and seed >= 0:
+                keys += f" seed={seed}"
+            return keys + think
         rp = sampling.get("repetition_penalty")
         rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
@@ -792,7 +808,8 @@ class ManticEngine:
                 streams[rid] = src
         else:
             src, streams = self.lines, None
-        head = f"GEN {int(max_new)}{' rid=' + rid if rid else ''}{img}{self.sampling_keys(sampling or {})}"
+        nemo = Path(getattr(self, "spawn", [""])[0]).name == "mantic-nemochonk"
+        head = f"GEN {int(max_new)}{' rid=' + rid if rid else ''}{img}{self.sampling_keys(sampling or {}, nemo=nemo)}"
         stop_line = f"STOP {rid}\n" if rid else "STOP\n"
         done = False
         try:

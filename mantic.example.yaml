@@ -15,7 +15,12 @@ overlay_file: models/overlay/attention.gguf
 # Selecting a download leaves default_model unchanged.
 # default_model: base
 # Use ./mantic serve --model <name> to start one. Press a in ./mantic.sh to add an existing folder.
+# The picker detects the NemoChonk GGUF directory beside model_dir.
+# To use a different location, add its folder below and name the DFlash2 folder here.
+# nemochonk_draft_dir: ~/models/NemoChonk-Nano-95B-A7B-DFlash2
+# nemochonk_sessions: 4  # 1–4 independent histories, each up to min(max_context, 262144)
 # models:
+#   nemochonk: ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF
 #   1214-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
 #   1214-standard-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS
 #   1214-unsloth-iq1_m: models/DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/UD-IQ1_M

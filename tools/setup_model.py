@@ -100,6 +100,9 @@ def pending(cfg):
     when its files are no longer the ones it was built from. A calibration follows a new pack (it is bound to the
     pack's files) and is made when none fits."""
     try:
+        if cfg.get("checkpoint") == "nemochonk":
+            mantic_config.nemochonk.assets(cfg, verify=False)
+            return [], None
         shards, engrams = model_files(cfg)
     except ValueError as e:
         return [], str(e)
@@ -131,6 +134,8 @@ def pending(cfg):
 def pack_command(cfg, config):
     """The pack's build, as a command (tools/prepare_assets.py; no GPU). A pack that is there is one `pending` found
     stale: it is moved aside first, never deleted (<pack>.stale-<time> beside it)."""
+    if cfg.get("checkpoint") == "nemochonk":
+        raise ValueError("NemoChonk loads the GGUF directly and has no pack")
     pack = Path(cfg["args"][1])
     if pack.exists():
         pack.rename(pack.with_name(f"{pack.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}"))
@@ -251,6 +256,10 @@ def inspect_folder(folder, base_dir):
     quant label - or a ValueError saying why it cannot be one."""
     from tools.gguf_reader import GGUFFile
     folder = Path(folder).expanduser().resolve()
+    nemo = mantic_config.nemochonk
+    if (folder / nemo.GGUF).is_file():
+        model = folder / nemo.GGUF
+        return dict(folder=folder, shards=[model], engrams=[], bytes=model.stat().st_size, quant=nemo.LABEL)
     if folder.is_dir() and not any(folder.glob("*-00001-of-*.gguf")):
         choices = sorted({p.parent for p in folder.glob("*/*-00001-of-*.gguf") if SHARD.fullmatch(p.name)})
         if len(choices) > 1:

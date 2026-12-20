@@ -6,9 +6,9 @@ import urllib.request
 import urllib.error
 
 
-def completion(url, messages, *, api_key="", thinking=True):
+def completion(url, messages, *, api_key="", thinking=True, model="ds41"):
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions",
-        data=json.dumps({"model": "ds41", "messages": messages, "stream": True,
+        data=json.dumps({"model": model, "messages": messages, "stream": True,
                          "reasoning_effort": "high" if thinking else "none"}).encode(),
         headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
     with urllib.request.urlopen(req, timeout=3600) as response:
@@ -41,7 +41,7 @@ def chat(cfg, prompt=None):
         pass
     messages, thinking = [], True
     if prompt is None:
-        print("Mantic / ds41 — /help for commands; Ctrl+C cancels the current answer.")
+        print(f"Mantic / {cfg['model_name']} — /help for commands; Ctrl+C cancels the current answer.")
     try:
         while True:
             try:
@@ -85,7 +85,7 @@ def chat(cfg, prompt=None):
             try:
                 host = "127.0.0.1" if cfg["host"] in ("0.0.0.0", "::") else cfg["host"]
                 for kind, piece in completion(f"http://{host}:{cfg['port']}", messages,
-                        api_key=cfg.get("api_key") or os.environ.get("MANTIC_API_KEY", ""), thinking=thinking):
+                        api_key=cfg.get("api_key") or os.environ.get("MANTIC_API_KEY", ""), thinking=thinking, model=cfg["model_name"]):
                     if kind != phase:
                         print("\n" + ("thinking> " if kind == "reasoning" else "assistant> "), end="", flush=True)
                         phase = kind
