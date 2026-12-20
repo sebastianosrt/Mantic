@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 
-from mantic_config import ROOT, SHARD, draft_path, load, model_files, pack_dir, validate_assets, verify_1214
+from tools import flash1214
+from mantic_config import ROOT, SHARD, is_maya, load, model_files, pack_dir, validate_assets, verify_1214
 from tools.ds41_overlay import build_overlay
 from tools.shard_manifest import write_manifest, write_source_hashes
 from tools.source_integrity import stamped_hash
@@ -35,10 +36,11 @@ def hashing(sources, every=2.0):
 def prepare(cfg):
     shards, engrams = model_files(cfg)
     if cfg.get("checkpoint") == "1214":
-        sources = [*shards, *engrams, draft_path(cfg)]
-        if cfg.get("mmproj_file"):
-            sources.append(Path(cfg["mmproj_file"]))
+        sources = [*shards, *engrams, *flash1214.companions(cfg)]
         verify_1214(cfg, sources, prepare=True, progress=hashing(sources))
+        if is_maya(cfg):
+            from tools.maya_companions import prepare_cache
+            prepare_cache(Path(cfg["draft_dir"]), shards[0], bool(cfg.get("mmproj_file")))
     if any(not engram.is_file() or engram.is_symlink() for engram in engrams):
         raise ValueError('Engram must be a standalone regular file')
     pack = pack_dir(cfg, ablate=False)   # the pack as converted (--ablate's is built over it, below)
@@ -47,9 +49,10 @@ def prepare(cfg):
         if staging.exists():
             raise ValueError(f'Incomplete earlier pack preparation: {staging}')
         try:
-            # (an added model whose folder has the set's last shard: the converter finds the Engram table there
-            #  itself, and naming the file again would give it the table twice)
-            own = len(engrams) == 1 and engrams[0].parent == shards[0].parent and SHARD.fullmatch(engrams[0].name)
+            # iq_pack discovers every numbered shard, including both Maya table shards.
+            first = SHARD.fullmatch(shards[0].name)
+            own = all(p.parent == shards[0].parent and (match := SHARD.fullmatch(p.name))
+                      and match['prefix'] == first['prefix'] and match['total'] == first['total'] for p in engrams)
             named = [] if own else [arg for engram in engrams for arg in ('--engram', str(engram))]
             subprocess.run([sys.executable, str(ROOT / 'tools/iq_pack.py'), '--gguf',
                             str(shards[0]), '--out', str(staging), *named, '--compat-bf16'], check=True)

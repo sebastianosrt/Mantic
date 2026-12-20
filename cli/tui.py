@@ -49,6 +49,7 @@ from cli.tui_look import (ACCENT, ACCENT_TEXT, DANGER, EDGE, FAINT, INK, LINE, M
                           splash, styled, title)
 from tools import restore_assets, setup_model
 from tools.hub_download import disk_space
+from tools.flash1214 import LAYOUTS
 
 # the flow's steps as tabs, then Mantic running: its dashboard, its log
 STEPS = {1: "Model", 2: "Pack", 3: "Calibration", 4: "Start", 5: "Dashboard", 6: "Log"}
@@ -192,7 +193,8 @@ def engram_rows(config, model: str) -> list:
 def engram_option(row: dict) -> tuple:
     size = f"{row['bytes'] / 1e9:,.0f} GB" if row["bytes"] else "–"
     about = (row["where"] or "") + (f" - {row['blocked']}" if row["blocked"] else "")
-    return (f"{row['name']:<14} {row['quant']:<8} {size:>7}   {'default' if row['default'] else '':<7}",
+    name = "own" if row["name"] == OWN_ENGRAM and row["quant"] in ("Q5_K", "Q6_K") else row["name"]
+    return (f"{name:<14} {row['quant']:<8} {size:>7}   {'default' if row['default'] else '':<7}",
             state_text(row), about)
 
 
@@ -217,37 +219,42 @@ class Quit(Exception):
     """Quit was picked: the screen closes, nothing runs."""
 
 
-DOWNLOADS = [
-    (restore_assets.FLASH_1214, "Flash 1214 IQ2_XXS", ["--1214"]),
-    ("base", "Flash 1017 Base IQ2_XXS", []),
-    ("small", "Flash 1017 Small IQ1_M", ["--small"]),
-    ("coder", "Flash 1017 Coder IQ2_XXS", ["--coder"]),
-]
-
-
 def download_model(ui, config):
     """Download, verify and select a pinned model, with the Engram that came with it."""
+    catalog = restore_assets.catalog()
+    models = list(catalog["models"].items())
+    width = max(len(spec["label"]) for _, spec in models)
     options = []
-    for model, label, _ in DOWNLOADS:
+    for model, spec in models:
+        label = spec["label"]
         try:
-            plan = restore_assets.inventory(config, model)
+            plan = restore_assets.inventory(config, model, entries=catalog)
             size = sum(a.size for a in plan.files)
-            options.append((label.ljust(26), f"{size / 1e9:.1f} GB", str(plan.folder)))
+            options.append((label.ljust(width), f"{size / 1e9:.1f} GB", str(plan.folder)))
         except (OSError, ValueError) as e:
             options.append((label, "unavailable", str(e)))
     pick = ui.choose("Download a model", ["Full sizes include the Engram and DSpark. Existing files are verified."],
                      options + [("Back", None, "")], 0, keys={"b": len(options)})
     if pick == len(options):
         return None
-    model, label, flags = DOWNLOADS[pick]
-    plan = restore_assets.inventory(config, model)
-    space = disk_space(plan.files)
-    if model == restore_assets.FLASH_1214:
+    model, spec = models[pick]
+    label = spec["label"]
+    plan = restore_assets.inventory(config, model, entries=catalog)
+    layout = LAYOUTS.get(model)
+    extra = 0
+    if layout and layout.maya:
+        from tools.maya_companions import cache_bytes
+        extra = cache_bytes(plan.folder.parent, any(a.filename in layout.vision for a in plan.files))
+    space = disk_space(plan.files, reservations=[(plan.folder.parent, extra)]) if extra else disk_space(plan.files)
+    if plan.checkpoint == 1214:
         destination = f"{plan.folder}\nCompanion files go in its parent folder."
     else:
         destination = "\n".join(dict.fromkeys(str(a.path.parent) for a in plan.files))
-    summary = "\n".join(f"{need / 1e9:.2f} GB to download · {free / 1e9:.2f} GB free"
+    purpose = "needed" if extra else "to download"
+    summary = "\n".join(f"{need / 1e9:.2f} GB {purpose} · {free / 1e9:.2f} GB free"
                         + (f" on {where}" if len(space) > 1 else "") for where, need, free in space)
+    if extra:
+        summary += f"\nIncludes {extra / 1e9:.2f} GB for the shared Maya companion cache."
     if any(need > free for _, need, free in space):
         ui.ask(f"Insufficient disk space for {label}.\n{summary}", ["Back"], "Back")
         return None
@@ -255,7 +262,7 @@ def download_model(ui, config):
     if ui.ask(question, ["y", "n"], "n") != "y":
         return None
     ui.say(f"Restoring {label} ...")
-    code = command(ui, [sys.executable, "-m", "tools.restore_assets", "--config", str(config), *flags])
+    code = command(ui, [sys.executable, "-m", "tools.restore_assets", "--config", str(config), "--model", model])
     if code:
         ui.ask("Download or verification failed. See the output above. Press d again to resume.", ["Back"], "Back")
         return None
@@ -282,7 +289,7 @@ def add_model(ui, config):
         return f"{value} is a model already" if value in known else None
     folder = ui.text("Add a model folder",
                      "Choose a DeepSeek V4.1 Flash shard folder or its parent if it has one quantization. "
-                     "1214 IQ2_XXS needs all seven shards. A 1017 model can use the installed Engram table.",
+                     "1214 needs all shards and its own companions. A 1017 model can use the installed Engram table.",
                      str(Path(base["model_dir"]).parent) + "/", folder_problem, folders=True)
     if folder is None:
         return None
@@ -293,8 +300,8 @@ def add_model(ui, config):
     if name is None:
         return None
     setup_model.register_model(config, name, found["folder"])
-    ui.ok(f"{name} added: {found['folder']} ({size}; the Engram table from {found['engram']}), saved in "
-          f"{Path(config).name}")
+    tables = ", ".join(str(p) for p in found["engrams"])
+    ui.ok(f"{name} added to {Path(config).name} ({size}). Engram files are {tables}")
     return name
 
 
@@ -341,11 +348,11 @@ def pick_model(ui, config, default=None):
     added shows the list again.  The Engram is asked for when there is more than the checkpoint's own."""
     while True:
         try:
-            removed = setup_model.prune_missing_models(config, keep=(restore_assets.FLASH_1214,))
+            removed = setup_model.prune_missing_models(config, keep=restore_assets.catalog()["models"])
             if removed:
                 ui.ok("Removed missing model folders from the list — " + ", ".join(removed))
         except (OSError, ValueError) as e:
-            ui.ok(f"Could not update the model list in {Path(config).name}. {e}")
+            ui.warn(f"Could not update the model list in {Path(config).name}. {e}")
         rows = model_rows(config)
         actions = {
             "d": ("Download a model ...", None, "Download a supported Flash model from Hugging Face and start it."),
@@ -442,8 +449,9 @@ def set_up(ui, config, row, table, port=None):
     if "pack" in steps:
         ui.step(PACK, "Pack")
         ui.say(f"Building the pack of {said} ...")
-        ui.say("Every file without a current hash is read once to hash it (minutes for a model's shards); about "
-               "350 MB are written beside the shards. No GPU.")
+        ui.say("Hashing unverified files takes several minutes. Allow up to 600 MB for the pack beside the shards.")
+        if mantic_config.is_maya(cfg):
+            ui.say("Maya also caches the converted companions beside the model folder (up to 5.3 GB).")
         code = command(ui, setup_model.pack_command(cfg, config))
         if code:
             ui.fail(f"The pack of {said} could not be built (exit code {code})",

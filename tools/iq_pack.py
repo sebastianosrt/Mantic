@@ -470,7 +470,7 @@ def write_vl_bias(out, g, model: Model) -> int:
     return 0
 
 
-ENGRAM_FORMATS = ("ggml 20 144", "ggml 14 210")   # engram.txt's format line: IQ4_NL and Q6_K rows of 256 values
+ENGRAM_FORMATS = ("ggml 20 144", "ggml 13 176", "ggml 14 210")   # engram.txt's format line: IQ4_NL, Q5_K and Q6_K rows of 256 values
 
 
 def write_engram(out, g, model: Model) -> int:
@@ -479,7 +479,7 @@ def write_engram(out, g, model: Model) -> int:
     and the token map as raw uint32 (engram_token_map.u32; the engine's GGUF reader keeps only an array's first
     items).  Layouts read: ds4's (e4m3 + e8m0 rows of 264 bytes), llama.cpp's converter (a table a layer) and
     llama.cpp PR 30817's (unsloth: deepseek41.ple.* keys, one per_layer_token_embd table).  Row formats written: the
-    two the engine reads (ENGRAM_FORMATS) - tables in another are refused here, by name."""
+    ones the engine reads (ENGRAM_FORMATS) - tables in another are refused here, by name."""
     m = g.metadata
     p = "deepseek41.engram."
     llama = "deepseek41.block_count" in m
@@ -586,11 +586,10 @@ def write_engram(out, g, model: Model) -> int:
             rows = need   # (the first table's rows end where the second's begin; a table a file: its buckets)
         lines.append("table %d %d %d %d %s" % (k, il, gg.data_start + t.offset + base[k] * (rb if ple or one else 0), rows,
                                                pathlib.Path(path).resolve()))
-    # The engine reads a prompt's rows through one path, which expands them on the GPU: IQ4_NL (ggml 20) and Q6_K
-    # (ggml 14) rows have a decoder there (src/core/engram_rows.cuh); no other format is read at all.
+    # Keep these formats in sync with src/core/engram_rows.cuh.
     if fmt not in ENGRAM_FORMATS:
-        print("deepseek41: the Engram tables' rows are %s (%s): this engine reads IQ4_NL and Q6_K tables - name others "
-              "with --engram (mantic.yaml `engrams:`), or use the checkpoint's own IQ4_NL file" % (t.type_name, fmt))
+        print("deepseek41: the Engram tables' rows are %s (%s): this engine reads IQ4_NL, Q5_K and Q6_K tables"
+              % (t.type_name, fmt))
         return 1
     lines.insert(0, "format " + fmt)
     lines.append("primes " + " ".join(str(int(x)) for x in primes))

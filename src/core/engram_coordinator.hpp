@@ -22,7 +22,7 @@ public:
     static constexpr size_t budget = 256u * 1024u * 1024u;
     static constexpr size_t overhead = 65536;
     static constexpr int columns = 24, block = 256;
-    // A row's raw bytes are the table's: 144 for IQ4_NL rows, 210 for Q6_K (engram_rows.cuh). The budget above is
+    // A row's raw bytes are the table's: 144 for IQ4_NL, 176 for Q5_K, 210 for Q6_K (engram_rows.cuh). The budget above is
     // the 144-byte one; budget_for() scales it so a chunk of the same tokens fits one window at any row size.
     static constexpr int narrow_row = 144;
     static constexpr size_t planned(int row_bytes) { return 17u + (size_t) row_bytes; }

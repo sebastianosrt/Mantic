@@ -88,8 +88,8 @@ int main() {
                    "stream drain order did not preserve ready-event dependency");
         }
         failed_drain_child(1); failed_drain_child(2);
-        // The slots hold the table's own raw rows: 144 bytes (IQ4_NL) or 210 (Q6_K), nothing wider, nothing else.
-        for (int bytes : {144, 210}) {
+        // The slots hold the table's own raw rows: 144 bytes (IQ4_NL), 176 (Q5_K) or 210 (Q6_K), nothing wider, nothing else.
+        for (int bytes : {144, 176, 210}) {
             Mock::reset(); Mock::sizes.clear();
             { Pipeline p(1000); demand(p.open(bytes) && p.opened && p.row_bytes == bytes, "open failed");
               const size_t rows = mantic::core::engram_detail::kStageRows;

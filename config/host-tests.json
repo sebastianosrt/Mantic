@@ -3,6 +3,7 @@
   "gguf_reader_test",
   "ds41_prefill_layout_test",
   "ds41_engram_compact_test",
+  "ds41_engram_staging_test",
   "ds41_prefill_drain_test",
   "ds41_unique_rows_test",
   "ds41_route_profile_test",

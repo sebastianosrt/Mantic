@@ -1,23 +1,30 @@
 # Relative asset paths start in the directory containing this file.
-# Press d in ./mantic.sh to download, verify and start a supported model.
+# Press d in ./mantic.sh to download, verify and start a model from config/downloads.yaml.
 # The 1017 builds share draft_dir and can share model_dir's Engram table.
 model_dir: models/ds41
 # small_dir: models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M
 # coder_dir: models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder
 draft_dir: models/dspark
 overlay_file: models/overlay/attention.gguf
-# Uncomment to enable pictures, then download the model to fetch its matching projector.
-# Flash 1017 uses this path. Flash 1214 uses its own projector beside its DSpark.
+# Installed vision files are detected automatically. Set mmproj_file: null for text only.
+# Uncomment the path below to download a missing projector with the model.
+# Flash 1017 uses this path. Flash 1214 uses the selected publisher's vision files.
 # mmproj_file: models/ds41/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
-# Add one directory per model. The picker removes deleted local folders except the 1214 download destination.
-# The 1214 download goes beside model_dir and registers its IQ2_XXS folder after verification.
+# Add one directory per model. The picker keeps configured download destinations even before they exist.
+# Keep the quantization folder name. Quants from one publisher share companions in the parent directory.
 # Selecting a download leaves default_model unchanged.
 # default_model: base
 # Use ./mantic serve --model <name> to start one. Press a in ./mantic.sh to add an existing folder.
 # models:
 #   1214-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
+#   1214-standard-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS
+#   1214-unsloth-iq1_m: models/DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/UD-IQ1_M
+#   1214-unsloth-iq2_xxs: models/DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/UD-IQ2_XXS
+#   1214-maya-s: models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S
+#   1214-maya-xs: models/DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS
 #   ud-iq1_m: models/DeepSeek-V4.1-Flash-1017-UD/UD-IQ1_M
-# Optional: other Engram tables than the checkpoint's own IQ4_NL file (`iq4_nl`), each a name and the folder or file
+# Only 1017 can select alternate Engram tables. Each 1214 model always uses its own tables.
+# Optional 1017 tables in addition to the checkpoint's IQ4_NL file (`iq4_nl`), each a name and the folder or file
 # that holds them, and the one a start reads (README, "Other Engram tables"). `--engram <name>` names another for a
 # run; ./mantic.sh asks which when there is a choice and adds a folder of tables (`e`).
 # engrams:

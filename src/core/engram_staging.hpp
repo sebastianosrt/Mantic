@@ -49,7 +49,7 @@ struct Staging {
         }
         if (copy) Runtime::destroy_stream(copy);
     }
-    // bytes: one raw row of the table (144 or 210). Once: a failed open is not retried on this object.
+    // bytes: one raw row of the table (144, 176 or 210). Once: a failed open is not retried on this object.
     bool open(int bytes) {
         static_assert(2 * kStageRows * (2 * kStageRowBytes + 2 * sizeof(int) + 256 * sizeof(uint16_t)) +
                       kStageRows * 256 * sizeof(float) <= kEngramPipelineReserve);

@@ -6,6 +6,48 @@ Both dynamic allocation settings are enabled. The native code uses the
 scheduler from before the throughput experiments and the 1214 drafter
 changes. There is no throughput preset.
 
+## Unsloth and Maya Flash 1214
+
+On 18 December 2026 the full Unsloth UD-IQ2_XXS model passed source
+verification and packing with the pinned BF16 DSpark file. Engine
+`ad915d5feaba` completed two calibration runs each at 4,114 and 32,536
+prompt tokens, generating 64 tokens per run with DSpark active. Calibration
+recorded three expert type pairs. The CPU vision loader reached
+`READY 5120 deepseek41v` with the full projector.
+
+The following checks on [all four layouts](REFERENCE.md#flash-1214) used
+partial model data on 17 December 2026. **None is fully qualified.**
+The throughput and numerical results in later sections apply only to
+the builds and weights named there.
+
+* The build with engine SHA-256 prefix `ad915d5feaba` passed the HIP mapping
+  check, 684 Python tests with the Unsloth tokenizer, 37 native host tests
+  and two focused CUDA tests. The mock API passed health and streaming checks.
+* Compared the 28 distinct file pins with the two repository revisions.
+  Verified all 22 shard headers, tensor ranges against published sizes,
+  split order, and Engram coverage. The downloader verified the full
+  Unsloth metadata-only shards and both Maya JSON manifests by SHA-256.
+* Ran pack preparation and native loader checks with real headers and sparse
+  placeholders for unavailable tensor data. All four layouts loaded DSpark
+  and reached `READY` at 4,096 context on the RTX 3090 with reduced memory
+  budgets. Both CPU vision loaders reported `READY 5120 deepseek41v`.
+  The Maya vocabulary triggered three mtmd warnings about FIM token types.
+* Checked both Maya tensor directories. The converted drafter's 78 tensors
+  and projector's 298 tensors matched the names and shapes in the Unsloth
+  GGUF headers. Samples of Q8_0 and IQ2_XXS blocks, BF16 weights and widened
+  F32 values matched the Maya inputs exactly. Six sampled vision tensors
+  also matched the corresponding Unsloth data, including both halves of
+  the fused gate and up projection.
+* The CUDA Q5_K Engram test matched ggml's FP16 results exactly at six row
+  counts from 1 through 6,144. The Q8_0 feature projection passed a synthetic
+  five-column check across the three captured layers. Both publishers'
+  tokenizers passed the server tests and produced calibration prompts.
+
+Sparse checks do not verify full model payloads, generation, image
+understanding, draft acceptance, performance or numerical fidelity. Run the
+[hardware checks](QUALIFICATION.md#hardware-checks) with each complete model
+before drawing conclusions about those properties.
+
 ## Release verification on 15 December 2026
 
 | Check | Result |

@@ -100,7 +100,11 @@ Engram is DS4.1’s token-history lookup component. Its caches are separate from
 | `MANTIC_DS41_ENGRAM_CACHE_MB: "2048"` | Budgets **2 GiB of system RAM** for cached raw Engram table rows, reducing repeated reads. Actual row capacity is rounded to a power of two; bookkeeping adds overhead. |
 | `MANTIC_DS41_ENGRAM_GPU_MB: "320"` | Caps the Engram GPU projection cache and pipeline allowance at **320 MiB**: designed around a 300 MiB decoded projection plus a 20 MiB pipeline reserve. It does not move the complete Engram tables into VRAM. At least 20: a prompt's rows are always staged on the GPU. |
 
-A prompt's Engram rows have one path and no switch: the rows of a chunk are read ahead in coordinated, bounded windows that overlap the GPU's work, each distinct row is uploaded once as the table's own bytes, and the GPU expands them to FP16 (`src/core/engram_rows.cuh`: IQ4_NL and Q6_K rows, held to ggml's own decode exactly by `tests/cuda/engram_rows_test.cu`). The two staging slots are allocated at the first prompt and kept. Tables in another row format are refused when a pack is built and when the engine starts.
+Mantic reads the Engram rows for a prompt in bounded windows that overlap GPU work.
+It uploads each distinct row once per chunk and expands it to FP16 on the GPU.
+`tests/cuda/engram_rows_test.cu` checks the IQ4_NL, Q5_K and Q6_K decoders
+in `src/core/engram_rows.cuh` against ggml. Mantic allocates the two staging slots
+on the first prompt and keeps them for later prompts.
 
 Sources: [Engram implementation](../src/core/engram.cu), [GPU budget](../src/core/engram_pipeline.hpp).
 
@@ -214,8 +218,9 @@ token for token.
 ## Model files
 
 Press **`d`** in `./mantic.sh` to [download a model](../README.md#download-a-model).
-The [model lock](../config/models.lock.yaml) records the repositories, revisions,
-filenames, sizes and SHA-256 digests. The Python environment includes the Hub client.
+The [download catalog](../config/downloads.yaml) sets the menu order and labels
+and records repositories, revisions, filenames, sizes and SHA-256 digests.
+The Python environment includes the Hub client.
 The picker shows the full size of each build, then the bytes left to download and
 free space on each destination filesystem. Allow extra space for the pack and caches.
 Confirm with `y` to download, verify and start with the checkpoint's own Engram.
@@ -225,10 +230,15 @@ The headless downloader reads the same configuration. Run one of these commands
 from the repository root.
 
 ```bash
-.venv/bin/python -m tools.restore_assets --1214   # Flash 1214 IQ2_XXS
-.venv/bin/python -m tools.restore_assets          # Flash 1017 Base
-.venv/bin/python -m tools.restore_assets --small  # Flash 1017 Small
-.venv/bin/python -m tools.restore_assets --coder  # Flash 1017 Coder
+.venv/bin/python -m tools.restore_assets --1214           # Flash 1214 Uncensored IQ2_XXS
+.venv/bin/python -m tools.restore_assets --1214-standard  # Flash 1214 Standard IQ2_XXS
+.venv/bin/python -m tools.restore_assets --1214-unsloth-iq1-m
+.venv/bin/python -m tools.restore_assets --1214-unsloth-iq2-xxs
+.venv/bin/python -m tools.restore_assets --1214-maya-s
+.venv/bin/python -m tools.restore_assets --1214-maya-xs
+.venv/bin/python -m tools.restore_assets                  # Flash 1017 Base
+.venv/bin/python -m tools.restore_assets --small          # Flash 1017 Small
+.venv/bin/python -m tools.restore_assets --coder          # Flash 1017 Coder
 ```
 
 Use `--config PATH` for another configuration, `--report PATH` for a JSON record,
@@ -240,16 +250,88 @@ resume from hidden `.part` files beside the targets. Only complete files that pa
 SHA-256 verification appear at their final paths. A size or digest mismatch stops
 the operation. Check the named file and move it aside before retrying.
 
+### Adding a download
+
+Edit [`config/downloads.yaml`](../config/downloads.yaml). For a new 384-expert
+Flash 1017 quant, copy the `small` entry under `models:` and make these changes.
+
+1. Give it a unique lowercase key such as `ud-iq1_m` and a descriptive
+   `label`. Remove the copied `alias`. Every key works with `--model`.
+2. Keep `checkpoint: 1017`. Set `repo` to the Hugging Face owner and repository
+   name and `revision` to the full 40-character commit hash.
+3. Replace `files` with that revision's repository-relative GGUF shard paths.
+   Each path needs its exact `bytes` and lowercase `sha256`. Include all shards
+   or omit just the last one if it contains only the Engram table. Mantic
+   uses the pinned `shared_1017` table in that case. The drafter and optional
+   projector also come from `shared_1017`.
+4. Optionally set `folder` to a separate directory relative to the parent of
+   `model_dir`. It defaults to the new key. The downloader places the shards
+   together there, even when the repository paths include a subdirectory.
+   An existing `models:` path in `mantic.yaml` takes precedence.
+
+Run `.venv/bin/python -m tools.restore_assets --list` to validate the catalog
+offline. Reopen the `d` menu or run `.venv/bin/python -m tools.restore_assets --model ud-iq1_m`
+with your key. After verifying the files and inspecting the GGUF layout,
+Mantic registers the model in `mantic.yaml` and keeps your default selection.
+
+The built-in `base`, `small` and `coder` entries use their existing configured
+folders and shard layouts. Flash 1214 entries must match one of the layouts
+in `tools/flash1214.py`. A catalog entry cannot add engine support for a
+different architecture or quantization.
+
 ### Flash 1214
 
-The [pinned AtomicChat bundle](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/8ebd5685c00539a003fbb429018072a561609d60)
-goes beside `model_dir` by default. It includes `SHA256SUMS`, DSpark and all seven
-`IQ2_XXS/` shards, one containing the Engram. After verification, the downloader
-registers the shard folder as `1214-iq2_xxs` under `models:`. To download elsewhere,
-set `models.1214-iq2_xxs` to your desired `IQ2_XXS/` directory before opening
-the picker. The downloader reuses an existing registration for the bundle
-and preserves `default_model`. For an existing local
-copy, see [Flash 1214 IQ2_XXS](../README.md#flash-1214-iq2_xxs).
+| Publisher and quant | Registered name | Shards | Engram |
+| --- | --- | ---: | --- |
+| [Unsloth UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-IQ1_M) | `1214-unsloth-iq1_m` | 5 | IQ4_NL |
+| [Unsloth UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/tree/d84dcdef7b153330554f89c54070152486b12b8f/UD-IQ2_XXS) | `1214-unsloth-iq2_xxs` | 6 | Q5_K |
+| [Maya-S IQ2_XXS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/dbc9acd11c063ec008fc2bd95294ab9a55b50bc8/Maya-S) | `1214-maya-s` | 6 | Q6_K |
+| [Maya-XS IQ1_S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF/tree/dbc9acd11c063ec008fc2bd95294ab9a55b50bc8/Maya-XS) | `1214-maya-xs` | 5 | Q6_K |
+
+Set the corresponding path in `models:` before downloading to change drives.
+See [mantic.example.yaml](../mantic.example.yaml) for the default paths.
+Keep all numbered shards in the quantization folder. Press `a` to register
+an existing folder. Preparation checks each selected file against the catalog
+even for a manual registration. Startup checks the hash stamps and pack record.
+
+* **Unsloth** uses `UD-IQ1_M/` or `UD-IQ2_XXS/` under
+  `DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/`. The last shard holds both
+  Engram tables. The parent contains `dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf`
+  and, for images, `mmproj-BF16.gguf`. Use the BF16 drafter from the
+  publisher's `dspark/` directory. The Q8_0 file at the repository root
+  fails the BF16 size and SHA-256 checks even if renamed.
+* **Maya** uses `Maya-S/` or `Maya-XS/` under
+  `DeepSeek-V4.1-Flash-1214-Maya-GGUF/`. The final two shards hold the tables
+  for layers 1 and 14 in that order. Keep `dspark/dspark-xs2.bin` and
+  `dspark/dspark-xs2.json` in the parent directory's `dspark/` subdirectory.
+  For images, include `vision/vision.bin` and `vision/vision.json`.
+
+Maya preparation validates tensor types, shapes and byte ranges, then writes
+the drafter to `.mantic-1214/dspark.gguf` in the shared parent directory.
+The loader preserves the packed Q8_0 and IQ2_XXS blocks and widens BF16 to
+F32 where required. Image support adds `mmproj.gguf` and a vocabulary-only
+`vocab.gguf` in the cache. Both Maya variants share these files. Keep the
+originals for verification. Allow 4.3 GB of cache space for text or 5.3 GB
+with images, plus 600 MB per pack. The picker includes missing Maya cache
+files in the free-space check. Headless users should rerun
+`tools.prepare_assets --model NAME` after enabling images or replacing files.
+
+#### AtomicChat
+
+| AtomicChat source | Registered name | Default folder beside `model_dir` |
+| --- | --- | --- |
+| [Uncensored](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/tree/8ebd5685c00539a003fbb429018072a561609d60) | `1214-iq2_xxs` | `DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS/` |
+| [Standard](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/b2a70d8f89091a067b597504f0c937904c83813a) | `1214-standard-iq2_xxs` | `DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS/` |
+
+Both sources include seven IQ2_XXS shards, one containing the Engram, plus
+DSpark and an optional projector. These files have identical hashes at the
+pinned revisions. Each source has its own `SHA256SUMS`. When a local folder
+has a custom name and location, Mantic uses this manifest to identify the source.
+
+To download elsewhere, set the registered name under `models:` in `mantic.yaml`
+to a dedicated `IQ2_XXS/` directory before opening the picker. The downloader
+preserves `default_model`. For an existing local copy, see
+[Flash 1214 IQ2_XXS](../README.md#flash-1214-iq2_xxs).
 
 ### Flash 1017 Base
 
@@ -301,7 +383,7 @@ expert-selection JSON is only needed for a custom routing prior.
 
 The `default_model` setting applies to setup, the picker, `check` and `serve`. An explicit
 `--model` takes precedence. The picker drops deleted local directories and resets
-a deleted default to `base`. It keeps the `1214-iq2_xxs` download destination,
+a deleted default to `base`. It keeps configured catalog destinations,
 inaccessible folders and incomplete downloads.
 
 **Flash 1017 variants.** Any other GGUF quant of the same 1017 checkpoint that keeps all 384 experts a layer is served from a folder of its
@@ -318,8 +400,9 @@ downloaded: a folder without it, and without an Engram file of its own, uses `mo
 every build. The drafter is shared as well. The folder must hold one shard set, of regular files (a Hugging Face
 cache folder holds links: download with `--local-dir`).
 
-Nothing in `config/models.lock.yaml` pins such a model. Its pin is its own pack's record of the files it was built
-from (`<folder>/pack/sources.sha256`: every source's SHA-256, size and name), and a start holds each file to its
+The downloader verifies catalog entries against their pinned hashes. Once registered, a model uses its
+pack's record of the files it was built from (`<folder>/pack/sources.sha256` holds each source's SHA-256,
+size and name). A start holds each file to its
 size and to the hash stamp beside it (`<file>.sha256-verified.json`, bound to the file's inode, size and times) - a
 start never rereads the weights, for the pinned builds either. A file that is no longer the one that was hashed
 means building the pack again. Its calibration is `runtime/calibration/<name>.json`.
@@ -376,9 +459,12 @@ token against 2.4) and its IQ2_S and Q2_K layers do not run on the Radeon lane.
 
 ### Other Engram tables (`engrams:`, `engram:`)
 
-The Engram tables - the n-gram memory two layers read - are the same rows in every release of the checkpoint; only
-their quantization differs, so any of them serves any model. `iq4_nl` is the checkpoint's own: the pinned IQ4_NL
-file (an added folder's own last shard when it has one). `mantic.yaml` adds others and names the one a start reads:
+Only Flash 1017 accepts alternative Engram tables. For Flash 1214, the legacy
+`iq4_nl` selector means the model's own tables, including Q5_K and Q6_K.
+The picker reads the actual format from the GGUF. Flash 1214 ignores the
+configured 1017 default and rejects an explicit alternative.
+
+For Flash 1017, add table locations and set the default in `mantic.yaml`.
 
 ```yaml
 engrams:
@@ -401,11 +487,9 @@ differ in `engram.txt` and their source record only; nothing is copied or conver
 so the folder they are in has to stay. A pack with an added Engram is held to its own record like an added model's
 (the built-in models' shards in it stay held to the release's hashes as well).
 
-Which quantizations: IQ4_NL and Q6_K. A prompt's rows are read ahead in coordinated windows, uploaded as the
-table's own bytes and expanded on the GPU (`src/core/engram.cu`, `src/core/engram_rows.cuh`), and those are the two
-row formats with a decoder there; tables in another format are refused when they are added, when a pack is built
-and when the engine starts. A Q6_K row is 210 bytes against IQ4_NL's 144, so a prompt reads and uploads 46% more
-Engram bytes; the rest of the work is the same.
+Each row contains 256 values. Mantic reads and uploads 144 bytes for IQ4_NL,
+176 for Q5_K or 210 for Q6_K. It rejects other formats during registration,
+pack preparation and engine startup.
 
 What the choice gives, measured on 20 Nov 2026 (engine `fe268dfa`, the IQ2_XXS checkpoint, 14 cold prompts of 8K to
 95K tokens, 256 scored tokens each, one run a case): with the Q6_K tables the mean NLL was 1.0379 against 1.0411
@@ -524,8 +608,15 @@ and 0.014 from the exact engine's logits, two of the build before at 0.014 and 0
 
 ### Images
 
-DS4.1 reads pictures with its checkpoint's own vision encoder. Uncomment the
-following setting in `mantic.yaml`, then use `d` in the picker or rerun the
+Setup detects installed vision files when `mmproj_file` is absent.
+For 1017 it looks for `mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf` in the
+selected folder and then the base model folder. For [1214](#flash-1214)
+it checks the publisher's shared directory first, then the shard folder
+for the matching GGUF. Maya needs both vision source files in the shared
+directory. Set `mmproj_file: null` for text only.
+
+To fetch a missing projector, uncomment the following setting in
+`mantic.yaml`, then use `d` in the picker or rerun the
 [headless restore command](#model-files) for your model. The downloader
 verifies existing weights and fetches the matching projector (about 972 MB).
 
@@ -533,10 +624,12 @@ verifies existing weights and fetches the matching projector (about 972 MB).
 mmproj_file: models/ds41/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
 ```
 
-The three 1017 builds share the configured path. For Flash 1214 the setting
-enables its own `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` beside DSpark.
+The three 1017 builds share the configured path. For [Flash 1214](#flash-1214)
+the setting enables the selected publisher's vision files. Run preparation
+after restoring the Maya vision files so the CPU encoder can use them.
 
-Without the key the service reads text only and refuses a request with a picture.
+After adding vision files, restart through the picker to verify them.
+Check that `/health` reports `"images": true` once the model is ready.
 The file is checked when the service starts; deleted or moved while it runs, a
 request with a picture is answered 503 naming the missing file, until it is back
 or the key points at another copy and the service is restarted.
@@ -848,7 +941,7 @@ Endpoints: `/v1/chat/completions`, `/v1/messages`, `/v1/models`, `/models`,
 `/health`, `/status`, `/v1/status`, `/props`, `/slots`, and `/metrics`.
 Streaming, reasoning, tool-call generation, prefix reuse and cancellation are
 retained. Prompt overflow is rejected without truncation. Pictures are read
-when `mmproj_file` is set ("Images" above). Browser UI, MCP tool execution,
+when a projector is detected or configured ("Images" above). Browser UI, MCP tool execution,
 updating, remote experts and NPU execution are outside scope.
 
 ## Validation and provenance

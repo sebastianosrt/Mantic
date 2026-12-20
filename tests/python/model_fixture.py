@@ -9,18 +9,19 @@ import struct
 import numpy as np
 
 from mantic_config import DRAFT, ENGRAM
+from tools.download_catalog import read_catalog
 from tools.shard_manifest import write_manifest, write_source_hashes
 from tools.synth_gguf import ALIGN, _s, kv_str, kv_u32, write_gguf
 
 PREFIX = "DeepSeek-V4.1-Flash-1017-UD-IQ1_M"
 # the row formats a table comes in: its ggml type and the bytes of one row of 256 values
-ROWS = {"IQ4_NL": (20, 144), "Q6_K": (14, 210), "Q8_0": (8, 272), "F32": (0, 1024)}
+ROWS = {"IQ4_NL": (20, 144), "Q5_K": (13, 176), "Q6_K": (14, 210), "Q8_0": (8, 272), "F32": (0, 1024)}
 
 
-def write_table(path, name, kind="Q6_K", rows=2, width=256):
+def write_table(path, name, kind="Q6_K", rows=2, width=256, metadata=()):
     """A GGUF with one Engram table tensor [width, rows] of `kind`, as a release stores one (its bytes are zeros)."""
     type_id, row_bytes = ROWS[kind]
-    head = b"GGUF" + struct.pack("<IQQ", 3, 1, 0)
+    head = b"GGUF" + struct.pack("<IQQ", 3, 1, len(metadata)) + b"".join(_s(k) + v for k, v in metadata)
     info = _s(name) + struct.pack("<I", 2) + struct.pack("<QQ", width, rows) + struct.pack("<I", type_id) + \
         struct.pack("<Q", 0)
     pad = b"\0" * (-(len(head) + len(info)) % ALIGN)
@@ -82,7 +83,10 @@ def checkout(root, name="ud", total=5, with_pack=True, **kwargs):
         d.mkdir(parents=True, exist_ok=True)
     write_table(base / ENGRAM, "per_layer_token_embd.weight", "IQ4_NL")
     (draft / DRAFT).write_bytes(b"draft")
-    (root / "config/models.lock.yaml").write_text(json.dumps({"sha256": {}, "file_sizes": {}}))
+    catalog = read_catalog(Path(__file__).resolve().parents[2])
+    for key, path in [('engram', base / ENGRAM), ('draft', draft / DRAFT)]:
+        catalog['shared_1017'][key].update(bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    (root / "config/downloads.yaml").write_text(json.dumps(catalog))
     files = {}
     for binary in ("mantic-engine", "libmantic_igpu.so"):   # an installed build, as build/BUILD.json records one
         (root / "build" / binary).write_bytes(binary.encode())

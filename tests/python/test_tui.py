@@ -1,6 +1,6 @@
 """./mantic.sh's screen (cli/tui.py): the flow against a scripted screen, the dashboard's boxes against /metrics, and
 the screen itself driven by Textual's pilot."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
@@ -18,7 +18,7 @@ from rich.console import Console
 import yaml
 
 import model_fixture as fixture
-from mantic_config import load
+from mantic_config import PREFIX, load, validate_assets
 import cli.tui as T
 from cli import tui_dash as D
 from cli.tui_bridge import Bridge, LoadWatch, describe
@@ -235,15 +235,20 @@ class Flow(unittest.TestCase):
             self.assertEqual(result['mmproj_file'], 'old.gguf')
 
     def test_download_confirms_and_starts_the_1214_model_without_another_prompt(self):
+        for name, label in [('1214-iq2_xxs', 'Flash 1214 Uncensored'), ('1214-standard-iq2_xxs', 'Flash 1214 Standard')]:
+            with self.subTest(model=name):
+                self.check_1214_download(name, label)
+
+    def check_1214_download(self, name, label):
         from mantic_config import DRAFT_1214, PREFIX_1214, model_files, verify_1214
         with checkout() as (root, config, folder):
-            name = T.restore_assets.FLASH_1214
-            quant = T.restore_assets.inventory(config, name).folder
+            plan = T.restore_assets.inventory(config, name)
+            quant = plan.folder
             parent = quant.parent
 
             def run(cmd):
                 if 'tools.restore_assets' in cmd:
-                    self.assertEqual(cmd[3:], ['--config', str(config), '--1214'])
+                    self.assertEqual(cmd[3:], ['--config', str(config), '--model', name])
                     shards = fixture.shards(quant, 7, present=range(1, 8), prefix=PREFIX_1214)
                     draft = parent / DRAFT_1214
                     draft.write_bytes(b'draft')
@@ -257,15 +262,17 @@ class Flow(unittest.TestCase):
                     shards, tables = model_files(load(config, model=name))
                     fixture.pack(quant, [*shards, *tables])
 
-            ui = ScriptedUI(['Download', 'Flash 1214', 'y', 'Quit'], on_run=run, on_serve=stopped_here)
+            ui = ScriptedUI(['Download', label, 'y', 'Quit'], on_run=run, on_serve=stopped_here)
             with patch.object(T, 'running_service', return_value=None), patch.object(S, 'SETTLE_S', 0), \
                  patch.object(S, 'calibrate', side_effect=lambda cfg, run, note: note('measured')), \
-                 patch.object(T, 'disk_space', return_value=[(root, 257497825510, 400000000000)]):
+                 patch.object(T, 'disk_space', return_value=[(root, sum(a.size for a in plan.files), 400000000000)]):
                 self.assertEqual(T.flow(ui, config, port=18031), 0)
             self.assertEqual(len(ui.did('ask')), 1)
             for detail in (str(quant), '257.50 GB', '400.00 GB', 'start?'):
                 self.assertIn(detail, ui.did('ask')[0][0])
-            self.assertEqual(ui.did('choose')[1][1], ['257.5 GB', '253.8 GB', '236.2 GB', '187.6 GB', None])
+            self.assertEqual(ui.did('choose')[1][1], [
+                f'{sum(a.size for a in T.restore_assets.inventory(config, key).files) / 1e9:.1f} GB'
+                for key in T.restore_assets.catalog()['models']] + [None])
             self.assertEqual([s for _, s in ui.did('step')], ['Model', 'Pack', 'Calibration', 'Start', 'Model'])
             self.assertEqual(ui.did('run')[-1][0][-9:], ['serve', '--model', name, '--engram', 'iq4_nl',
                                                          '--port', '18031', '--detach', '--no-wait'])
@@ -283,7 +290,7 @@ class Flow(unittest.TestCase):
             self.assertIn('Insufficient disk space', ui.did('ask')[1][0])
             self.assertIn('failed', ui.did('ask')[-1][0])
             self.assertEqual(ui.did('run'), [([sys.executable, '-m', 'tools.restore_assets',
-                                               '--config', str(config), '--coder'],)])
+                                               '--config', str(config), '--model', 'coder'],)])
             self.assertEqual(ui.did('serve'), [])
             self.assertEqual(config.read_text(), '{}')
 
@@ -291,13 +298,50 @@ class Flow(unittest.TestCase):
         with checkout() as (root, config, _):
             before = 'default_model: 1214-iq2_xxs\nmodels:\n  1214-iq2_xxs: extra/drive/IQ2_XXS\n'
             config.write_text(before)
-            ui = ScriptedUI(['Download', 'Flash 1214', 'n', 'Quit'])
+            ui = ScriptedUI(['Download', 'Flash 1214 Uncensored', 'n', 'Quit'])
             with patch.object(T, 'running_service', return_value=None), \
                  patch.object(T, 'disk_space', return_value=[(root, 10, 20)]):
                 self.assertEqual(T.flow(ui, config), 0)
             self.assertIn(str(root / 'extra/drive/IQ2_XXS'), ui.did('ask')[0][0])
             self.assertFalse((root / 'extra').exists())
             self.assertEqual(config.read_text(), before)
+
+    def test_yaml_only_model_is_downloaded_registered_and_selected(self):
+        with checkout() as (root, config, _), patch.object(T.restore_assets, 'ROOT', root):
+            catalog = T.restore_assets.catalog()
+            # A different publisher can reuse the base filenames with different bytes.
+            shards = fixture.shards(root / 'source', 6, present=range(1, 7), prefix=PREFIX)
+            blobs = {'subdir/' + p.name: p.read_bytes() for p in shards}
+            catalog['models']['extra'] = {
+                'label': 'Extra quant', 'checkpoint': 1017, 'folder': 'alternate/extra',
+                'repo': 'owner/extra', 'revision': 'a' * 40,
+                'files': {n: {'bytes': len(b), 'sha256': hashlib.sha256(b).hexdigest()} for n, b in blobs.items()},
+            }
+            (root / 'config/downloads.yaml').write_text(yaml.safe_dump(catalog, sort_keys=False))
+
+            def fetch(asset, stream, progress):
+                self.assertEqual(asset.repo, 'owner/extra')
+                stream.write(blobs[asset.filename])
+
+            def run(cmd):
+                self.assertEqual(cmd[-2:], ['--model', 'extra'])
+                with patch.object(sys, 'argv', cmd[2:]), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    T.restore_assets.main()
+
+            ui = ScriptedUI(['Download', 'Extra quant', 'y'], on_run=run)
+            with patch('tools.hub_download.transfer', side_effect=fetch) as transfer:
+                row, table = T.pick_model(ui, config)
+            self.assertEqual(transfer.call_count, len(shards))
+            self.assertEqual(row['name'], 'extra')
+            self.assertEqual(row['folder'], str(root / 'models/alternate/extra'))
+            self.assertEqual(table['steps'], ['pack', 'calibration'])
+            cfg = load(config, model='extra')
+            self.assertEqual(cfg['model_dir'], row['folder'])
+            installed = [Path(row['folder']) / p.name for p in shards]
+            fixture.pack(row['folder'], installed)
+            self.assertEqual(validate_assets(cfg)[:len(shards)], installed)
+            self.assertEqual(load(config)['model'], 'base')
+            self.assertIn('ud', load(config)['models'])
 
     def test_a_folder_is_added_from_the_picker(self):
         with checkout() as (root, config, folder):
@@ -597,8 +641,8 @@ class Screen(unittest.IsolatedAsyncioTestCase):
                     await self.until(pilot, lambda: 'd' in app.hotkeys, 'download in the picker')
                     self.assertIn('Download', str(app.query_one('#main').border_subtitle))
                     await pilot.press('d')
-                    await self.until(pilot, lambda: 'b' in app.hotkeys, 'the four builds')
-                    self.assertEqual(len(app.abouts), 5)
+                    await self.until(pilot, lambda: 'b' in app.hotkeys, 'the download catalog')
+                    self.assertEqual(len(app.abouts), len(T.restore_assets.catalog()['models']) + 1)
                     await pilot.press('b')
                     await self.until(pilot, lambda: 'd' in app.hotkeys, 'the picker again')
                     app.ev_status('Downloading 2/9 2500000000/10000000000 bytes')

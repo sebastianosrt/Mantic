@@ -145,7 +145,14 @@ class Config(unittest.TestCase):
         from mantic_config import ROOT
         with tempfile.TemporaryDirectory() as d:
             cfg = load(self.config(d, model_dir='weights'))
-            self.assertNotIn('mmproj_file', cfg)                        # without the key: text only
+            self.assertNotIn('mmproj_file', cfg)
+            projector = Path(d) / 'weights/mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf'
+            projector.parent.mkdir(exist_ok=True)
+            projector.touch()
+            for model in ('base', 'small', 'coder'):
+                auto = load(self.config(d, model_dir='weights'), model=model)
+                self.assertEqual(auto['mmproj_file'], str(projector))
+            self.assertNotIn('vision_exe', load(self.config(d, model_dir='weights', mmproj_file=None)))
             for model, shards in (('base', 'weights/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf'),
                                   ('coder', 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder/IQ2_XXS/'
                                             'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf')):

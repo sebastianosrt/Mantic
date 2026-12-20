@@ -99,8 +99,8 @@ struct EngPool {
 
 // the Engram tables (pack/engram.txt, engram_token_map.u32 - tools/iq_pack.py write_engram) and the n-gram history
 struct V41Engram {
-    int gtype = -1;            // the rows' ggml type: IQ4_NL or Q6_K (engram_rows.cuh - the formats the prompt path
-    int row_bytes = 0;         // expands on the GPU), and one row's bytes (144 / 210)
+    int gtype = -1;            // the rows' ggml type: IQ4_NL, Q5_K or Q6_K (engram_rows.cuh - the formats the prompt path
+    int row_bytes = 0;         // expands on the GPU), and one row's bytes (144 / 176 / 210)
     int fd[2] = {-1, -1};
     uint64_t off[2] = {0, 0}, rows[2] = {0, 0};
     int layer[2] = {-1, -1};
@@ -113,7 +113,7 @@ struct V41Engram {
     std::vector<uint64_t> chunk; // the prompt path's chunk: 2 x 24 row numbers a token
     // the RAW ROW CACHE (Xolotl's: the n-grams repeat - a few common ones hold most rows): direct-mapped, a row's raw
     // bytes by (table, row); MANTIC_DS41_ENGRAM_CACHE_MB (default 256, ~1M rows; 0: none).  The page cache keeps a
-    // 4 KB page for each row of 144 or 210 bytes, some 20x the room
+    // 4 KB page for each row of 144, 176 or 210 bytes, some 20x the room
     std::vector<uint64_t> tag;   // (table << 63 | row) + 1, 0: empty
     std::vector<uint8_t> cache;
     uint64_t cmask = 0;
@@ -160,13 +160,13 @@ bool engram_open(const std::string& pack, V41Engram& E, std::string& err) {
             std::string name;
             int type = -1, bytes = 0;
             is >> name >> type >> bytes;
-            // The rows the prompt path expands on the GPU (engram_rows.cuh); ggml decodes the same two for a token.
+            // The rows the prompt path expands on the GPU (engram_rows.cuh); ggml decodes the same formats for a token.
             const bool known = name == "ggml" && type >= 0 && type < GGML_TYPE_COUNT;
             if (!known || engram_row_bytes(type) == 0 || bytes != engram_row_bytes(type) || bytes > kEngRowMax ||
                 ggml_row_size((ggml_type) type, kEngDim) != (size_t) bytes) {
                 err = "deepseek41: engram.txt: the Engram tables' rows are " +
                       (known ? std::string(ggml_type_name((ggml_type) type)) : name) +
-                      " - this engine reads IQ4_NL and Q6_K tables";
+                      " - this engine reads IQ4_NL, Q5_K and Q6_K tables";
                 return false;
             }
             E.gtype = type;
@@ -608,7 +608,7 @@ bool Ds41Model::dsv41_engram_prompt(int il, int T, float* R, std::string& err, e
         }
     } io_scope{*E, profile, prompt_ok, k};
     // The table's own bytes stay untouched: deduplicate the block's row IDs on the host, upload each row once, then
-    // expand to FP16 on the GPU (engram_rows.cuh: IQ4_NL or Q6_K rows, the value ggml decodes). Each slot is reused
+    // expand to FP16 on the GPU (engram_rows.cuh: IQ4_NL, Q5_K or Q6_K rows, the value ggml decodes). Each slot is reused
     // after its last GEMM/add finishes, so reads for block b+1 overlap block b's GPU work. The staging is the
     // model's: opened at its first prompt read for the table's row size, and kept.
     static_assert((size_t) kV41Blk * kEngCols == engram_detail::kStageRows);

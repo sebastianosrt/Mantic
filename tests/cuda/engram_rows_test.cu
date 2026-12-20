@@ -1,4 +1,4 @@
-// The prompt path's Engram row decoders (IQ4_NL, Q6_K) against ggml's own: exact native row -> GGML FP32 -> FP16
+// The prompt path's Engram row decoders (IQ4_NL, Q5_K, Q6_K) against ggml's own: exact native row -> GGML FP32 -> FP16
 // parity, including dedup maps and image rows.
 #include "../../src/core/engram_rows.cuh"
 #include "ggml.h"
@@ -36,6 +36,11 @@ std::vector<uint8_t> table(ggml_type type, int U, int RB, unsigned seed) {
                 const uint16_t d = scales[(size_t) (r * 8 + b) % scales.size()];
                 std::memcpy(row + b * 18, &d, 2);
             }
+        } else if (type == GGML_TYPE_Q5_K) {
+            const uint16_t d = scales[(size_t) r % scales.size()];
+            const uint16_t dmin = scales[(size_t) (r + 3) % scales.size()];
+            std::memcpy(row, &d, 2);
+            std::memcpy(row + 2, &dmin, 2);
         } else {                            // one block of 256: ql[128] qh[64] scales[16] d
             const uint16_t d = scales[(size_t) r % scales.size()];
             std::memcpy(row + 208, &d, 2);
@@ -95,6 +100,8 @@ int main() {
         static_assert(engram_row_bytes(8) == 0 && engram_row_bytes(10) == 0 && engram_row_bytes(-1) == 0);   // Q8_0, Q2_K
         static_assert(kRowsIq4nl == (int) GGML_TYPE_IQ4_NL && kRowsQ6k == (int) GGML_TYPE_Q6_K);
         parity(GGML_TYPE_IQ4_NL);
+        static_assert(kRowsQ5k == (int) GGML_TYPE_Q5_K && engram_row_bytes(kRowsQ5k) == 176);
+        parity(GGML_TYPE_Q5_K);
         parity(GGML_TYPE_Q6_K);
         // a format without a decoder is an error, never rows of something else
         Device raw(4096), map(sizeof(int)), out(256 * sizeof(uint16_t));

@@ -1,6 +1,6 @@
 # Mantic
 
-Mantic is an hybrid inference engine that serves **DeepSeek V4.1 Flash 1214 IQ2_XXS** and **Flash 1017** locally on Linux, optimize for strix halo machines + an RTX 3090. 
+Mantic is a hybrid inference engine for **DeepSeek V4.1 Flash 1214** and **Flash 1017** on Linux.
 Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. The API supports OpenAI chat completions and Anthropic
 messages, including streaming and optional image inputs.
 
@@ -66,28 +66,66 @@ With Mantic stopped, build, test and install the engine, then open the model pic
 
 | Model | Quantization | Full text download | Headless restore flag |
 | --- | --- | ---: | --- |
-| Flash 1214 | IQ2_XXS | 257.5 GB | `--1214` |
+| Flash 1214 Uncensored | IQ2_XXS | 257.5 GB | `--1214` |
+| Flash 1214 Standard | IQ2_XXS | 257.5 GB | `--1214-standard` |
+| Flash 1214 Unsloth | UD-IQ1_M | 258.9 GB | `--1214-unsloth-iq1-m` |
+| Flash 1214 Unsloth | UD-IQ2_XXS | 309.0 GB | `--1214-unsloth-iq2-xxs` |
+| Flash 1214 Maya-S | IQ2_XXS | 314.9 GB | `--1214-maya-s` |
+| Flash 1214 Maya-XS | IQ1_S | 282.4 GB | `--1214-maya-xs` |
 | Flash 1017 Base | IQ2_XXS | 253.8 GB | none |
 | Flash 1017 Small | IQ1_M | 236.2 GB | `--small` |
 | Flash 1017 Coder | IQ2_XXS | 187.6 GB | `--coder` |
 
 Sizes include DSpark and the Engram table. The three 1017 builds can share
-both. To enable [images](docs/REFERENCE.md#images), set `mmproj_file` before
-downloading. Mantic fetches the matching projector (about 1 GB extra).
+both. Mantic detects installed [vision files](docs/REFERENCE.md#images)
+automatically. Set `mmproj_file` before downloading to fetch a missing
+projector (about 1 GB extra).
+
+To [add a compatible download](docs/REFERENCE.md#adding-a-download), edit
+[`config/downloads.yaml`](config/downloads.yaml). Run
+`.venv/bin/python -m tools.restore_assets --list` to check the catalog.
+Reopen the download menu or use `.venv/bin/python -m tools.restore_assets --model NAME`.
 
 To resume after an interruption, press `d` and choose the same model again.
 Keep the hidden `.part` files in place. Mantic checks existing files and stops
 on a mismatch. Move the file named in the error aside before retrying.
 See `logs/setup.log` for details.
 
+### Flash 1214 Unsloth and Maya
+
+Choose a quantization with `d`, or press `a` to register a complete local
+shard folder. Keep the [publisher's companion files](docs/REFERENCE.md#flash-1214)
+in their original locations relative to that folder. Each quantization uses
+its own Engram shards. The two quants from each publisher can share one drafter
+and optional vision encoder.
+
+Allow 600 MB per pack. Maya preparation also caches its native binary companions
+as GGUFs, using up to 4.3 GB for text or 5.3 GB with images. Rebuild and install
+the engine before using these models on an older checkout. See the
+[validation limits](docs/IMPLEMENTATION.md#unsloth-and-maya-flash-1214).
+
+For headless setup, use the same name throughout. The supported names are
+`1214-unsloth-iq1_m`, `1214-unsloth-iq2_xxs`, `1214-maya-s` and `1214-maya-xs`.
+
+```bash
+model=1214-maya-xs
+.venv/bin/python -m tools.restore_assets --model "$model"
+.venv/bin/python -m tools.prepare_assets --model "$model"
+./mantic check --model "$model"
+./mantic serve --model "$model" --detach
+```
+
 ### Flash 1214 IQ2_XXS
 
-By default, the download goes beside `model_dir`, under
-`DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/`. Mantic registers the
-verified `IQ2_XXS/` folder as `1214-iq2_xxs` in `mantic.yaml`. To choose another
-drive, set the `1214-iq2_xxs` entry under `models:` to your preferred `IQ2_XXS/`
-path before opening the picker. Mantic reuses an existing registration and
-leaves `default_model` unchanged.
+Choose one [AtomicChat source](docs/REFERENCE.md#flash-1214). At the pinned
+revisions, Standard and Uncensored have identical SHA-256 hashes for the seven
+IQ2_XXS shards, DSpark and the projector. Their `SHA256SUMS` files differ.
+Downloading both uses two separate folders beside `model_dir`.
+
+Mantic registers Standard as `1214-standard-iq2_xxs` and Uncensored as
+`1214-iq2_xxs`. To choose another drive, set the corresponding entry under
+`models:` in `mantic.yaml` to a dedicated `IQ2_XXS/` path before opening the
+picker. Mantic leaves `default_model` unchanged.
 
 Already have the bundle? Press `a` to register the folder with all seven
 shards, including its own Engram. Its parent must contain `SHA256SUMS`
@@ -103,7 +141,7 @@ existing files. Press Enter on a local model to prepare and start it.
 
 ### Start the service
 
-For headless setup, this example downloads and registers Flash 1214, then
+For headless setup, this example downloads and registers Flash 1214 Uncensored, then
 starts it. Add `--verify-only` to the restore command to check existing
 files without downloading or changing registrations.
 

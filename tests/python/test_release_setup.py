@@ -2,17 +2,27 @@
 import contextlib
 import hashlib
 import io
-import json
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 import model_fixture as fixture
 from mantic_config import DRAFT, DRAFT_1214, ENGRAM, MODELS, PREFIX_1214, PROJECTOR_1214, ROOT, load
 from tools import hub_download, restore_assets
-from tools.restore_assets import FLASH_1214, inventory, restore
+from tools.restore_assets import inventory, restore
 from tools.source_integrity import stamped_hash
+
+
+FLASH_1214 = '1214-iq2_xxs'
+STANDARD_1214 = '1214-standard-iq2_xxs'
+
+
+def pin(data):
+    return {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 
 
 class ReleaseSetup(unittest.TestCase):
@@ -22,14 +32,14 @@ class ReleaseSetup(unittest.TestCase):
         self.root = Path(tmp.name)
         self.config = self.root / 'mantic.yaml'
         self.config.write_bytes((ROOT / 'mantic.example.yaml').read_bytes())
-        self.pins = json.loads((ROOT / 'config/models.lock.yaml').read_text())
+        self.pins = restore_assets.catalog()
 
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def pin_fixture(self):
-        (self.root / 'config').mkdir()
-        (self.root / 'config/models.lock.yaml').write_text(json.dumps(self.pins))
+        (self.root / 'config').mkdir(exist_ok=True)
+        (self.root / 'config/downloads.yaml').write_text(yaml.safe_dump(self.pins, sort_keys=False))
         self.enterContext(patch.object(restore_assets, 'ROOT', self.root))
 
     def test_example_follows_config_and_loader_defaults(self):
@@ -48,26 +58,68 @@ class ReleaseSetup(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, 'Missing configuration'):
             load(self.config)
 
+    def test_catalog_rejects_bad_entries_before_any_transfer(self):
+        self.pin_fixture()
+        path = self.root / 'config/downloads.yaml'
+        original = path.read_text()
+        spec = self.pins['models']['small']
+        pin = next(iter(spec['files'].values()))
+        for change in (dict(revision='main'), dict(folder='../outside'), dict(alias='--coder'),
+                       dict(files={'../shard.gguf': pin}), dict(files={}), dict(checkpoint=9999)):
+            with self.subTest(change=change), patch.dict(spec, change):
+                path.write_text(yaml.safe_dump(self.pins))
+                with self.assertRaisesRegex(ValueError, 'downloads.yaml'):
+                    inventory(self.config, 'small')
+        path.write_text(original + '\nmodels: {}\n')
+        with self.assertRaisesRegex(ValueError, 'duplicate key'):
+            restore_assets.catalog()
+
+    def test_headless_aliases_and_listing(self):
+        with patch.object(restore_assets, 'restore') as run:
+            for args, name in [([], 'base'), (['--small'], 'small'), (['--coder'], 'coder'),
+                               (['--1214'], FLASH_1214), (['--1214-standard'], STANDARD_1214),
+                               (['--model', 'small'], 'small')]:
+                with patch.object(sys, 'argv', ['restore', '--config', str(self.config), *args]):
+                    restore_assets.main()
+                run.assert_called_once_with(self.config, name, ablate=False, verify_only=False)
+                run.reset_mock()
+            with patch.object(sys, 'argv', ['restore', '--list']), contextlib.redirect_stdout(io.StringIO()) as out:
+                restore_assets.main()
+            self.assertEqual(out.getvalue().splitlines(), [f"{k}\t{v['label']}" for k, v in self.pins['models'].items()])
+            run.assert_not_called()
+
+    def test_new_1017_entry_can_reuse_the_shared_table(self):
+        source = fixture.shards(self.root / 'src', 5)
+        spec = dict(label='New quant', checkpoint=1017, repo='owner/quants', revision='a' * 40,
+                    files={f'quant/{p.name}': pin(p.read_bytes()) for p in source})
+        self.pins['models']['custom'] = spec
+        self.pin_fixture()
+        plan = inventory(self.config, 'custom')
+        self.assertEqual(plan.folder, self.root / 'models/custom')
+        self.assertEqual([a.path for a in plan.files[:-2]], [plan.folder / p.name for p in source])
+        self.assertEqual(plan.files[-2].path, self.root / 'models/ds41' / ENGRAM)
+        self.assertEqual(plan.files[-1].path, self.root / 'models/dspark' / DRAFT)
+
     def test_pinned_downloads(self):
         for model in ('base', 'small', 'coder'):
             with self.subTest(model=model):
                 cfg = load(self.config, model=model)
                 plan = inventory(self.config, model)
                 *main, engram, draft = plan.files
-                repo = 'coder_repo' if model == 'coder' else 'model_repo'
-                rev = 'model_revision' if model == 'base' else model + '_revision'
+                spec = self.pins['models'][model]
                 self.assertEqual(plan.folder, Path(cfg['model_dir']))
-                names = [name for name in self.pins['file_sizes'] if name.startswith(MODELS[model]['prefix'] + '-')]
-                self.assertEqual(len(names), 5)
-                self.assertEqual([a.filename for a in main], [('IQ2_XXS/' if model == 'coder' else '') + n for n in names])
+                self.assertEqual(len(main), 5)
+                self.assertEqual([a.filename for a in main], list(spec['files']))
                 for a in main:
                     self.assertEqual((a.repo, a.revision, a.path),
-                                     (self.pins[repo], self.pins[rev], plan.folder / a.filename))
+                                     (spec['repo'], spec['revision'], plan.folder / a.filename))
+                    self.assertEqual((a.size, a.digest), (spec['files'][a.filename]['bytes'],
+                                                          spec['files'][a.filename]['sha256']))
                 self.assertEqual(engram.path, self.root / 'models/ds41' / ENGRAM)
                 self.assertEqual(draft.path, self.root / 'models/dspark' / DRAFT)
-                for a in plan.files:
-                    self.assertEqual(a.digest, self.pins['sha256'][a.path.name])
-                    self.assertEqual(a.size, self.pins['file_sizes'][a.path.name])
+                for asset, key in [(engram, 'engram'), (draft, 'draft')]:
+                    shared = self.pins['shared_1017'][key]
+                    self.assertEqual((asset.size, asset.digest), (shared['bytes'], shared['sha256']))
 
     def test_1214_pins_and_configured_projectors(self):
         self.config.write_text('model_dir: weights/base\ndraft_dir: draft\n')
@@ -86,22 +138,52 @@ class ReleaseSetup(unittest.TestCase):
         self.assertEqual(projector.path, plan.folder.parent / PROJECTOR_1214)
         for model in MODELS:
             projector = inventory(self.config, model).files[-1]
-            self.assertEqual(projector.filename, self.pins['mmproj_filename'])
+            self.assertEqual(projector.filename, self.pins['shared_1017']['mmproj']['file'])
             self.assertEqual(projector.path, self.root / 'vision/custom.gguf')
+
+    def test_standard_1214_uses_its_own_repository_and_folder(self):
+        self.config.write_text('model_dir: weights/base\nmmproj_file: vision/custom.gguf\n')
+        plan = inventory(self.config, STANDARD_1214)
+        other = inventory(self.config, FLASH_1214)
+        repo = 'AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF'
+        self.assertEqual(plan.folder, self.root / 'weights' / repo.split('/')[-1] / 'IQ2_XXS')
+        self.assertEqual(plan.model, STANDARD_1214)
+        self.assertTrue({a.path for a in plan.files}.isdisjoint(a.path for a in other.files))
+        self.assertEqual({a.filename for a in plan.files}, {a.filename for a in other.files})
+        for asset in plan.files:
+            self.assertEqual(asset.repo, repo)
+            self.assertEqual(asset.revision, 'b2a70d8f89091a067b597504f0c937904c83813a')
+            self.assertEqual(asset.path, plan.folder.parent / asset.filename)
+        self.assertEqual(sum(a.size for a in plan.files), 258470036812)
+
+    def test_1214_aliases_match_the_manifest_even_with_identical_shard_names(self):
+        self.config.write_text('models:\n  first: one/IQ2_XXS\n  second: two/IQ2_XXS\n')
+        for folder, model, blob in [('one', FLASH_1214, b'one'), ('two', STANDARD_1214, b'two')]:
+            parent = self.root / folder
+            (parent / 'IQ2_XXS').mkdir(parents=True)
+            (parent / 'IQ2_XXS' / f'{PREFIX_1214}-00001-of-00007.gguf').touch()
+            (parent / 'SHA256SUMS').write_bytes(blob)
+            self.pins['models'][model]['files']['SHA256SUMS'] = pin(blob)
+        self.pin_fixture()
+        self.assertEqual(inventory(self.config, FLASH_1214).model, 'first')
+        self.assertEqual(inventory(self.config, STANDARD_1214).model, 'second')
+        (self.root / 'two/SHA256SUMS').unlink()
+        self.assertEqual(inventory(self.config, STANDARD_1214).model, STANDARD_1214)
 
     def test_restore_and_verify(self):
         cfg = load(self.config, ablate=True)
-        pins = self.pins
-        files = {name: name.encode() for name in pins['file_sizes']}
-        files[pins['overlay_filename']] = b'patch'
-        for name in pins['file_sizes']:
-            pins['file_sizes'][name] = len(files[name])
-            pins['sha256'][name] = hashlib.sha256(files[name]).hexdigest()
-        pins.update(overlay_bytes=5, overlay_sha256=hashlib.sha256(b'patch').hexdigest())
+        files = {}
+        for model in MODELS:
+            for name, info in self.pins['models'][model]['files'].items():
+                files[name] = name.encode()
+                info.update(pin(files[name]))
+        for key, info in self.pins['shared_1017'].items():
+            files[info['file']] = b'patch' if key == 'overlay' else key.encode()
+            info.update(pin(files[info['file']]))
         self.pin_fixture()
 
         def fetch(asset, stream, progress):
-            stream.write(files[asset.path.name if asset.path.name in files else asset.filename])
+            stream.write(files[asset.filename])
 
         with patch.object(hub_download, 'transfer', side_effect=fetch) as run:
             with self.assertRaisesRegex(ValueError, 'regular file'):
@@ -127,8 +209,7 @@ class ReleaseSetup(unittest.TestCase):
                  fixture.shards(self.root / 'source', 7, present=range(1, 8), prefix=PREFIX_1214)}
         files[DRAFT_1214] = b'draft'
         files['SHA256SUMS'] = ''.join(f'{hashlib.sha256(b).hexdigest()}  {n}\n' for n, b in files.items()).encode()
-        self.pins['flash_1214'].update(file_sizes={n: len(b) for n, b in files.items()},
-                                      sha256={n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
+        self.pins['models'][FLASH_1214]['files'].update({n: pin(b) for n, b in files.items()})
         self.pin_fixture()
         plan = inventory(self.config, FLASH_1214)
 
@@ -167,11 +248,13 @@ class ReleaseSetup(unittest.TestCase):
         asset = inventory(self.config, FLASH_1214).files[0]
         asset.path.parent.mkdir(parents=True)
         before = self.config.read_bytes()
-        with patch.object(hub_download, 'transfer') as run:
-            with patch.object(hub_download.shutil, 'disk_usage') as usage:
-                usage.return_value.free = 1
-                with self.assertRaisesRegex(ValueError, 'Insufficient space'):
-                    restore(self.config, FLASH_1214)
+        with patch.object(hub_download, 'transfer') as run, \
+                patch.object(hub_download.shutil, 'disk_usage') as usage:
+            usage.return_value.free = 1
+            with self.assertRaisesRegex(ValueError, 'Insufficient space'):
+                restore(self.config, FLASH_1214)
+            # Exercise corruption checks even on hosts without room for a second model.
+            usage.return_value.free = 1 << 40
             asset.path.symlink_to(self.root / 'gone')
             with self.assertRaisesRegex(ValueError, 'regular file'):
                 restore(self.config, FLASH_1214)

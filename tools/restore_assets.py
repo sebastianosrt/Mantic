@@ -1,14 +1,16 @@
 """Download missing pinned model files from Hugging Face and verify their complete identity."""
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import sys
 
-from mantic_config import (ROOT, DRAFT, OWN_ENGRAM, PREFIX_1214, PROJECTOR_1214, load, model_files, verify_1214)
-from tools.hub_download import Asset, disk_space, restore_file
-
-FLASH_1214 = '1214-iq2_xxs'
+from mantic_config import (ROOT, DRAFT, ENGRAM, MODELS, OWN_ENGRAM, SHARD,
+                           load, model_files, verify_1214)
+from tools.download_catalog import read_catalog
+from tools.flash1214 import ATOMIC, LAYOUTS, projector_path
+from tools.hub_download import Asset, disk_space, local_size, restore_file
 
 
 @dataclass(frozen=True)
@@ -16,55 +18,97 @@ class Download:
     model: str
     folder: Path
     files: list[Asset]
+    checkpoint: int
 
 
-def bundle_1214(base, pins):
-    """Reuse a configured IQ2_XXS folder, even when the remaining shards are still missing."""
-    models = base.get('models', {})
-    folder = Path(base['model_dir']).parent / pins['repo'].split('/')[-1] / 'IQ2_XXS'
-    name = FLASH_1214
-    if name in models:
-        folder = Path(models[name])
-    else:
-        for alias, location in models.items():
-            existing = Path(location)
-            if existing == folder or any(existing.glob(f'{PREFIX_1214}-*-of-00007.gguf')):
-                name, folder = alias, existing
-                break
-    if folder.name != 'IQ2_XXS' or any(not p.name.startswith(PREFIX_1214 + '-') for p in folder.glob('*-of-*.gguf')):
-        raise ValueError(f'{name} needs a separate 1214 IQ2_XXS folder. Check {folder} in the configuration.')
-    files = [Asset(pins['repo'], pins['revision'], filename, folder.parent / filename, size, pins['sha256'][filename])
-             for filename, size in pins['file_sizes'].items() if filename != PROJECTOR_1214 or base.get('mmproj_file')]
-    return Download(name, folder, files)
+def catalog():
+    return read_catalog(ROOT)
 
 
-def downloads(cfg, pins):
-    """The pinned 1017 shards and their companions at the configured destinations."""
-    model = cfg['model']
-    shards, engrams = model_files(cfg)
-    folder = Path(cfg['model_dir'])
-    repo = pins['coder_repo'] if model == 'coder' else pins['model_repo']
-    revision = pins['model_revision' if model == 'base' else model + '_revision']
-    for path in shards:
-        yield Asset(repo, revision, str(path.relative_to(folder)), path,
-                    pins['file_sizes'][path.name], pins['sha256'][path.name])
-    for key, path in [('model', engrams[0]), ('draft', Path(cfg['draft_dir']) / DRAFT)]:
-        yield Asset(pins[key + '_repo'], pins[key + '_revision'], path.name, path,
-                    pins['file_sizes'][path.name], pins['sha256'][path.name])
-    overlay = cfg['overlay_file'] if cfg['variant'] == 'ablate' else None
-    for key, path in [('mmproj', cfg.get('mmproj_file')), ('overlay', overlay)]:
-        if path:
-            yield Asset(pins[key + '_repo'], pins[key + '_revision'], pins[key + '_filename'], Path(path),
-                        pins[key + '_bytes'], pins[key + '_sha256'])
+def registered_folder(base, name, spec, models):
+    """Reuse a configured destination or an existing local registration for this bundle."""
+    registered = base.get('models', {})
+    layout = LAYOUTS.get(name, ATOMIC)
+    default = name + '/' + layout.folder if spec['checkpoint'] == 1214 else name
+    folder = Path(base['model_dir']).parent / spec.get('folder', default)
+    if name in registered:
+        return name, Path(registered[name])
+    for alias, location in registered.items():
+        existing = Path(location)
+        if existing == folder:
+            return alias, existing
+        # The two AtomicChat sources have identical shard names, so distinguish
+        # them by manifest. The other publishers have unique first shard names.
+        if spec['checkpoint'] != 1214 or alias in models:
+            continue
+        if layout != ATOMIC:
+            if existing.name == layout.folder and (existing / layout.shard(1)).is_file():
+                return alias, existing
+        elif existing.name == 'IQ2_XXS':
+            manifest = existing.parent / 'SHA256SUMS'
+            pin = spec['files']['SHA256SUMS']
+            try:
+                if (local_size(manifest) == pin['bytes'] and
+                        hashlib.sha256(manifest.read_bytes()).hexdigest() == pin['sha256']):
+                    return alias, existing
+            except (OSError, ValueError):
+                continue
+    return name, folder
 
 
-def inventory(config, model='base', ablate=False):
+def inventory(config, model='base', ablate=False, *, entries=None):
     """Resolve the same destinations for the picker preview, headless downloads and verification."""
-    pins = json.loads((ROOT / 'config/models.lock.yaml').read_text())
-    cfg = load(config, model='base' if model == FLASH_1214 else model, ablate=ablate, engram=OWN_ENGRAM)
-    if model == FLASH_1214:
-        return bundle_1214(cfg, pins['flash_1214'])
-    return Download(model, Path(cfg['model_dir']), list(downloads(cfg, pins)))
+    entries = catalog() if entries is None else entries
+    models = entries['models']
+    if model not in models:
+        raise ValueError(f'Unknown download {model!r}. Choose from {", ".join(models)}')
+    spec = models[model]
+    builtin = model in MODELS
+    cfg = load(config, model=model if builtin else 'base', ablate=ablate, engram=OWN_ENGRAM)
+    if builtin:
+        name, folder = model, Path(cfg['model_dir'])
+    else:
+        name, folder = registered_folder(cfg, model, spec, models)
+        expected = {Path(f).name for f in spec['files']}
+        if any(p.name not in expected for p in folder.glob('*-of-*.gguf')):
+            raise ValueError(f'{name} needs a separate folder. Another shard set exists in {folder}.')
+
+    if spec['checkpoint'] == 1214:
+        from tools.setup_model import configured
+        layout = LAYOUTS.get(model, ATOMIC)
+        projector = projector_path(folder, layout, configured(config))
+    files = []
+    for filename, pin in spec['files'].items():
+        if spec['checkpoint'] == 1214:
+            if folder.name != layout.folder:
+                raise ValueError(f'{name} needs a {layout.folder} folder. Check {folder} in the configuration.')
+            if filename in layout.vision and not projector:
+                continue
+            path = projector if filename in layout.vision and not layout.maya else folder.parent / filename
+        else:
+            path = folder / (filename if builtin else Path(filename).name)
+        files.append(Asset(spec['repo'], spec['revision'], filename, path, pin['bytes'], pin['sha256']))
+
+    if spec['checkpoint'] == 1017:
+        shared = entries['shared_1017']
+
+        def include(key, path):
+            pin = shared[key]
+            files.append(Asset(pin['repo'], pin['revision'], pin['file'], Path(path), pin['bytes'], pin['sha256']))
+
+        if builtin:
+            include('engram', model_files(cfg)[1][0])
+        else:
+            first = SHARD.fullmatch(files[0].path.name)
+            if len(files) < int(first['total']):
+                table = folder / ENGRAM
+                include('engram', table if table.exists() else Path(cfg['model_dir']) / ENGRAM)
+        include('draft', Path(cfg['draft_dir']) / DRAFT)
+        if cfg.get('mmproj_file'):
+            include('mmproj', cfg['mmproj_file'])
+        if ablate:
+            include('overlay', cfg['overlay_file'])
+    return Download(name, folder, files, spec['checkpoint'])
 
 
 def restore(config, model='base', *, ablate=False, verify_only=False):
@@ -80,32 +124,42 @@ def restore(config, model='base', *, ablate=False, verify_only=False):
         row = restore_file(asset, f'{i}/{len(files)}', verify_only)
         rows[asset.path] = row
         print(json.dumps(row), flush=True)
-    if model == FLASH_1214:
+    if model not in MODELS:
         from tools.setup_model import inspect_folder, register_model
         base = load(config, model='base', engram=OWN_ENGRAM)
-        verify_1214({'draft_dir': plan.folder.parent}, [a.path for a in plan.files if a.filename != 'SHA256SUMS'])
+        if plan.checkpoint == 1214 and model not in LAYOUTS:
+            verify_1214({'draft_dir': plan.folder.parent}, [a.path for a in plan.files if a.filename != 'SHA256SUMS'])
         inspect_folder(plan.folder, base['model_dir'])
         if not verify_only:
             if inventory(config, model) != plan:
                 raise ValueError('The configured download destination changed. Reload the picker.')
             if plan.model not in base.get('models', {}):
                 register_model(config, plan.model, plan.folder)
-            print(f'Flash 1214 is available as --model {plan.model}', file=sys.stderr)
+            print(f'Flash {plan.checkpoint} is available as --model {plan.model}', file=sys.stderr)
     return [rows[asset.path] for asset in plan.files]
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    try:
+        models = catalog()['models']
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
     parser.add_argument('--config', type=Path, default=ROOT / 'mantic.yaml')
     which = parser.add_mutually_exclusive_group()
-    which.add_argument('--small', dest='model', action='store_const', const='small', default='base')
-    which.add_argument('--coder', dest='model', action='store_const', const='coder')
-    which.add_argument('--1214', dest='model', action='store_const', const=FLASH_1214,
-                       help='restore and register Flash 1214 IQ2_XXS')
+    which.add_argument('--list', action='store_true', help='list available downloads and exit')
+    which.add_argument('--model', choices=models, default='base', help='catalog name (default: base)')
+    for name, spec in models.items():
+        if 'alias' in spec:
+            which.add_argument(spec['alias'], dest='model', action='store_const', const=name, help=spec['label'])
     which.add_argument('--ablate', action='store_true', help='also restore the base attention overlay')
     parser.add_argument('--verify-only', action='store_true', help='Check files in place without downloads or registration')
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
+    if args.list:
+        for name, spec in models.items():
+            print(f"{name}\t{spec['label']}")
+        return
     try:
         rows = restore(args.config, args.model, ablate=args.ablate, verify_only=args.verify_only)
         if args.report:

@@ -138,6 +138,7 @@ def check(cfg, *, need_image=True):
         "variant": cfg["variant"],
         "checkpoint": cfg.get("model", "base"),
         "engram": cfg.get("engram", "iq4_nl"),
+        **({"engram_format": cfg["engram_format"]} if cfg.get("layout_1214") else {}),
         "model": cfg["model_name"],
         "context": cfg["max_context"],
         "context_pool": cfg.get("context_pool", cfg["max_context"]),

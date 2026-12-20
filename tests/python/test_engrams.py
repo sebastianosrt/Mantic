@@ -160,7 +160,7 @@ class Config(unittest.TestCase):
                         self.assertEqual(code, 1)
                         self.assertFalse((out / 'engram.txt').exists())
                         if kind == 'Q8_0':                              # (a quantized row; F32's is no row format at all)
-                            self.assertIn('rows are Q8_0 (ggml 8 272): this engine reads IQ4_NL and Q6_K tables',
+                            self.assertIn('rows are Q8_0 (ggml 8 272): this engine reads IQ4_NL, Q5_K and Q6_K tables',
                                           said.getvalue())
         self.assertEqual({f'ggml {t} {b}' for k, (t, b) in fixture.ROWS.items() if k in S.ENGRAM_ROWS},
                          set(iq_pack.ENGRAM_FORMATS))
@@ -170,7 +170,7 @@ class Config(unittest.TestCase):
             last = folder / (fixture.PREFIX + '-00005-of-00005.gguf')
             fixture.write_table(last, 'per_layer_token_embd.weight', 'Q8_0')
             with self.assertRaisesRegex(ValueError, '00005-of-00005.gguf holds the Engram table as Q8_0 rows: the engine '
-                                                    'reads IQ4_NL and Q6_K tables .without that shard'):
+                                                    'reads IQ4_NL, Q5_K and Q6_K tables .without that shard'):
                 S.inspect_folder(folder, root / 'models/base')
             last.unlink()                                               # without it: the installed IQ4_NL table
             self.assertEqual(S.inspect_folder(folder, root / 'models/base')['engram'], root / 'models/base' / ENGRAM)
@@ -208,13 +208,17 @@ class Config(unittest.TestCase):
             shards = fixture.shards(base, 6, prefix='DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS')
             fixture.pack(base, [*shards, *tables], 'pack-engram-q6')
             cfg = load(config, engram='q6')
-            validate_assets(cfg, binary=False)                          # (nothing pinned in this checkout's lock file)
-            pins = {'sha256': {shards[2].name: 'the hash of the release'}, 'file_sizes': {}}
-            (root / 'config/models.lock.yaml').write_text(json.dumps(pins))
+            catalog = root / 'config/downloads.yaml'
+            pins = json.loads(catalog.read_text())
+            files = pins['models']['base']['files']
+            for shard in shards:
+                files[shard.name].update(bytes=shard.stat().st_size, sha256=file_hash(shard))
+            files[shards[2].name]['sha256'] = 'f' * 64
+            catalog.write_text(json.dumps(pins))
             with self.assertRaisesRegex(ValueError, 'Source differs from the pinned checkpoint.*00003-of-00006'):
                 validate_assets(cfg, binary=False)
-            pins['sha256'][shards[2].name] = file_hash(shards[2])
-            (root / 'config/models.lock.yaml').write_text(json.dumps(pins))
+            files[shards[2].name]['sha256'] = file_hash(shards[2])
+            catalog.write_text(json.dumps(pins))
             validate_assets(cfg, binary=False)
 
 
@@ -294,7 +298,7 @@ class Setup(unittest.TestCase):
             for kind in ('Q8_0', 'F32'):
                 other = fixture.engram(root / kind, kind=kind)
                 with self.subTest(kind=kind), self.assertRaisesRegex(
-                        ValueError, f'holds the Engram tables as {kind} rows: the engine reads IQ4_NL and Q6_K'):
+                        ValueError, f'holds the Engram tables as {kind} rows: the engine reads IQ4_NL, Q5_K and Q6_K'):
                     S.inspect_engram(other[0].parent)
 
     def test_an_engram_and_the_default_are_written_into_the_file(self):

@@ -219,7 +219,11 @@ class Tokenizer:
         types = list(md.get("tokenizer.ggml.token_type") or []) or None
         if types and md.get("general.architecture") in ("deepseek4", "deepseek41"):
             types = deepseek_special_types(tokens, types)
-        return cls(tokens, list(md["tokenizer.ggml.merges"]), types, md.get("tokenizer.ggml.pre", "qwen35"), special)
+        pre = md.get("tokenizer.ggml.pre", "qwen35")
+        # Maya's DeepSeek3 spelling uses the same split rules as JoyAI in llama-vocab.cpp.
+        if pre == "deepseek3" and md.get("general.architecture") == "deepseek41":
+            pre = "joyai-llm"
+        return cls(tokens, list(md["tokenizer.ggml.merges"]), types, pre, special)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:

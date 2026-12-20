@@ -11,15 +11,15 @@ import warnings
 
 import yaml
 
+from tools import flash1214
+from tools.flash1214 import DRAFT_1214, PREFIX_1214, PROJECTOR_1214
+
 ROOT = Path(__file__).resolve().parent
 DRAFT = "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
-PREFIX_1214 = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS"
-DRAFT_1214 = "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
-PROJECTOR_1214 = "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
 PREFIX = "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS"
 ENGRAM = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
 # The checkpoints Mantic serves, all ISTA-DASLab GSQ-RCO builds of DeepSeek-V4.1-Flash-1017 (pinned in
-# config/models.lock.yaml): "base" is the IQ2_XXS build in model_dir - what `mantic serve` runs; `--small` runs the
+# config/downloads.yaml): "base" is the IQ2_XXS build in model_dir - what `mantic serve` runs; `--small` runs the
 # IQ1_M build (1.75 bits a weight, the same 384 experts) and `--coder` the Coder build (the IQ2_XXS experts with 192 of
 # 384 a layer kept for code and agentic use), each from its own folder (small_dir / coder_dir in mantic.yaml, by
 # default beside model_dir). The Engram file is the same in every build: a folder without its own copy uses
@@ -33,18 +33,15 @@ MODELS = {
 }
 # ... and the ones a mantic.yaml adds (`models:` - a name: the folder with its shards; `--model <name>`, or picked on
 # ./mantic.sh's screen): any GGUF shard set of the same 1017 checkpoint with all 384 experts a layer, e.g. another
-# publisher's quant. Nothing pins such a model's bytes in this repository: its files are found in the folder
+# publisher's quant. After registration, its files are found in the folder
 # (added_files) and its pack's own source record is its pin (validate_assets). The Engram table is the set's last shard
 # when the folder has it, else an Engram file in the folder, else model_dir's - the table is the same in every build.
 MODEL_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
 RESERVED_MODELS = ("ablate",)   # (--ablate's own calibration and manifest name)
 SHARD = re.compile(r"(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf")
-# The Engram tables a start reads. "iq4_nl" is the checkpoint's own: the pinned IQ4_NL file (an added folder's own
-# last shard when it has one). A mantic.yaml adds others (`engrams:` - a name: the folder, or the file, that holds the
-# two tables as GGUF - one file with both, or a file a table as Project Maya's Q6_K ones), and `engram:` names the one
-# a start reads unless --engram says another. The tables are the same rows in every release - only their quantization
-# differs - so any of them serves any model. A model has a pack for each: <folder>/pack with its own table (as
-# before), <folder>/pack-engram-<name> with another one, and a calibration for each (cfg["setup"]: <variant>+<name>).
+# "iq4_nl" is the legacy selector for a model's own Engram tables. Flash 1214 always uses its
+# numbered tables, whose actual format depends on the layout. Flash 1017 can also use named
+# alternatives from `engrams:`, each with a separate pack and calibration.
 OWN_ENGRAM = "iq4_nl"
 ENGRAM_TENSORS = ("per_layer_token_embd.weight", "engram_embd.weight")
 MAX_CONTEXT = 1048576  # deepseek41.context_length in the pinned checkpoint
@@ -143,7 +140,7 @@ def added_models(cfg, resolve=str):
 
 
 def added_files(folder):
-    """Return weight shards and the separate Engram table, when present."""
+    """Return weight shards and a list of their own Engram files, or None when absent."""
     folder = Path(folder)
     if not folder.is_dir():
         raise ValueError(f"{folder} is not a folder")
@@ -156,41 +153,20 @@ def added_files(folder):
     if total < 2:
         raise ValueError(f"{firsts[0].name}: a shard set of one file has no shard for the Engram table")
     paths = [folder / f"{match['prefix']}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)]
-    if "Flash-1214-" in match["prefix"] and match["prefix"] != PREFIX_1214:
-        raise ValueError(f"{folder}: the supported 1214 bundle is GSQ-RCO IQ2_XXS")
-    if match["prefix"] == PREFIX_1214:
-        from tools.gguf_reader import GGUFFile
-        if total != 7:
-            raise ValueError(f"{folder}: expected seven 1214 IQ2_XXS shards")
-        tables = []
-        for path in paths:
-            if not path.is_file():
-                raise ValueError(f"{path.name}: missing shard, download may still be in progress")
-            try:
-                gguf = GGUFFile(path)
-                file_size = path.stat().st_size
-                for tensor in gguf.tensors:
-                    size = tensor.expected_bytes()
-                    if size is None or gguf.data_start + tensor.offset + size > file_size:
-                        raise ValueError(f"unsupported or incomplete tensor {tensor.name}")
-                if any(t.name.endswith(ENGRAM_TENSORS) for t in gguf.tensors):
-                    table = gguf.tensors[0]
-                    if (len(gguf.tensors) != 1 or table.name != "per_layer_token_embd.weight" or
-                            table.type_name != "IQ4_NL" or len(table.shape) != 2 or table.shape[0] != 256):
-                        raise ValueError("expected a standalone IQ4_NL Engram table with width 256")
-                    tables.append(path)
-            except Exception as e:
-                raise ValueError(f"{path.name}: {e}") from e
-        if len(tables) != 1:
-            raise ValueError(f"{folder}: expected one Engram table")
-        return [p for p in paths if p != tables[0]], tables[0]
+    if "Flash-1214-" in match["prefix"]:
+        return flash1214.split_shards(paths, match["prefix"])
     engram = next((p for p in (paths[-1], folder / ENGRAM) if p.exists()), None)
-    return paths[:-1], engram
+    return paths[:-1], [engram] if engram else None
+
+
+def builtin_shards(model):
+    """Shard paths relative to a built-in model's configured folder."""
+    spec = MODELS[model]
+    return [Path(spec["shards"]) / f"{spec['prefix']}-{i:05d}-of-00006.gguf" for i in range(1, 6)]
 
 
 def model_files(cfg):
-    """The served checkpoint's shards (five in the pinned builds) and the file or files with its Engram tables (one
-    for the checkpoint's own table), in the order the pack's shard manifest lists them."""
+    """Weight shards and Engram files in pack manifest order."""
     folder = Path(cfg["model_dir"])
     chosen = None
     if cfg.get("engram", OWN_ENGRAM) != OWN_ENGRAM:   # another table than the checkpoint's own: an `engrams:` entry
@@ -199,10 +175,13 @@ def model_files(cfg):
         if not chosen:
             raise ValueError(f"the Engram {cfg['engram']} has no GGUF file: {where}")
     if cfg.get("model", "base") not in MODELS:
-        shards, engram = added_files(folder)
-        return shards, chosen or [engram or Path(cfg["base_model_dir"]) / ENGRAM]
-    spec = MODELS[cfg.get("model", "base")]
-    shards = [folder / spec["shards"] / f"{spec['prefix']}-{i:05d}-of-00006.gguf" for i in range(1, 6)]
+        shards, tables = added_files(folder)
+        if cfg.get("checkpoint") == "1214":
+            layout = flash1214.LAYOUTS.get(cfg["layout_1214"], flash1214.ATOMIC)
+            if shards[0].name != layout.shard(1) or not tables:
+                raise ValueError(f"{folder} does not match the selected 1214 layout")
+        return shards, chosen or tables or [Path(cfg["base_model_dir"]) / ENGRAM]
+    shards = [folder / path for path in builtin_shards(cfg.get("model", "base"))]
     engram = folder / ENGRAM
     if not engram.exists() and cfg.get("base_model_dir"):
         engram = Path(cfg["base_model_dir"]) / ENGRAM
@@ -315,14 +294,22 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
         cfg["base_model_dir"] = cfg["model_dir"]
         cfg["model_dir"] = cfg[MODELS[model]["key"]] if model in MODELS else added[model]
     cfg["model"] = model
-    if model in added and (Path(cfg["model_dir"]) / f"{PREFIX_1214}-00001-of-00007.gguf").is_file():
-        root = Path(cfg["model_dir"]).parent
-        cfg["checkpoint"] = "1214"
-        cfg["draft_dir"] = str(root)
-        if cfg.get("mmproj_file") is not None:
-            cfg["mmproj_file"] = str(root / PROJECTOR_1214)
-    else:
-        cfg["checkpoint"] = "1017"
+    folder = Path(cfg["model_dir"])
+    cfg["layout_1214"] = flash1214.identify(folder, model) if model in added else None
+    cfg["checkpoint"] = "1214" if cfg["layout_1214"] else "1017"
+    if cfg["layout_1214"]:
+        layout = flash1214.LAYOUTS.get(cfg["layout_1214"], flash1214.ATOMIC)
+        cfg["engram_format"] = layout.rows
+        cfg["draft_dir"] = str(folder.parent)
+        projector = flash1214.projector_path(folder, layout, raw)
+        if projector:
+            cfg["mmproj_file"] = str(projector)
+    elif "mmproj_file" not in raw:
+        for directory in (folder, Path(cfg.get("base_model_dir", folder))):
+            projector = directory / "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf"
+            if projector.is_file():
+                cfg["mmproj_file"] = str(projector)
+                break
     # the Engram tables: the one asked for, else the file's `engram:`, else the checkpoint's own
     engrams = added_engrams(cfg, resolve)
     if "engrams" in cfg:
@@ -381,12 +368,15 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
                      *(["--dynamic-pool"] if dynamic else ["--context-pool", str(pool)] if pool != context else []),
                      "--prefill", "auto"],
                tokenizer=str(pack / "tokenizer"), log=str(ROOT / "logs/engine.log"))
-    # Pictures (serve/vision.py): mmproj_file names the checkpoint's own vision encoder, which build/mantic-vision
-    # runs; one file serves every pack (base, --small, --coder), as the release says.  Without the key the
-    # service reads text only.
+    # mtmd only needs the vocabulary from the language model. Maya's vocabulary-only GGUF
+    # translates its pre-tokenizer name for the pinned mtmd build.
     if cfg.get("mmproj_file") is not None:
         cfg["mmproj_file"] = resolve(cfg["mmproj_file"])
-        cfg.update(vision_exe=str(ROOT / "build/mantic-vision"), vision_model=str(model_files(cfg)[0][0]),
+        if cfg["layout_1214"]:
+            vocab = folder.parent / flash1214.MAYA_CACHE / "vocab.gguf" if layout.maya else folder / layout.shard(1)
+        else:
+            vocab = model_files(cfg)[0][0]
+        cfg.update(vision_exe=str(ROOT / "build/mantic-vision"), vision_model=str(vocab),
                    vision_dir=str(ROOT / "runtime/vision"))
     # The engine's environment: its profile (ENGINE_ENV - code, never the file's), then this machine's sizing (the
     # defaults, then the file's env).
@@ -428,14 +418,49 @@ class StalePack(ValueError):
     """The pack was built from other files than the configuration names now: it has to be built again."""
 
 
+def is_maya(cfg):
+    return flash1214.LAYOUTS.get(cfg.get("layout_1214"), flash1214.ATOMIC).maya
+
+
 def draft_path(cfg):
-    return Path(cfg["draft_dir"]) / (DRAFT_1214 if cfg.get("checkpoint") == "1214" else DRAFT)
+    root = Path(cfg["draft_dir"])
+    if cfg.get("checkpoint") != "1214":
+        return root / DRAFT
+    layout = flash1214.LAYOUTS.get(cfg.get("layout_1214"), flash1214.ATOMIC)
+    return root / (flash1214.MAYA_CACHE + "/dspark.gguf" if layout.maya else layout.draft[0])
 
 
 def verify_1214(cfg, sources, *, prepare=False, progress=None):
-    """Check all release files against the bundle's own checksums before conversion."""
+    """AtomicChat ships SHA256SUMS. Other publishers use the pinned catalog directly."""
     from tools.source_integrity import file_hash, stamped_hash
     folder = Path(cfg["draft_dir"])
+    name = cfg.get("layout_1214")
+    if name in flash1214.LAYOUTS:
+        from tools.download_catalog import read_catalog
+        spec = read_catalog(ROOT)["models"].get(name)
+        if not spec:
+            raise ValueError(f"Missing download pins for {name}")
+        layout = flash1214.LAYOUTS[name]
+        # Check every size before spending minutes hashing the model shards.
+        checks = []
+        for path in sources:
+            key = path.relative_to(folder).as_posix()
+            if path.parent == Path(cfg["model_dir"]):
+                key = path.name if path.name in layout.vision else f"{layout.folder}/{path.name}"
+            pin = spec["files"].get(key)
+            if not pin:
+                raise ValueError(f"{name}: unexpected file {path}")
+            size = path.stat().st_size
+            if size != pin["bytes"]:
+                raise ValueError(f"{name}: {path} has {size} bytes, expected {pin['bytes']} bytes. "
+                                 f"Use {key} from {spec['repo']} at {spec['revision']}.")
+            checks.append((path, pin))
+        for path, pin in checks:
+            if prepare:
+                file_hash(path, pin["sha256"], progress=progress)
+            elif stamped_hash(path) != pin["sha256"]:
+                raise StalePack(f"{path} needs verification against the download catalog")
+        return
     manifest = folder / "SHA256SUMS"
     expected = {}
     for line in manifest.read_text().splitlines():
@@ -447,6 +472,8 @@ def verify_1214(cfg, sources, *, prepare=False, progress=None):
         expected[name] = digest
     for path in sources:
         name = path.relative_to(folder).as_posix()
+        if path.name == PROJECTOR_1214:
+            name = PROJECTOR_1214
         if name not in expected:
             raise ValueError(f"Missing SHA256SUMS entry for {name}")
         if prepare:
@@ -456,7 +483,7 @@ def verify_1214(cfg, sources, *, prepare=False, progress=None):
 
 
 def pinned_pack(cfg):
-    """Whether the release pins every source of this configuration's pack (config/models.lock.yaml): a built-in
+    """Whether the release pins every source of this configuration's pack (config/downloads.yaml): a built-in
     model with the checkpoint's own Engram table. An added model or another Engram is held to its pack's own record."""
     return cfg.get('model', 'base') in MODELS and cfg.get('engram', OWN_ENGRAM) == OWN_ENGRAM
 
@@ -479,6 +506,12 @@ def validate_assets(cfg, *, binary=True):
             required.append(Path(cfg["vision_exe"]))
     if cfg['env'].get('MANTIC_EXECUTION_PACK'):
         required.append(Path(cfg['env']['MANTIC_EXECUTION_PACK']))
+    if is_maya(cfg):
+        from tools.maya_companions import cache_current
+        if not cache_current(Path(cfg["draft_dir"]), bool(cfg.get("mmproj_file"))):
+            raise StalePack("Maya companions need preparation")
+        if cfg.get("mmproj_file"):
+            required.append(Path(cfg["vision_model"]))
     missing = [str(p) for p in required if not p.is_file()]
     if missing:
         raise ValueError("missing assets:\n" + "\n".join(missing))
@@ -488,17 +521,32 @@ def validate_assets(cfg, *, binary=True):
         raise ValueError('Model assets must be independent regular files, without links')
     sources = ([required[0], Path(cfg['overlay_file']), *required[1:count]] if cfg['variant'] == 'ablate'
                else required[:count])
-    added = cfg.get('model', 'base') not in MODELS
+    model = cfg.get('model', 'base')
+    added = model not in MODELS
     if [p for _, p in entries] != sources:
         raise StalePack('Shard manifest does not match the configured model')
     actual = {p.name for p in Path(cfg["draft_dir"]).glob("*.gguf")}
     if cfg.get("checkpoint") == "1214":
-        verify_1214(cfg, [*sources, draft_path(cfg), *([Path(cfg["mmproj_file"])] if cfg.get("mmproj_file") else [])])
+        verify_1214(cfg, [*sources, *flash1214.companions(cfg)])
     elif actual != {DRAFT}:
         raise ValueError("draft_dir must contain exactly the pinned DSpark GGUF")
-    pins = json.loads((ROOT / 'config/models.lock.yaml').read_text())
+    from tools.download_catalog import read_catalog
+    catalog = read_catalog(ROOT)
+    shared = catalog['shared_1017']
+    pins = {ENGRAM: shared['engram'], DRAFT: shared['draft']}
+    if not added:
+        if model not in catalog['models']:
+            raise ValueError(f'Missing pins for {model} in config/downloads.yaml')
+        files = catalog['models'][model]['files']
+        pins.update({Path(filename).name: pin for filename, pin in files.items()})
+
+    def pinned_hash(path):
+        if path == Path(cfg['overlay_file']):
+            return shared['overlay']['sha256']
+        return pins.get(path.name, {}).get('sha256')
+
     if not pinned_pack(cfg):
-        # No release pins an added model or another Engram's tables: the pin is the record the pack was built with
+        # An added model or another Engram's tables use the record the pack was built with
         # (sources.sha256: the hash, size and name of every source). A start never rereads the weights - the pinned
         # builds are held to their sizes too - so each source must still be the file that was hashed then: the same
         # size, and the hash stamp beside it (tools/source_integrity.py: bound to the file's inode, size and times)
@@ -511,20 +559,19 @@ def validate_assets(cfg, *, binary=True):
         for (digest, size, name), (alias, path) in zip(rows, entries):
             if name != alias or size != str(path.stat().st_size) or stamped_hash(path) != digest:
                 raise StalePack(f'{path} is not the file its pack was built from')
-            pin = pins.get('overlay_sha256') if path == Path(cfg['overlay_file']) else pins['sha256'].get(path.name)
+            pin = pinned_hash(path)
             if not added and pin is not None and digest != pin:
                 raise ValueError(f'Source differs from the pinned checkpoint: {path}')
     else:
         source_pins = {}
         for alias, path in entries:
-            expected_hash = pins['overlay_sha256'] if path == Path(cfg['overlay_file']) else pins['sha256'].get(path.name)
-            source_pins[alias] = f'{expected_hash} {path.stat().st_size} {alias}'
+            source_pins[alias] = f'{pinned_hash(path)} {path.stat().st_size} {alias}'
         if (pack / 'sources.sha256').read_text().splitlines() != list(source_pins.values()):
             raise ValueError('Source manifest differs from the pinned checkpoint')
     served = {p.name: p for p in required}
-    for name, expected in pins.get('file_sizes', {}).items():
+    for name, pin in pins.items():
         path = served.get(name)
-        if path is not None and path.stat().st_size != expected:
+        if path is not None and path.stat().st_size != pin['bytes']:
             raise ValueError(f'Asset size differs from the pinned checkpoint: {path}')
     from tools.gguf_reader import GGUFFile
     metadata = GGUFFile(required[0]).metadata
@@ -541,11 +588,10 @@ def validate_assets(cfg, *, binary=True):
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != expected_hash:
                     raise ValueError(f'Overlay asset changed: {name}')
     if cfg.get('mmproj_file'):
-        # the pinned projector: its size, and that it is DeepSeek V4.1's encoder for this width (its SHA-256 is
-        # checked once, by hand: README "Images")
+        # The downloader checks the digest. A start checks the size and encoder geometry.
         mmproj = Path(cfg['mmproj_file'])
-        if cfg.get('checkpoint') != '1214' and mmproj.stat().st_size != pins['mmproj_bytes']:
-            raise ValueError(f'The vision projector differs from the pinned one ({pins["mmproj_filename"]}): {mmproj}')
+        if cfg.get('checkpoint') != '1214' and mmproj.stat().st_size != shared['mmproj']['bytes']:
+            raise ValueError(f'The vision projector differs from the pinned one ({shared["mmproj"]["file"]}): {mmproj}')
         projector = GGUFFile(mmproj).metadata
         if projector.get('clip.projector_type') != 'deepseek41v' or projector.get('clip.vision.projection_dim') != 5120:
             raise ValueError(f'{mmproj} is not DeepSeek V4.1\'s vision projector')

@@ -1,0 +1,315 @@
+# ./mantic.sh lists models in this order. The keys also work with tools.restore_assets --model NAME.
+# To add a compatible 1017 quant, copy the small entry, give it a new key and label,
+# remove alias, then replace repo, revision and files. List paths relative to the Hub repo.
+# New models default to a folder named after the key beside model_dir. See docs/REFERENCE.md.
+models:
+  1214-iq2_xxs:
+    label: Flash 1214 Uncensored IQ2_XXS
+    checkpoint: 1214
+    alias: --1214
+    folder: DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF/IQ2_XXS
+    repo: AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF
+    revision: 8ebd5685c00539a003fbb429018072a561609d60
+    files:
+      SHA256SUMS:
+        bytes: 3046
+        sha256: dd4185d6c6bbf7f2bcadd61cb08b6af5a8f9cee88775a129535352a9f7599694
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf:
+        bytes: 5779232
+        sha256: 6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf:
+        bytes: 455086304
+        sha256: 88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf:
+        bytes: 110595290592
+        sha256: b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf:
+        bytes: 37857465952
+        sha256: fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf:
+        bytes: 37282531776
+        sha256: fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf:
+        bytes: 36755743168
+        sha256: 94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf:
+        bytes: 26039645760
+        sha256: 5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e
+      DeepSeek-V4.1-Flash-1214-DSpark.gguf:
+        bytes: 8506279680
+        sha256: d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c
+      mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf:
+        bytes: 972208064
+        sha256: f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
+
+  1214-standard-iq2_xxs:
+    label: Flash 1214 Standard IQ2_XXS
+    checkpoint: 1214
+    alias: --1214-standard
+    folder: DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/IQ2_XXS
+    repo: AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+    revision: b2a70d8f89091a067b597504f0c937904c83813a
+    files:
+      SHA256SUMS:
+        bytes: 6284
+        sha256: 423757b37440c3b19d77c4196bd5dade62c0239b0bd0abc257d0f5a74c2f521a
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf:
+        bytes: 5779232
+        sha256: 6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf:
+        bytes: 455086304
+        sha256: 88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf:
+        bytes: 110595290592
+        sha256: b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf:
+        bytes: 37857465952
+        sha256: fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf:
+        bytes: 37282531776
+        sha256: fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf:
+        bytes: 36755743168
+        sha256: 94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3
+      IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf:
+        bytes: 26039645760
+        sha256: 5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e
+      DeepSeek-V4.1-Flash-1214-DSpark.gguf:
+        bytes: 8506279680
+        sha256: d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c
+      mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf:
+        bytes: 972208064
+        sha256: f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437
+
+  1214-unsloth-iq1_m:
+    label: Flash 1214 Unsloth UD-IQ1_M
+    checkpoint: 1214
+    alias: --1214-unsloth-iq1-m
+    folder: DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/UD-IQ1_M
+    repo: unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+    revision: d84dcdef7b153330554f89c54070152486b12b8f
+    files:
+      UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf:
+        bytes: 5782365
+        sha256: 0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183
+      UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf:
+        bytes: 49707334240
+        sha256: 36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb
+      UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf:
+        bytes: 49292779104
+        sha256: 630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4
+      UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf:
+        bytes: 40803169120
+        sha256: 0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751
+      UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf:
+        bytes: 110595290592
+        sha256: 64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371
+      dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf:
+        bytes: 8506281952
+        sha256: 3087e3ebd6f397495317ce5e948cf0c3da11171d1ad93bbb42d782d8b2dbc85f
+      mmproj-BF16.gguf:
+        bytes: 972208288
+        sha256: 22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346
+
+  1214-unsloth-iq2_xxs:
+    label: Flash 1214 Unsloth UD-IQ2_XXS
+    checkpoint: 1214
+    alias: --1214-unsloth-iq2-xxs
+    folder: DeepSeek-V4.1-Flash-1214-Unsloth-GGUF/UD-IQ2_XXS
+    repo: unsloth/DeepSeek-V4.1-Flash-1214-GGUF
+    revision: d84dcdef7b153330554f89c54070152486b12b8f
+    files:
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf:
+        bytes: 5782365
+        sha256: a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf:
+        bytes: 49955898528
+        sha256: 65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf:
+        bytes: 49950677152
+        sha256: bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf:
+        bytes: 48971472032
+        sha256: 0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf:
+        bytes: 16419623840
+        sha256: 0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773
+      UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf:
+        bytes: 135172021792
+        sha256: f3bc6fdadc2a644899973fe3360753b521cf709faf2cf3b3d6ab8aea2efdc78e
+      dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf:
+        bytes: 8506281952
+        sha256: 3087e3ebd6f397495317ce5e948cf0c3da11171d1ad93bbb42d782d8b2dbc85f
+      mmproj-BF16.gguf:
+        bytes: 972208288
+        sha256: 22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346
+
+  1214-maya-s:
+    label: Flash 1214 Maya-S IQ2_XXS
+    checkpoint: 1214
+    alias: --1214-maya-s
+    folder: DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-S
+    repo: peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF
+    revision: dbc9acd11c063ec008fc2bd95294ab9a55b50bc8
+    files:
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf:
+        bytes: 47502366464
+        sha256: 75cd5c01adbb889bb8c47654c4abadfa6db3cf59137e6f1f3a2220379f033b10
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00006.gguf:
+        bytes: 47964269056
+        sha256: d02610e6190d5d9c3c5479d39f7d812904a994dd8e3d0d77e0d932f32f565bb0
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00003-of-00006.gguf:
+        bytes: 47955645344
+        sha256: 6c7606e90bc4e247f4b432dbda2c15c9fe79d25720e229774e9e9621795708a3
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00004-of-00006.gguf:
+        bytes: 5893087808
+        sha256: 3ba2b18527180c9205ef79946f184ad86cd5c3e9c2321e1e3acea43938a36405
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00005-of-00006.gguf:
+        bytes: 80641295472
+        sha256: 8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71
+      Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00006-of-00006.gguf:
+        bytes: 80643503412
+        sha256: 98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d
+      dspark/dspark-xs2.bin:
+        bytes: 4251725568
+        sha256: eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b
+      dspark/dspark-xs2.json:
+        bytes: 99146
+        sha256: 56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f
+      vision/vision.bin:
+        bytes: 970536960
+        sha256: 7933b9cc8c44b3965e3cdf627e7060ab7354c19b053333547241ba92d011b359
+      vision/vision.json:
+        bytes: 19786
+        sha256: fa968b76e39e749f7d4a7095eaaceb2b9f38ac1a1844fa77521a6d76c7bdaedb
+
+  1214-maya-xs:
+    label: Flash 1214 Maya-XS IQ1_S
+    checkpoint: 1214
+    alias: --1214-maya-xs
+    folder: DeepSeek-V4.1-Flash-1214-Maya-GGUF/Maya-XS
+    repo: peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF
+    revision: dbc9acd11c063ec008fc2bd95294ab9a55b50bc8
+    files:
+      Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf:
+        bytes: 47592530496
+        sha256: ed566685e50f25c854979ef00038eb2759f141a7c9803fbd32d1e3b9d8ace932
+      Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf:
+        bytes: 47886741408
+        sha256: 572adff86855eae959c7047c7aa24dbc3db54a03569464b708dbe90c730c7fe7
+      Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00003-of-00005.gguf:
+        bytes: 21359426432
+        sha256: 3b06f4d595663b54998d3a819d88d90bf29a39617a21cf616cb2c2f25652f5df
+      Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf:
+        bytes: 80641295472
+        sha256: eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a
+      Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf:
+        bytes: 80643503412
+        sha256: f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c
+      dspark/dspark-xs2.bin:
+        bytes: 4251725568
+        sha256: eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b
+      dspark/dspark-xs2.json:
+        bytes: 99146
+        sha256: 56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f
+      vision/vision.bin:
+        bytes: 970536960
+        sha256: 7933b9cc8c44b3965e3cdf627e7060ab7354c19b053333547241ba92d011b359
+      vision/vision.json:
+        bytes: 19786
+        sha256: fa968b76e39e749f7d4a7095eaaceb2b9f38ac1a1844fa77521a6d76c7bdaedb
+
+  base:
+    label: Flash 1017 Base IQ2_XXS
+    checkpoint: 1017
+    repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+    revision: 65d53bc8be65123e255ff02f3ded958b6dbf54fd
+    files:
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf:
+        bytes: 5780704
+        sha256: f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf:
+        bytes: 39535781184
+        sha256: 25af3785ccf925f54137e1ead4c481a8952315dc0b1af6519a99407f67bce8f3
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf:
+        bytes: 39736712000
+        sha256: 8168d0998fc494def2e1952d83c131425a108660aae9d29190f5a8670ab62b48
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf:
+        bytes: 39036908384
+        sha256: 9eb9b4de1968f150dfc207eb31c27be9cd9b5666a9a6246bde8a22b184b4bee0
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf:
+        bytes: 19923784832
+        sha256: 7e35f6b4e6fc46f6c4b152b593d84d683c5ece695ae6ad734f556198c041bec1
+
+  small:
+    label: Flash 1017 Small IQ1_M
+    checkpoint: 1017
+    alias: --small
+    repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+    revision: 65d53bc8be65123e255ff02f3ded958b6dbf54fd
+    files:
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf:
+        bytes: 5780704
+        sha256: 3e8ddd11441edd4bc19bacaef5dbe38818af2cbdf0820fb70f1d2d851fcc192a
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00002-of-00006.gguf:
+        bytes: 39340012896
+        sha256: be4ceb1caf1bed28e886860cf6a52adc8f5ca9eb0d2098ade39bb4179d48b323
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00003-of-00006.gguf:
+        bytes: 38698805888
+        sha256: 758c66ba65236e8ce0820c21a7b6f9b2947681df8cc509f672a77722e8191b9a
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00004-of-00006.gguf:
+        bytes: 39707055008
+        sha256: 04a5bea2b38eb576f49efc19c0a677768d6e2a8ea5772d72fb6cb79e1733a212
+      DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00005-of-00006.gguf:
+        bytes: 2969539840
+        sha256: 7c8dbee99890f05dbc420eba6f44393f5228d06248fe61e1ae8ed002449c7549
+
+  coder:
+    label: Flash 1017 Coder IQ2_XXS
+    checkpoint: 1017
+    alias: --coder
+    repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF
+    revision: 54229d38d588a66d1c6cff08af7b281b9326c656
+    files:
+      IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf:
+        bytes: 5780704
+        sha256: 108e63d27240da2d99846250727a7b282e05a7fdf2448435e81904b9a98d8a4a
+      IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf:
+        bytes: 19776064960
+        sha256: 75079999eb3a492ad695f3466fd6a068a1cf1920980eac1c7f51406363fadf7a
+      IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf:
+        bytes: 19939989696
+        sha256: ea964e525922f36d3b984299c1a5bb8d896f50b9c2942364cd221c37863331f2
+      IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf:
+        bytes: 19682533472
+        sha256: 2d95806d186597cb0ea32635c92f0b66a9a6afae1a399ff74b13aebaa4ac7a52
+      IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf:
+        bytes: 12719198624
+        sha256: 3665b48c3bd46330780caf286ee40a087ac11499e5b7df8c943b098d10f426d4
+
+# The shared Engram is used when the final 1017 table shard is omitted.
+shared_1017:
+  engram:
+    repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+    revision: 65d53bc8be65123e255ff02f3ded958b6dbf54fd
+    file: DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf
+    bytes: 110595290816
+    sha256: 3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3
+  draft:
+    repo: Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF
+    revision: ba58445f0818edfc69e680390bc9b4873af8a621
+    file: DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf
+    bytes: 4923041440
+    sha256: fa71f5455ec1405dac5fb6938b5af5102c9724ac50fcacf8ad5dd1aed367edaa
+  mmproj:
+    repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF
+    revision: 65d53bc8be65123e255ff02f3ded958b6dbf54fd
+    file: mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf
+    bytes: 972208096
+    sha256: 0fdc4b7693f287e9665940cf42bd39c546ffe4f0def89c569d7d0e45d60d2df1
+  overlay:
+    repo: huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF
+    revision: 73fa239749dfc09e847ea5e1149626d064224d92
+    file: Strata-deepseek-v4.1-flash-IST-DAS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS.gguf
+    bytes: 1158688160
+    sha256: 5064add87d5258a6fe3a1e5bf58aac430e1a4eead585fc01a827a47b189f8331

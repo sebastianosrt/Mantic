@@ -97,7 +97,7 @@ struct DSparkState {
     uint16_t *markov_w1 = nullptr, *hc_head_fn = nullptr;
     // the drafter's geometry (V4: the target's; V4.1: the GGUF's keys) and its numbers
     bool v41 = false;
-    bool dflash = false;  // 1214 GGUF layout with BF16 projections and Markov weights
+    bool dflash = false;  // 1214 GGUF layout with BF16 Markov weights
     int cap[3] = {kL0, kL0 + 1, kL0 + 2};                         // the target layers whose outputs are the features
     int ne = 0, k = 0, ff = 0, nh = 0, ql = 0, og = 0, olr = 0, rot = 0, iters = 20, etype = kQ2K;
     float eps = kEps, hc_eps = 1e-6f, wscale = kWScale, clamp = kClamp;
@@ -425,7 +425,9 @@ bool Ds41Model::dspark_load(std::string& err) {
             if (ok) ok = cudaMemcpy(D->markov_w1, G.tensor_data(*t), (size_t) V * 256 * 2, cudaMemcpyHostToDevice) == cudaSuccess;
         }
     } else if (D->dflash) {
-        raw("fc.weight", gf::kTypeBF16, 3 * E, E, D->main_proj);
+        // Maya stores the feature projection as Q8_0. Commit already supplies both xq and xf.
+        const auto* fc = G.find("fc.weight");
+        raw("fc.weight", fc && fc->type == kQ8_0 ? kQ8_0 : gf::kTypeBF16, 3 * E, E, D->main_proj);
         D->main_norm = f32("enc.output_norm.weight", {uE});
         D->norm = f32("output_norm.weight", {uE});
         if (ok) D->markov_w1 = markov("markov_w1.weight", {256, (uint64_t) V});

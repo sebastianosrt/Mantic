@@ -93,6 +93,32 @@ template<class T> void same(const Buffer<T>& a, const Buffer<T>& b, const char* 
 
 constexpr int E = 5120, HC = 4, MIX = 24, kQ8 = 36;
 
+// The Maya feature projection consumes three 5120-wide captures in Q8_1.
+// A single nonzero weight at each capture boundary tests the strides exactly.
+void maya_projection() {
+    constexpr int width = 3 * E, rows = 32, cols = 5, blocks = width / 32;
+    std::vector<uint8_t> weights(rows * blocks * 34);
+    for (int r = 0; r < rows; ++r) {
+        const int offset = (r * blocks + (r % 3) * E / 32) * 34;
+        weights[offset + 1] = 0x3c;  // F16 unit scale
+        weights[offset + 2] = r + 1;
+    }
+    std::vector<float> input(width * cols);
+    for (int c = 0; c < cols; ++c)
+        for (int i = 0; i < 3; ++i) input[c * width + i * E] = 127.0f * (1 << (i + c));
+    Buffer<float> x(input.size()), y(rows * cols);
+    Buffer<uint8_t> w(weights.size()), q(cols * blocks * kQ8);
+    x.put(input);
+    w.put(weights);
+    gf::quantize_q8_1(x.p, q.p, width * cols, nullptr);
+    gf::MvJob job = {w.p, q.p, x.p, y.p, nullptr, 1.0f, 8, width, rows};
+    require(gf::mvn(&job, 1, cols, nullptr), "Q8_0 feature projection");
+    const auto got = y.get();
+    for (int c = 0; c < cols; ++c)
+        for (int r = 0; r < rows; ++r)
+            require(got[c * rows + r] == input[c * width + (r % 3) * E] * (r + 1), "Q8_0 projection value");
+}
+
 // One mHC read's buffers for nc columns, laid out as the verify window's (a column a stride on).
 struct HcSet {
     int nc;
@@ -238,6 +264,7 @@ int main() {
             for (bool write : {false, true})
                 for (bool lagged : {false, true}) hc_case(nc, write, lagged);
         for (int nc : {2, 5, 8}) cpu_wait_case(nc);
+        maya_projection();
         for (bool bf16 : {false, true}) markov_case(bf16);
         std::puts("PASS: the window's column launches match a launch a column exactly");
     } catch (const std::exception& e) {

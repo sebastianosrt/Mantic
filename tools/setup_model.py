@@ -27,6 +27,7 @@ import yaml
 import mantic_config
 from mantic_config import (ENGRAM, ENGRAM_TENSORS, MODELS, MODEL_NAME, OWN_ENGRAM, SHARD, StalePack, added_files,
                            engram_sources, model_files, pinned_pack, validate_assets)
+from tools import flash1214
 from tools.calibrate_ds41_prefill import build, hash_file, kernel_contract, model_identity
 
 CASES = ((4096, "agent4096"), (32768, "agent32768"))
@@ -42,7 +43,7 @@ GEOMETRY = {"general.architecture": "deepseek41", "deepseek41.block_count": 40, 
 CHECKPOINT = "DeepSeek-V4.1-Flash-1017-"
 ENGRAM_LAYERS = (1, 14)   # the two layers that read an Engram table (deepseek41.ple.layers)
 ENGRAM_WIDTH = 256        # a row's values
-ENGRAM_ROWS = ("IQ4_NL", "Q6_K")   # the row formats the engine reads (src/core/engram_rows.cuh)
+ENGRAM_ROWS = ("IQ4_NL", "Q5_K", "Q6_K")   # the row formats the engine reads (src/core/engram_rows.cuh)
 
 
 def root():
@@ -102,12 +103,14 @@ def pending(cfg):
         shards, engrams = model_files(cfg)
     except ValueError as e:
         return [], str(e)
-    needed = [*shards, *engrams, mantic_config.draft_path(cfg), Path(cfg["exe"]),
+    needed = [*shards, *engrams, Path(cfg["exe"]),
               Path(cfg["exe"]).parent / "libmantic_igpu.so"]
     if cfg.get("checkpoint") == "1214":
-        needed.append(Path(cfg["draft_dir"]) / "SHA256SUMS")
-        if cfg.get("mmproj_file"):
-            needed.append(Path(cfg["mmproj_file"]))
+        needed.extend(flash1214.companions(cfg))
+        if cfg.get("layout_1214") not in flash1214.LAYOUTS:
+            needed.append(Path(cfg["draft_dir"]) / "SHA256SUMS")
+    else:
+        needed.append(mantic_config.draft_path(cfg))
     missing = [str(p) for p in needed if not p.is_file()]
     if missing:
         return [], "missing: " + ", ".join(missing)
@@ -228,6 +231,8 @@ def quant_label(prefix):
     """A shard set's name without the checkpoint's: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M" -> "UD-IQ1_M"."""
     if prefix == mantic_config.PREFIX_1214:
         return "1214-IQ2_XXS"
+    if prefix.startswith(flash1214.BASE):
+        return "1214-" + prefix[len(flash1214.BASE):]
     return prefix[len(CHECKPOINT):] if prefix.startswith(CHECKPOINT) and len(prefix) > len(CHECKPOINT) else prefix
 
 
@@ -252,7 +257,7 @@ def inspect_folder(folder, base_dir):
             raise ValueError("Choose a quantization folder from " + ", ".join(p.name for p in choices))
         if choices:
             folder = choices[0].resolve()
-    shards, engram = added_files(folder)
+    shards, tables = added_files(folder)
     missing = [p.name for p in shards if not p.is_file()]
     if missing:
         raise ValueError(f"{folder}: shards are missing (still downloading?): {', '.join(missing)}")
@@ -269,7 +274,7 @@ def inspect_folder(folder, base_dir):
     if differs:
         raise ValueError(f"{shards[0].name} is not a supported DeepSeek-V4.1 Flash checkpoint with its 384 experts: "
                          + ", ".join(differs))
-    source = engram or Path(base_dir) / ENGRAM
+    source = tables[0] if tables else Path(base_dir) / ENGRAM
     if not source.is_file():
         raise ValueError(f"no Engram table: {folder} has neither its last shard nor {ENGRAM}, and neither has "
                          f"model_dir ({base_dir})")
@@ -278,15 +283,15 @@ def inspect_folder(folder, base_dir):
         raise ValueError(f"{source.name} does not hold the Engram table")
     if table[0].type_name not in ENGRAM_ROWS:   # (its own last shard in another format: without it model_dir's is used)
         raise ValueError(f"{source.name} holds the Engram table as {table[0].type_name} rows: the engine reads "
-                         f"{' and '.join(ENGRAM_ROWS)} tables" + (" (without that shard in the folder the installed "
-                                                                   "table is used)" if engram is not None else ""))
+                         f"{', '.join(ENGRAM_ROWS[:-1])} and {ENGRAM_ROWS[-1]} tables" + (" (without that shard in the folder the installed "
+                                                                   "table is used)" if tables else ""))
     prefix = SHARD.fullmatch(shards[0].name)["prefix"]
-    return {"folder": folder, "shards": shards, "engram": source, "own_engram": engram is not None,
+    return {"folder": folder, "shards": shards, "engram": source, "engrams": tables or [source], "own_engram": bool(tables),
             "bytes": sum(p.stat().st_size for p in shards), "quant": quant_label(prefix)}
 
 
 def engram_label(files):
-    """How an Engram's tables are quantized, from their GGUF headers: "IQ4_NL", "Q6_K" ("" when no file says)."""
+    """Read the actual row format from an Engram GGUF header."""
     from tools.gguf_reader import GGUFFile
     for path in files:
         try:
@@ -337,7 +342,7 @@ def inspect_engram(path):
                          + ", ".join(f"{t.type_name} {list(t.shape)}" for _, t in tables.values()) + ")")
     if not kinds <= set(ENGRAM_ROWS):
         raise ValueError(f"{path} holds the Engram tables as {kinds.pop()} rows: the engine reads "
-                         f"{' and '.join(ENGRAM_ROWS)} tables")
+                         f"{', '.join(ENGRAM_ROWS[:-1])} and {ENGRAM_ROWS[-1]} tables")
     return {"path": path, "files": files, "bytes": sum(p.stat().st_size for p in files), "quant": kinds.pop()}
 
 

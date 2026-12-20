@@ -49,12 +49,11 @@ class Asset:
         return self.size - part
 
 
-def disk_space(assets):
-    """Missing bytes and free bytes per filesystem, including destinations not yet created."""
+def disk_space(assets, *, reservations=()):
+    """Missing bytes plus any (directory, bytes) for preparation, grouped by filesystem."""
     devices = {}
-    for asset in assets:
-        needed = asset.remaining()
-        folder = asset.path.parent
+    downloads = [(asset.path.parent, asset.remaining()) for asset in assets]
+    for folder, needed in [*downloads, *reservations]:
         while not folder.exists():
             folder = folder.parent
         if not folder.is_dir():
