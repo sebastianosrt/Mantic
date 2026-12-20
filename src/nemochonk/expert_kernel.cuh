@@ -8,6 +8,17 @@ __device__ inline float elem(unsigned n) {
     int a = (0xC8643210u >> ((n & 7)*4)) & 15;
     return (n & 8) ? -0.5f*a : 0.5f*a;
 }
+#ifdef __HIPCC__
+// Each signed E2M1 value fits in the high byte of an IEEE binary16.
+// Decode four nibbles with a single gfx1151 byte permutation.
+__device__ inline unsigned half_bytes(unsigned x) {
+    return __builtin_amdgcn_perm(0x46444240u,0x3e3c3800u,x&0x07070707u) | ((x&0x08080808u)<<4);
+}
+__device__ inline float from_byte(unsigned v) {
+    unsigned short bits=v<<8;
+    return float(__builtin_bit_cast(_Float16,bits));
+}
+#endif
 __device__ inline float round_bf(float x) {
     unsigned u=__float_as_uint(x);
     return __uint_as_float((u+32767+((u>>16)&1)) & 0xffff0000u);
@@ -27,10 +38,15 @@ __device__ inline float ordered_clamp(float v) {
 }
 // Transpose each 32-value activation block once into the lane order
 // already used for intermediate values. No arithmetic or rounding.
-__global__ void tile_latent(const float* input, float4* tiled) {
+template<class T>
+__global__ void tile_latent(const T* input, float4* tiled) {
     int t=blockIdx.x*blockDim.x+threadIdx.x;
     const auto* x=input+(t/8)*32+t%8;
-    tiled[t]=make_float4(x[0],x[8],x[16],x[24]);
+    auto read=[&](int i) {
+        if constexpr (sizeof(T)==2) return __uint_as_float(unsigned(x[i])<<16);
+        else return x[i];
+    };
+    tiled[t]=make_float4(read(0),read(8),read(16),read(24));
 }
 
 template<bool down,int batch,bool exact=false,bool checking=false>
@@ -56,7 +72,17 @@ __global__ void mx_rows(const Group* __restrict__ jobs, const float* __restrict_
             unsigned w=words[u/2]>>((u&1)*16);
             unsigned e=(u<4 ? exponents.x : exponents.y)>>((u&3)*8);
             float scale=__uint_as_float((e&255)<<23);
-            float w0=elem(w),w1=elem(w>>8),w2=elem(w>>4),w3=elem(w>>12);
+            float w0,w1,w2,w3;
+#ifdef __HIPCC__
+            if constexpr (exact && !checking) {
+                unsigned lo=half_bytes(words[u/2])>>((u&1)*16);
+                unsigned hi=half_bytes(words[u/2]>>4)>>((u&1)*16);
+                w0=from_byte(lo); w1=from_byte(lo>>8); w2=from_byte(hi); w3=from_byte(hi>>8);
+            } else
+#endif
+            {
+                w0=elem(w); w1=elem(w>>8); w2=elem(w>>4); w3=elem(w>>12);
+            }
             #pragma unroll
             for (int j=0; j<batch; ++j) {
                 if (!exact && j>=job.count) break;
@@ -164,8 +190,8 @@ __global__ void vector_rows(const Group* jobs, const float* input, float* output
 }
 
 // All verification routes use isolated arithmetic, even in a full group.
-template<bool checking=false,class Stream>
-void launch_grouped(const Group* jobs, const int* counts, const float* x, float* tiled,
+template<bool checking=false,class T,class Stream>
+void launch_grouped(const Group* jobs, const int* counts, const T* x, float* tiled,
                     int rows, float* hidden, float* y, Stream stream) {
     tile_latent<<<rows,192,0,stream>>>(x,reinterpret_cast<float4*>(tiled));
     auto launch = [&]<int B>() {

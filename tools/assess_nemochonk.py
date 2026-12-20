@@ -36,8 +36,23 @@ def metrics(item):
     if item["case"] in ("fresh", "warm", "fill", "followup"):
         values["prefill_tok_s"] = item["fresh_tok_s"]
     if item["case"] == "arrival":
-        values["arrival_ttft_ms"] = item["streams"][-1]["ttft_ms"]
+        prompt = item["streams"][-1]
+        active = item["streams"][:-1]
+        values["arrival_ttft_ms"] = prompt["ttft_ms"]
         values["prompt_slices"] = item["prompt_slices"]
+        # Exclude generation before the arrival and after its first token.
+        # BLOCK is an interrupted layer, only PP certifies completed input.
+        start = prompt["sent"]
+        end = min(prompt["times"][0], min(s["times"][-1] for s in active))
+        if end <= start:
+            raise ValueError("No generation during arrival")
+        done = max((n for t, n in prompt.get("progress", []) if t <= end), default=0)
+        values["overlap_prompt_tokens"] = done
+        values["overlap_prompt_tok_s"] = done / (end - start)
+        outputs = [sum(start < t <= end for t in s["times"]) for s in active]
+        values["overlap_output_tok_s"] = sum(outputs) / (end - start)
+        for i, count in enumerate(outputs, 1):
+            values[f"overlap_client_{i}_tok_s"] = count / (end - start)
     if item["overlap"]:
         values["decode_tok_s"] = item["overlap"]["tok_s"]
         for i, tps in enumerate(item["overlap"]["each_tok_s"]):

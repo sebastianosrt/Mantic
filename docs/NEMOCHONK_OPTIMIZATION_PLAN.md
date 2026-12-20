@@ -1,4 +1,53 @@
-# Next NemoChonk Nano throughput experiments
+# NemoChonk Nano throughput experiments
+
+## Second pass results and remaining work
+
+The [second pass measurements](NEMOCHONK.md#second-throughput-pass-on-20-december-2026)
+compare the two staged builds on the same workloads. The table below
+uses the 32K steady decode groups. Each value is the median across
+three processes after reducing repeats within each process.
+
+| Active | Verification ms/round | Draft ms/round | RTX share of decode routes |
+| ---: | ---: | ---: | ---: |
+| 1 | 28.0 → 24.1 | 5.8 → 6.1 | 22.9% → 58.2% |
+| 2 | 39.3 → 32.6 | 8.8 → 9.3 | 26.2% → 58.0% |
+| 3 | 40.7 → 33.2 | 11.3 → 12.0 | 24.8% → 56.8% |
+| 4 | 42.9 → 34.7 | 15.1 → 16.0 | 27.7% → 62.7% |
+
+A diagnostic build timed the routed layers with added synchronization.
+For 512 prompt rows, the median Radeon kernel time was 12.72 ms,
+compared with 5.62 ms for CUDA kernels and 0.37 ms for copying results
+between host buffers. For eight verification rows across four clients
+the kernel times were 0.96 ms and 0.26 ms respectively. The GPU timings
+overlap. The paired measurements used the release build without the
+timing barriers.
+
+* **Routed work.** Kept the Radeon MXFP4 unpack change for prefill,
+  BF16 latent transfers and grouping verification work by width on the
+  RTX. The direct host buffer, alternate CUDA unpack and packed Radeon
+  intermediates showed insufficient benefit in screening.
+* **Expert placement.** Bulk uploads now scale with remote work.
+  Decode tracks demand separately, staging replacements while Radeon
+  kernels run and uploading during the next draft. The draft column
+  includes waiting for those uploads. In a combined 16K and 32K run,
+  median bulk uploads grew from 106.5 to 130.5 GiB and decode added
+  66.7 GiB. Bulk counters now include chunks during active generation,
+  so the two builds count different sets of prompt routes.
+* **DFlash2.** Batched small history projections and moved ring indexing
+  out of the attention loop. The per-session attention launches remain
+  a candidate for batching.
+* **Scheduling.** Added a sustained arrival benchmark. Kept the existing
+  scheduler and its layer boundaries.
+
+Next, profile the optimized build at four active sessions. Test batched
+draft attention with the existing partition order and measure whether
+it exposes transfer waits. Sweep the decode upload limit under both
+related and unrelated prompts, tracking individual client rates and
+worst gaps. Extend the sustained arrival test to 16K and 32K with
+answers long enough to span prefill before tuning the scheduler.
+Use the second pass as the baseline for those trials.
+
+## Original experiment plan
 
 Use the [December 20 optimized engine](NEMOCHONK.md#staged-throughput-measurements-on-20-december-2026)
 as the baseline. Freeze its executable and matching HIP library before
@@ -6,7 +55,7 @@ rebuilding. Keep ordered target arithmetic, the existing chat template,
 prompt block boundaries, cache replay and DFlash2 enabled. Stage each
 experiment separately on the RTX 3090 and Radeon 8060S.
 
-## What the current runs show
+### First pass observations
 
 The 32,768-token Python document runs used four available slots and
 96-token replies. These medians come from three process runs with three
@@ -34,7 +83,7 @@ for those routes amounted to another 148.3 GiB, calculated from the
 eligible bulk chunks across the process. Timings are needed to determine
 how much of either transfer delays the next layer.
 
-## Experiment order
+### Experiment order
 
 1. **Measure waits in the routed layers.** In [engine.cu](../src/nemochonk/engine.cu)
    and [helper.hip](../src/nemochonk/helper.hip), sample route readiness,
@@ -84,7 +133,7 @@ how much of either transfer delays the next layer.
    measured layer and decode costs. Keep yields at layer boundaries and
    reject improvements obtained by starving the new request.
 
-## Acceptance for each candidate
+### Acceptance for each candidate
 
 * Run [the staged checks](NEMOCHONK.md#comparing-staged-nemochonk-builds)
   under the shared GPU lock with serving idle. Compare raw exported

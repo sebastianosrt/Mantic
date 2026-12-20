@@ -75,7 +75,11 @@ struct Draft {
     cublasHandle_t blas;
     int shortlist;
     void load(Arena&, const std::string&, cudaStream_t, cublasHandle_t, int chunk, int vocab, int parallel);
-    void absorb(int slot, const BF* taps, unsigned start, unsigned rows);
+    struct Commit {
+        const BF* taps;
+        int slot, start, rows;
+    };
+    void absorb(const Commit* commits, int count);
     void propose(const DraftInput*, int batch, const BF* embedding, const BF* head, Proposal* result);
 };
 }

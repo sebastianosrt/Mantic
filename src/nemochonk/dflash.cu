@@ -114,14 +114,39 @@ void Draft::load(Arena& arena, const std::string& path, cudaStream_t s, cublasHa
     plan = arena.device<Proposal>(parallel);
 }
 
-void Draft::absorb(int slot, const BF* taps, unsigned start, unsigned rows) {
-    nc_bf16_linear(blas,taps,fc,features,rows,H,5*H,stream);
-    nc_df2_norm16<<<rows,256,0,stream>>>(features,hidden,{rows,H,1e-6f,0},context);
-    for (unsigned i=0; i<5; ++i) {
-        auto& a = layers[i];
-        nc_bf16_linear(blas,context,a.qkv+H*H,qkv,rows,2048,H,stream);
-        Df2PrepArgs args{rows,0,8,start,2048,0,0,1024,a.ring,i<4,1e-6f,10000};
-        nc_df2_prep<<<dim3(8,rows),32,0,stream>>>(qkv,a.qn,a.kn,args,q,a.keys+slot*a.ring*1024,a.values+slot*a.ring*1024);
+void Draft::absorb(const Commit* commits, int count) {
+    // At most eight rows use the same per-row GEMV reduction as a solo
+    // step. Keep any wider span (including prefill) in its own GEMM.
+    for (int first=0;first<count;) {
+        int end=first+1;
+        unsigned rows=commits[first].rows;
+        while (end<count && rows+commits[end].rows<=8) rows+=commits[end++].rows;
+        const BF* taps=commits[first].taps;
+        if (end-first>1) {
+            // The draft MLP scratch is idle until the next proposal.
+            BF* out=gu;
+            for (int j=first;j<end;++j) {
+                size_t size=commits[j].rows*5*H;
+                check(cudaMemcpyAsync(out,commits[j].taps,size*sizeof(BF),cudaMemcpyDeviceToDevice,stream));
+                out+=size;
+            }
+            taps=gu;
+        }
+        nc_bf16_linear(blas,taps,fc,features,rows,H,5*H,stream);
+        nc_df2_norm16<<<rows,256,0,stream>>>(features,hidden,{rows,H,1e-6f,0},context);
+        for (unsigned i=0;i<5;++i) {
+            auto& a=layers[i];
+            nc_bf16_linear(blas,context,a.qkv+H*H,qkv,rows,2048,H,stream);
+            int offset=0;
+            for (int j=first;j<end;++j) {
+                auto& c=commits[j];
+                unsigned base=c.slot*a.ring*1024;
+                Df2PrepArgs args{unsigned(c.rows),0,8,unsigned(c.start),2048,0,0,1024,a.ring,i<4,1e-6f,10000};
+                nc_df2_prep<<<dim3(8,c.rows),32,0,stream>>>(qkv+offset,a.qn,a.kn,args,q,a.keys+base,a.values+base);
+                offset+=c.rows*2048;
+            }
+        }
+        first=end;
     }
 }
 

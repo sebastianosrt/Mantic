@@ -83,19 +83,64 @@ void check_demand() {
     loads[1]=3;
     loads[3]=1;
     loads[5]=12;
-    assert(demand.observe(loads,slots).incoming==-1);
+    assert(demand.observe(loads,slots,1)[0].incoming==-1);
     loads[5]=0;
     loads[7]=3;
-    assert(demand.observe(loads,slots).incoming==-1);
+    assert(demand.observe(loads,slots,1)[0].incoming==-1);
     loads[9]=loads[7];
-    auto change=demand.observe(loads,slots);
+    auto change=demand.observe(loads,slots,1)[0];
     assert(change.incoming==7 && change.outgoing==3);
     loads[3]=2;
-    assert(demand.observe(loads,slots).incoming==-1);
+    assert(demand.observe(loads,slots,1)[0].incoming==-1);
     slots.fill(-1);
-    assert(demand.observe(loads,slots).incoming==-1);
+    assert(demand.observe(loads,slots,1)[0].incoming==-1);
     slots.fill(0);
-    assert(demand.observe(loads,slots).incoming==-1);
+    assert(demand.observe(loads,slots,1)[0].incoming==-1);
+}
+
+void check_replacements() {
+    using namespace mantic::nemo;
+    Demand demand;
+    Demand::Counts slots, loads{};
+    slots.fill(-1);
+    slots[0]=2;
+    slots[1]=0;
+    slots[2]=1;
+    loads[1]=1;
+    loads[2]=5;
+    loads[3]=11;
+    loads[4]=4;
+    loads[5]=12;
+    assert(Demand::budget(0,5120)==1);
+    assert(Demand::budget(3200,4800)==4);
+    assert(Demand::budget(5120,5120)==Demand::limit);
+    assert(demand.observe(loads,slots,5)[0].incoming==-1);
+    loads[5]=3;
+    auto picks=demand.observe(loads,slots,5);
+    assert(picks[0].incoming==3 && picks[0].victim(slots)==2);
+    assert(picks[1].incoming==4 && picks[1].victim(slots)==0);
+    assert(picks[2].victim(slots)==-1);
+    assert(demand.observe(loads,slots,1)[1].incoming==-1);
+
+    // Score capped sibling routes even outside this layer's upload turn.
+    loads={};
+    loads[8]=10;
+    assert(demand.decode(loads,slots,false).incoming==-1);
+    assert(demand.recent[8]==256);
+    loads[8]=1;
+    auto swap=demand.decode(loads,slots,true);
+    assert(swap.incoming==8 && swap.outgoing==0 && swap.victim(slots)==2);
+    assert(demand.recent[8]==376);
+    // A resize can evict the planned victim or refill the incoming expert.
+    slots[0]=-1;
+    assert(swap.victim(slots)==-1);
+    slots[0]=2;
+    slots[8]=3;
+    assert(swap.victim(slots)==-1);
+    slots.fill(-1);
+    assert(demand.decode(loads,slots,true).incoming==-1);
+    for (int i=0;i<256;++i) demand.decode({},slots,false);
+    assert(demand.recent[8]==0);
 }
 
 void check_scheduler() {
@@ -194,6 +239,7 @@ int main() {
     check_scheduler();
     check_grouping();
     check_demand();
+    check_replacements();
     check_repack();
     check_sampling();
 }

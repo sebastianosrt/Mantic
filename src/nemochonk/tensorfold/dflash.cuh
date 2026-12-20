@@ -259,7 +259,10 @@ extern "C" __global__ void __launch_bounds__(128) nc_df2_attend(
     if (lane == 0u) { PM[slot] = -INFINITY; PL[slot] = 0.0f; }
     return;
   }
-  const uint64_t ld = static_cast<uint64_t>(a.groups) * 128u;
+  // Rings are padded to whole 128-key partitions. Even the partial
+  // partitions at either end stay contiguous across all four-key steps.
+  const uint32_t ld = a.groups * 128u;
+  const uint32_t origin = (from % a.ring) * ld + kv * 128u + 4u * lane;
   const float4 qr = nc_load_bf16x4(Q + (static_cast<uint64_t>(row) * a.heads + head) * 128u + 4u * lane);
   const float4 qv = make_float4(qr.x * a.scale, qr.y * a.scale, qr.z * a.scale, qr.w * a.scale);
   float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -270,7 +273,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_df2_attend(
 #pragma unroll
     for (uint32_t u = 0u; u < 4u; ++u) {
       const bool live = (i0 + u) < to;
-      const uint64_t at = static_cast<uint64_t>((live ? (i0 + u) : from) % a.ring) * ld + kv * 128u + 4u * lane;
+      const uint32_t at = origin + (live ? (i0 + u - from) * ld : 0u);
       vr[u] = nc_load_bf16x4(V + at);
       const float4 kv4 = nc_load_bf16x4(K + at);
       const float sc = nc_warp_sum(nc_dot4(qv, kv4));

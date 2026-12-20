@@ -127,18 +127,27 @@ target verification shared with at least one other decoder.
 * The ordered expert kernels group jobs by their actual width from one
   through eight. They transpose each latent block once, preserving the
   original FP32 operations, including the separate arithmetic for isolated
-  routes and verification. The RTX keeps its original path for up to 16
-  rows. The Radeon returns only the computed routes in a contiguous buffer.
-  The final merge uses the original weight indices and reduction order.
-  Keep the matching engine and Radeon helper together. The helper interface
-  changed to `nemo_helper_v3`.
-* With no decoder active, each routed layer can replace one RTX expert per
-  prompt chunk of at least 256 rows. A candidate's lower route count over
-  two successive eligible chunks must reach twice the resident's higher
-  count, with a minimum of two. The replacement waits for the last local
-  reader. The coordinator publishes the new slot after the copy completes.
-  The GPU memory budget and the order used to shrink and refill the cache
-  continue to account for every slot.
+  routes and verification. The RTX also groups verification routes.
+  On the Radeon, a byte permutation unpacks four signed MXFP4 values
+  during prompt processing. Ordered execution transfers the original
+  BF16 latent rows to the Radeon and expands them to FP32 during the
+  transpose. Only the computed FP32 routes come back. The final merge
+  uses the original weight indices and reduction order. Keep the matching
+  engine and Radeon helper together. The interface is `nemo_helper_v4`.
+* Each routed layer can replace up to five RTX experts per prompt chunk
+  of at least 256 rows. A candidate's lower route count over two such
+  chunks must reach twice the resident's higher count, with a minimum
+  of two. The transfer budget rises with the number of remote routes.
+  The copy stream waits for local readers of any occupied victim slot.
+  The same budget applies when other clients are decoding.
+* Verification tracks recent demand separately by layer, discounting
+  older observations by 1/32 per round. Each expert earns at most two
+  votes per round. Seven of the 28 routed layers can each stage one
+  replacement on a rotating basis when at least eight expert ranks fit.
+  A candidate needs at least two votes and twice the resident score.
+  Uploads overlap the next draft. The engine rechecks both experts'
+  locations after intervening prompt work or cache resizing and updates
+  the mapping only when the copies have finished.
 * The configured context defaults to 262,144 and is capped there for this
   engine. CUDA virtual memory grows in 4,096-position increments and
   releases expert slots as needed. The service reserves eight positions
@@ -152,6 +161,10 @@ target verification shared with at least one other decoder.
   blocks 0, 10, 19, 29 and 39. Intermediate prompt chunks retain all five
   readouts and skip the vocabulary projection. Its four sliding layers keep 4,096 positions
   each. The global draft layer keeps a bounded 16,384-position history.
+  DFlash2 refreshes its history by projecting up to eight accepted rows
+  together, then writing each session's keys and values to its own ring.
+  Wider spans keep their original matrix shapes. Draft attention computes
+  the ring offset once for each contiguous 128-key partition.
   Draft prediction uses the first 65,536 head rows and a trained top-32
   pair selector. These bounds apply only to proposals.
 * The target checks a linear path or a best-first tree. Each row sees
@@ -267,6 +280,8 @@ args=(--suite throughput --lengths 4096 --arrivals --tokens 96 --repeats 3)
 cat serve/server.py serve/engine.py >artifacts/agent-source.txt
 "${bench[@]}" --staged --suite throughput --lengths 16384 32768 --arrivals \
   --tokens 96 --repeats 3 --document artifacts/agent-source.txt --out artifacts/long1
+"${bench[@]}" --staged --suite sustained --lengths 4096 --tokens 640 \
+  --document artifacts/agent-source.txt --out artifacts/sustained1
 "${bench[@]}" --staged --suite cancel
 "${bench[@]}" --staged --suite capacity --tokens 96 --repeats 3
 ```
@@ -277,8 +292,17 @@ output tokens across runs. It reports medians within each process, then
 the median of paired percentage changes. Run both builds in alternating
 order. `capacity` grows four histories through 65,536, 131,072 and 261,120
 tokens, checks cached decode with the automatic controller, then fills
-four 262,144-token windows. `cancel` interrupts a cached extension while
-three other decoders run and verifies both the survivors and a retry.
+four 262,144-token windows. The `--repeats` count also applies to the
+last 32-token group. `cancel` interrupts a cached extension while three
+other decoders run and verifies both the survivors and a retry.
+
+The `sustained` suite sends a fresh prompt during one, two and three
+long answers. Each original stream must emit a token after the new
+request's first token. Increase `--tokens` for larger prompts. For
+all arrivals, `tools.assess_nemochonk` also reports completed prompt
+tokens and aggregate and per-client output rates from submission through
+the earlier of the new first token and the first original stream's last
+token. Only completed prompt blocks count toward input progress.
 
 For cross-build score checks, run the same `parity` or `anchor` suite
 with `--export-controls` on both builds and compare the two `controls.bin`
@@ -287,6 +311,157 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Second throughput pass on 20 December 2026
+
+This compares the [first optimized build](#staged-throughput-measurements-on-20-december-2026)
+with the second pass on NemoChonk Nano MXFP4 and DFlash2 in automatic
+mode. Both ran natively on the RTX 3090 and Radeon 8060S with ordered
+experts. The executable and helper SHA-256 prefixes were
+`07efd7e8e83e` and `5bcb505b60fc` before, `56d96ba1345c` and `e98b95e5b718`
+after. The second pass uses another 35.1 MiB of pinned host staging
+for expert uploads. The RTX memory budget is unchanged.
+
+### Fresh and cached requests
+
+Each cell gives the median before → after. Three pairs of processes
+ran in baseline-first, candidate-first, baseline-first order. The
+four-slot runs used the repeated Python prompt at 4K and the frozen
+Python source above at 16K then 32K. Within each process, each session
+count had one fresh group, three exact repeats, one arrival where a
+slot was free and three consecutive rendered follow-ups. Greedy and
+seeded clients alternated. The expert cache remained live throughout
+each process. The assessor takes the median of repeats within each
+process, then the median percentage change across matched pairs.
+
+Fresh rate counts prompt tokens through the last first token.
+Follow-ups include the previous answer and next user message, prompt
+processing and up to 96 new tokens. Steady decode measures aggregate
+output during the common generating interval of the exact repeats.
+TTFT is time to first token. Across these 12 cases, paired gains were
+2.7–19.8% in fresh rate, 7.4–18.6% in follow-up turns/min and
+8.4–17.2% in steady decode. All three rates improved in every pair.
+
+| Input per session | Active | Fresh tok/s | Follow-up turns/min | Steady decode tok/s | Slowest follow-up TTFT, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 1025 → 1236 | 37.1 → 41.7 | 63.0 → 70.6 | 206 → 153 |
+| 4,096 | 2 | 1237 → 1291 | 44.9 → 51.7 | 90.2 → 102.5 | 415 → 335 |
+| 4,096 | 3 | 1138 → 1267 | 55.2 → 62.2 | 118.4 → 130.8 | 614 → 521 |
+| 4,096 | 4 | 1071 → 1235 | 63.4 → 71.0 | 128.7 → 139.5 | 824 → 717 |
+| 16,384 | 1 | 997 → 1169 | 32.6 → 38.3 | 59.1 → 67.3 | 219 → 168 |
+| 16,384 | 2 | 1135 → 1188 | 43.0 → 51.1 | 80.4 → 94.0 | 445 → 356 |
+| 16,384 | 3 | 1128 → 1177 | 49.8 → 57.5 | 102.1 → 119.5 | 698 → 562 |
+| 16,384 | 4 | 1126 → 1168 | 52.9 → 61.8 | 106.0 → 121.8 | 931 → 738 |
+| 32,768 | 1 | 1124 → 1175 | 32.8 → 37.9 | 65.3 → 76.6 | 221 → 180 |
+| 32,768 | 2 | 1121 → 1157 | 41.7 → 44.8 | 75.4 → 86.7 | 460 → 399 |
+| 32,768 | 3 | 1117 → 1150 | 46.5 → 53.8 | 98.8 → 113.6 | 726 → 585 |
+| 32,768 | 4 | 1113 → 1143 | 52.8 → 61.9 | 102.8 → 117.7 | 967 → 758 |
+
+The single-slot control used the source document at both lengths.
+Follow-up turns/min rose by 18.5% at 4K and 19.6% at 32K.
+
+| Input | Active | Fresh tok/s | Follow-up turns/min | Steady decode tok/s | Follow-up TTFT, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 867 → 1040 | 33.5 → 39.7 | 56.9 → 67.7 | 221 → 154 |
+| 32,768 | 1 | 1094 → 1177 | 33.0 → 39.2 | 65.3 → 76.7 | 220 → 162 |
+
+### Arrivals during generation
+
+After all existing clients emit at least eight tokens, a fresh request
+asks for eight output tokens. Existing clients have a 96-token limit.
+Decode covers their common generation interval. For each group we took
+the largest client p95 and the maximum inter-token delay, then the median
+across processes. Turns/min includes all clients. With two existing 4K
+clients, the worst gap rose from 93 to 96 ms even as p95 fell from 88
+to 81 ms.
+
+| Input | Existing | New TTFT, s | Existing decode tok/s | p95 gap, ms | Max gap, ms | All turns/min |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 4.76 → 4.29 | 45.3 → 50.8 | 56 → 44 | 65 → 64 | 24.18 → 26.83 |
+| 4,096 | 2 | 5.32 → 4.79 | 53.6 → 55.3 | 88 → 81 | 93 → 96 | 32.21 → 35.76 |
+| 4,096 | 3 | 5.99 → 5.18 | 68.9 → 73.5 | 93 → 85 | 97 → 96 | 38.29 → 44.12 |
+| 16,384 | 1 | 15.82 → 14.77 | 41.9 → 52.8 | 61 → 49 | 71 → 54 | 7.48 → 8.03 |
+| 16,384 | 2 | 16.64 → 15.54 | 49.6 → 54.7 | 92 → 86 | 93 → 91 | 10.61 → 11.37 |
+| 16,384 | 3 | 17.22 → 16.12 | 64.9 → 75.4 | 97 → 86 | 100 → 92 | 13.63 → 14.58 |
+| 32,768 | 1 | 30.53 → 29.18 | 32.4 → 40.6 | 83 → 73 | 96 → 92 | 3.90 → 4.08 |
+| 32,768 | 2 | 31.24 → 29.79 | 44.0 → 51.7 | 94 → 84 | 103 → 95 | 5.70 → 5.98 |
+| 32,768 | 3 | 31.91 → 30.44 | 61.1 → 71.6 | 99 → 88 | 112 → 100 | 7.42 → 7.78 |
+
+The incoming prompt often outlasted the other answers. With three
+existing 32K histories the new prompt completed 1,536 → 1,024 tokens
+before the first existing answer ended. That window shortened as
+generation sped up. The time to the incoming first token includes the
+remainder of prompt processing.
+
+The separate `sustained` test used the 4K source document, a 640-token
+limit and one arrival per concurrency level in each of three process
+pairs. All original clients kept generating through the incoming first
+token. The output column counts only original clients between submission
+and that token. Gap statistics cover their full answers.
+
+| Input | Existing | New TTFT, s | Output during arrival, tok/s | p95 gap, ms | Max gap, ms | All turns/min |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1 | 8.97 → 7.37 | 34.5 → 38.0 | 67 → 66 | 79 → 79 | 8.36 → 9.70 |
+| 4,096 | 2 | 9.25 → 7.04 | 51.2 → 55.8 | 84 → 79 | 95 → 87 | 9.20 → 10.84 |
+| 4,096 | 3 | 8.39 → 7.09 | 66.2 → 70.9 | 90 → 83 | 96 → 102 | 10.68 → 12.29 |
+
+All 4,096 incoming tokens completed in the overlap window. Paired
+throughput gains during that window ranged from 7.2% to 10.0% per
+existing client. With three clients, the median worst gap rose by 6 ms
+while the median p95 fell by 7 ms.
+
+### Four histories near capacity
+
+Four conversations grew together. The first pair ran the optimized
+build first with three 96-token repeats per level. The second pair
+reversed the order and used nine repeats. Each cell gives median
+aggregate decode in tokens/s, baseline → optimized. All four processes
+held the histories without host KV spill.
+
+| Pair | Tokens per history | One active | Two active | Three active | Four active |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 65,536 | 63.0 → 65.9 | 78.5 → 87.0 | 102.3 → 112.6 | 106.0 → 116.9 |
+| 1 | 131,072 | 57.8 → 61.2 | 73.4 → 81.5 | 85.1 → 92.1 | 93.6 → 100.8 |
+| 1 | 261,120 | 51.6 → 50.7 | 58.9 → 58.8 | 71.7 → 73.0 | 81.1 → 82.5 |
+| 2 | 65,536 | 63.3 → 66.0 | 78.5 → 87.0 | 102.3 → 112.7 | 105.9 → 117.0 |
+| 2 | 131,072 | 57.9 → 61.3 | 73.4 → 82.6 | 85.6 → 91.6 | 94.5 → 99.7 |
+| 2 | 261,120 | 50.1 → 51.7 | 58.6 → 59.1 | 71.9 → 73.0 | 81.4 → 82.5 |
+
+The 261,120-token groups left two RTX expert slots per layer, below
+the threshold for decode swaps. The first pair's small aggregate losses
+at one and two active sessions reversed in the second pair. With four
+active, client one lost 0.27% in both common intervals. Its median count
+during the overlap was 72 → 71 tokens in both pairs. Its own first-to-last
+rate was 20.41 → 20.24 and 20.40 → 20.62 tokens/s respectively.
+
+In the last test each client reused 262,112 tokens and generated 32,
+filling four 262,144-token windows. The first pair measured one group
+at 91.9 → 90.8 tokens/s, counting 86 → 84 tokens during the common
+interval. The reverse pair measured nine groups at 88.6 → 92.8 tokens/s.
+Through the last completion, the corresponding rates were 153.2 → 154.6
+and 153.2 → 154.4 turns/min. The short common interval makes the decode
+rate sensitive to a few tokens crossing its endpoints.
+
+### Score and cache checks
+
+The builds matched byte for byte on all 262,144 FP32 scores per plain
+draw for 576 draws in `parity`, 304 in `anchor` and 192 on the 32K Python
+source. All 1,488 visited speculative draws on the short prompts matched
+the plain engine. The three original-shard controls agreed on the top
+token with maximum KL 0.00055 nats and maximum absolute NLL difference
+0.00551 nats. These comparisons hold inputs and cache states fixed.
+
+Placement, 96 MiB pressure, 64 MiB spill and reclamation, cancellation
+and retry, and the 2,048 and 4,096 attention boundaries passed. Separate
+device checks matched the signed MXFP4 unpack and BF16 transpose bit for
+bit. A draft comparison across 32 groups of one to four sessions matched
+the updated KV rows, hidden outputs, proposal IDs, parents and paths,
+including ring wraparound.
+
+The paired timing runs checked input hashes, reuse, sampling mode, output
+IDs and finish reasons. Full score comparisons extend through 32K.
+HTTP overhead, long-document recall and general agreement with the
+original shards remain unqualified.
 
 ## Staged throughput measurements on 20 December 2026
 

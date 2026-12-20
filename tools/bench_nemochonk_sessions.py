@@ -365,7 +365,7 @@ class Bench:
                 if not max(0, previous - 33) <= ready["reused"] <= max(0, previous - 2):
                     raise RuntimeError("Lost a long conversation prefix")
             for n in ([4] if full else range(1, 5)):
-                for rep in range(1 if full else repeats):
+                for rep in range(repeats):
                     group = [self.request(j, size, 32 if full else limit, sampled=bool(j % 2), suffix=histories[j])
                              for j in range(n)]
                     self.run("full" if full else "steady", group, size=size, rep=rep)
@@ -423,6 +423,31 @@ class Bench:
                            for old, a in zip(previous, group)):
                         raise RuntimeError("Lost a rendered conversation prefix")
 
+    def sustained(self, tok, tpl, lengths, repeats, limit):
+        """Keep all original decoders busy until the arriving prompt has a token."""
+        topics = ("graph traversal", "a parser", "a sorting algorithm")
+        incoming = agent_tail(tok, tpl, [dict(role="user", content="\nSummarize this code in detail.")])
+        for size in lengths:
+            for n in range(1, 4):
+                tails = [agent_tail(tok, tpl, [dict(role="user", content=(
+                    f"\nProject {n} of {size}. Write 100 detailed Python exercises about {topic}. "
+                    "Give a complete example solution and explanation for every exercise."))])
+                         for topic in topics[:n]]
+
+                def readers(tokens, options=""):
+                    return [self.request(j, size, tokens, options, sampled=bool(j % 2), suffix=tail)
+                            for j, tail in enumerate(tails)]
+
+                self.run("fresh", readers(1, "fresh=1"), size=size)
+                for rep in range(repeats):
+                    arrival = self.request(n, size, 8, "fresh=1", suffix=incoming)
+                    group = self.run("arrival", readers(limit), arrival, size=size, rep=rep)
+                    active = group[:-1]
+                    if any(a["reused"] != size or a["peak"] < n for a in active) or arrival["reused"]:
+                        raise RuntimeError("Expected cached decoders and a cold arrival")
+                    if not arrival["times"] or not all(a["times"][-1] > arrival["times"][0] for a in active):
+                        raise RuntimeError("Arrival outlasted the active streams. Increase --tokens or shorten --lengths.")
+
     def mixed(self, slices, lengths, repeats, limit):
         for length in lengths:
             for n in range(1, 4):
@@ -438,26 +463,28 @@ class Bench:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "agents", "throughput"], required=True)
+    parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "sustained", "agents", "throughput"], required=True)
     parser.add_argument("--lengths", nargs="+", type=int)
     parser.add_argument("--widths", nargs="+", type=int, default=[8, 12, 16])
     parser.add_argument("--slices", nargs="+", type=int, default=[65])
-    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--tokens", type=int, help="output limit (768 for sustained, otherwise 128)")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--sessions", type=int, choices=range(1, 5), help="slot count for solo or throughput")
     build = parser.add_mutually_exclusive_group()
     build.add_argument("--staged", action="store_true")
     build.add_argument("--binary-dir", type=Path, help="frozen engine and HIP helper under the checkout")
     parser.add_argument("--arrivals", action="store_true", help="submit a new prompt while other sessions decode")
-    parser.add_argument("--document", type=Path, help="use a plain UTF-8 prompt body for throughput or parity")
+    parser.add_argument("--document", type=Path, help="use a plain UTF-8 prompt body for throughput, sustained or parity")
     parser.add_argument("--compare-placement", action="store_true", help="run plain controls entirely on Radeon for MoE")
     parser.add_argument("--cache-mib", type=int, help="cap the dynamic RTX budget to test host spill")
     parser.add_argument("--export-controls", action="store_true",
                         help="write the plain reference rows to controls.bin (1 MiB per draw)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    if args.document and args.suite not in ("throughput", "parity"):
-        parser.error("--document requires --suite throughput or parity")
+    if args.tokens is None:
+        args.tokens = 768 if args.suite == "sustained" else 128
+    if args.document and args.suite not in ("throughput", "parity", "sustained"):
+        parser.error("--document requires --suite throughput, sustained or parity")
     if args.export_controls and args.suite not in ("parity", "anchor"):
         parser.error("--export-controls requires parity or anchor")
     cfg = load(model="nemochonk")
@@ -477,7 +504,7 @@ def main():
         parser.error("--compare-placement requires --suite parity")
     if args.tokens < 1 or args.repeats < 1 or any(n < 4 for n in args.lengths or ()):
         parser.error("Use positive tokens and repeats and at least four prompt tokens")
-    if args.suite == "throughput" and (min(args.lengths or [4096]) < 128 or args.tokens < 9):
+    if args.suite in ("throughput", "sustained") and (min(args.lengths or [4096]) < 128 or args.tokens < 9):
         parser.error("Use at least 128 prompt and nine output tokens")
     if args.suite in ("mixed", "agents") and args.tokens < 9:
         parser.error("The new prompt arrives after eight tokens")
@@ -489,7 +516,8 @@ def main():
     body = ids[2:-3]
     if args.document:
         body = tok.encode_plain(args.document.read_text(encoding="utf-8"))
-        if len(body) < max(args.lengths or [4092 if args.suite == "parity" else 32768]):
+        default_size = {"parity": 4092, "sustained": 4096}.get(args.suite, 32768)
+        if len(body) < max(args.lengths or [default_size]):
             parser.error("--document must cover the longest prompt without repetition")
     directory = args.out or ROOT / "artifacts" / time.strftime("nemo-sessions-%Y%m%d-%H%M%S")
     directory.mkdir(parents=True)
@@ -527,6 +555,8 @@ def main():
                     bench.solo(args.lengths or [65536, 131072, 261120], args.repeats, args.tokens)
                 elif args.suite == "agents":
                     bench.agents(tok, tpl, args.lengths or [65536, 131072, 261120], args.repeats, args.tokens)
+                elif args.suite == "sustained":
+                    bench.sustained(tok, tpl, args.lengths or [4096], args.repeats, args.tokens)
                 elif args.suite == "throughput":
                     bench.throughput(tok, tpl, args.lengths or [4096, 16384, 32768],
                                      args.repeats, args.tokens, args.arrivals, sessions)

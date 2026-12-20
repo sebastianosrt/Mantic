@@ -48,7 +48,7 @@ public:
         hip_check(hipHostGetDevicePointer(&p,base,0));
         return static_cast<const uint8_t*>(p);
     }
-    void start(const Group* jobs, int n, const float* x, int rows, bool ordered, bool verify) override {
+    void start(const Group* jobs, int n, const void* x, int rows, bool ordered, bool verify) override {
         int width=1;
         slots.clear();
         packed=0;
@@ -57,7 +57,7 @@ public:
         // Bound each copy for verification and short prompt additions.
         // Keep the bulk transfer for long prefill chunks.
         auto upload=[&](auto* dest,const auto* src,int count) {
-            constexpr int small=15*1024/sizeof(*src);  // five complete latent rows
+            constexpr int small=15*1024/sizeof(*src);  // five FP32 or ten BF16 rows
             int step=rows<=128 ? small : count;
             for (int i=0;i<count;i+=step)
                 hip_check(hipMemcpyAsync(dest+i,src+i,std::min(step,count-i)*sizeof(*src),
@@ -76,11 +76,13 @@ public:
             }
         }
         upload(groups,jobs,n);
-        upload(latent,x,rows*768);
+        auto input=reinterpret_cast<uint16_t*>(latent);
+        if (ordered) upload(input,static_cast<const uint16_t*>(x),rows*768);
+        else upload(latent,static_cast<const float*>(x),rows*768);
         if (verify && ordered)
-            launch_grouped<true>(groups,counts.data(),latent,tiled,rows,inter,result,stream);
+            launch_grouped<true>(groups,counts.data(),input,tiled,rows,inter,result,stream);
         else if (ordered)
-            launch_grouped(groups,counts.data(),latent,tiled,rows,inter,result,stream);
+            launch_grouped(groups,counts.data(),input,tiled,rows,inter,result,stream);
         else launch_experts(groups,n,width,latent,inter,result,stream,false);
         hip_check(hipGetLastError());
         hip_check(hipMemcpyAsync(staging,result,(packed ? packed : rows*10)*768*4,hipMemcpyDeviceToHost,stream));
@@ -91,7 +93,7 @@ public:
         for (int slot : slots) memcpy(out+slot*768,staging+slot*768,768*4);
     }
 };
-extern "C" __attribute__((visibility("default"))) Helper* nemo_helper_v3(int chunk,const unsigned* edges) {
+extern "C" __attribute__((visibility("default"))) Helper* nemo_helper_v4(int chunk,const unsigned* edges) {
     auto* helper=new Radeon;
     try {
         helper->init(chunk);
