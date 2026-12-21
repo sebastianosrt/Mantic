@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <span>
+#include "program/session_choice.hpp"
 
 namespace mantic::nemo {
 constexpr int max_sessions = 4;
@@ -31,6 +32,57 @@ inline int reusable_prefix(std::span<const int> checkpoint, int sealed,
     return sealed>0 && next.size()>size_t(sealed) &&
            std::ranges::equal(checkpoint.first(sealed),next.first(sealed)) ? sealed : 0;
 }
+using SlotViews = std::array<program::SessionView, max_sessions>;
+using SlotPlan = std::array<int, max_sessions>;
+using SlotCopies = std::array<unsigned, max_sessions>;
+
+// At most 24 ways to reserve the idle slots for one admission batch.
+// Prefer displacing fewer useful tokens on ties. The reservation
+// order never changes actual FIFO submission or waits for another client.
+inline SlotPlan reserve_slots(std::span<const SlotViews> requests, SlotCopies copies={}) {
+    if (requests.size()>max_sessions) return {-1,-1,-1,-1};
+    SlotPlan order{0,1,2,3}, best{};
+    int most=-1, least=0;
+    do {
+        SlotPlan plan{};
+        unsigned used=0;
+        int reused=0, lost=0;
+        for (size_t i=0;i<requests.size();++i) {
+            int request=order[i];
+            auto views=requests[request];
+            for (int j=0;j<max_sessions;++j) {
+                if (used & (1u<<j)) views[j].idle=false;
+                // A copy reserved for another job can be overwritten too.
+                views[j].copy=(copies[j] & ~used)!=0;
+            }
+            int slot=program::choose_session(views.data(),max_sessions).index;
+            if (slot<0) return {-1,-1,-1,-1};
+            used|=1<<slot;
+            plan[request]=slot;
+            reused+=views[slot].skip;
+            if (!views[slot].copy) lost+=views[slot].holds-views[slot].skip;
+        }
+        if (reused>most || (reused==most && lost<least)) {
+            best=plan;
+            most=reused;
+            least=lost;
+        }
+    } while (std::next_permutation(order.begin(),order.begin()+requests.size()));
+    return best;
+}
+
+// Keep one extra page for short repeated answers, except under pressure.
+// A cancelled prefill without a checkpoint has no recoverable KV.
+inline int idle_pages(int mapped, int checkpoint, bool pressure) {
+    int pages=(checkpoint+4095)/4096;
+    if (!pages || pressure || mapped>pages+1) return pages;
+    return mapped;
+}
+
+inline bool keep_draft_chunk(unsigned remaining, unsigned ring) {
+    return remaining < ring;
+}
+
 struct Choice {
     int depth;
     bool tree;
@@ -97,6 +149,9 @@ struct Cadence {
         return decode_ms[n]>130 ? 8 : 12;
     }
     static int bucket(int rows) { return std::bit_width(unsigned(rows-1)); }
+    bool time_layers(int decoders,int first,int rows) const {
+        return decoders || (!first && !block_ms[bucket(rows)][39]);
+    }
     double estimate(int layer,int rows) const {
         int group=bucket(rows);
         double cost=block_ms[group][layer];

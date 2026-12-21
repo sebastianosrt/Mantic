@@ -79,7 +79,8 @@ struct Draft {
         const BF* taps;
         int slot, start, rows;
     };
-    void absorb(const Commit* commits, int count);
+    void absorb(const Commit* commits, int count, unsigned remaining=0);
+    void select(const DraftInput*, int batch, Proposal* result);
     void propose(const DraftInput*, int batch, const BF* embedding, const BF* head, Proposal* result);
 };
 }

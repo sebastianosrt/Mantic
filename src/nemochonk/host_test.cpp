@@ -3,6 +3,7 @@
 #include "strata/nc_sampling.hpp"
 #include <bit>
 #include <cassert>
+#include <stdexcept>
 
 namespace {
 void check_clamp_edges() {
@@ -47,6 +48,72 @@ void check_prompt_cache() {
     assert(reusable_prefix(ids,512,std::span(ids).first(512))==0);
     assert(reusable_prefix(ids,512,std::span(ids).first(526))==512);
     assert(reusable_prefix(ids,512,std::span(ids).first(511))==0);
+}
+
+void check_admission() {
+    using namespace mantic::nemo;
+    SlotViews requests[4]{};
+    for (auto& request:requests) for (int i=0;i<4;++i) {
+        auto& v=request[i];
+        v.idle=true;
+        v.holds=v.conversation=32768;
+        v.last_used=i;
+    }
+    // A cold request competes with two exact hits and one sealed prefix.
+    for (int i=1;i<4;++i)
+        requests[i][i-1].common=requests[i][i-1].skip=(i==3 ? 32256 : 32768);
+    SlotPlan order{0,1,2,3};
+    do {
+        SlotViews batch[4];
+        for (int i=0;i<4;++i) batch[i]=requests[order[i]];
+        auto plan=reserve_slots(batch);
+        for (int i=0;i<4;++i) assert(plan[i]==(order[i]+3)%4);
+    } while (std::next_permutation(order.begin(),order.end()));
+
+    for (auto& request:requests) request[2].idle=request[3].idle=false;
+    assert(reserve_slots(requests)[0]==-1);
+    auto plan=reserve_slots(std::span(requests).first(2));
+    assert(plan[0]==1 && plan[1]==0);
+    requests[0]=requests[1];
+    plan=reserve_slots(std::span(requests).first(2));
+    assert(plan[0]==0 && plan[1]==1);
+    requests[1][1]=requests[1][0];
+    plan=reserve_slots(std::span(requests).first(2));
+    assert(plan[0]==0 && plan[1]==1);
+    // A cold request should evict one copy before the older distinct slot.
+    SlotViews cold[2]{};
+    for (auto& request:cold) for (int i=0;i<3;++i) {
+        request[i].idle=true;
+        request[i].holds=request[i].conversation=32768;
+        request[i].last_used=i;
+    }
+    plan=reserve_slots(cold,{0,4,2,0});
+    assert(plan[0]==1 && plan[1]==0);
+    assert(idle_pages(8,0,false)==0);
+    assert(idle_pages(3,4097,false)==3);
+    assert(idle_pages(3,4097,true)==2);
+    assert(idle_pages(8,4096,false)==1);
+    assert(idle_pages(64,262144,true)==64);
+}
+
+void check_history() {
+    using namespace mantic::nemo;
+    // Include wrap, a short final chunk, and an extension from an anchor.
+    for (unsigned ring:{4608,16896}) for (unsigned start:{0,17111})
+        for (unsigned n:{ring-1,ring,ring+511,ring+512,32768u,65537u}) {
+            std::vector<unsigned> all(ring), kept(ring);
+            for (unsigned pos=0;pos<n;) {
+                unsigned end=std::min(n,pos+(pos==512 ? 173 : 512));
+                for (unsigned i=pos;i<end;++i) {
+                    unsigned slot=(start+i)%ring;
+                    all[slot]=start+i+1;
+                    if (keep_draft_chunk(n-end,ring)) kept[slot]=start+i+1;
+                }
+                pos=end;
+            }
+            assert(all==kept);
+            assert(!keep_draft_chunk(ring,ring));
+        }
 }
 
 void check_grouping() {
@@ -165,6 +232,12 @@ void check_scheduler() {
     auto plan=depths(models,limits,4,12);
     assert(plan[0]==1 && plan[1]>1 && plan[2]==1);
     Cadence schedule;
+    assert(schedule.time_layers(0,0,512));
+    assert(!schedule.time_layers(0,12,512));
+    schedule.observe(39,512,30);
+    assert(!schedule.time_layers(0,0,384));
+    assert(schedule.time_layers(0,0,64));
+    assert(schedule.time_layers(2,12,512));
     assert(schedule.budget(2,131072,false)==8);
     assert(schedule.budget(2,262140,false)==12);
     assert(schedule.budget(3,65536,false)==8);
@@ -210,6 +283,33 @@ void check_repack() {
     }
 }
 
+void check_candidates() {
+    using namespace strata::nemochonk;
+    std::mt19937 rng(31);
+    for (int n:{17,8192,8193,32768}) {
+        std::vector<float> logits(n);
+        std::vector<std::pair<float,int>> reference, actual;
+        for (int i=0;i<n;++i) {
+            logits[i]=i%3 ? float(int(rng()%151)-75)/32 : (i%2 ? -0.f : 0.f);
+            reference.emplace_back(logits[i],i);
+        }
+        std::stable_sort(reference.begin(),reference.end(),[](auto a,auto b){return a.first>b.first;});
+        for (int k:{0,1,7,128,n}) {
+            auto peak=nc_sample_candidates(logits.data(),n,{1,1,0,k},actual);
+            assert(peak==reference.front().first);
+            assert(actual.size()==size_t(k ? std::min(n,k) : n));
+            assert(std::equal(actual.begin(),actual.end(),reference.begin()));
+        }
+        for (float bad:{NAN,INFINITY,-INFINITY}) {
+            logits.back()=bad;
+            bool failed=false;
+            try { nc_sample_candidates(logits.data(),n,{1,1,.005f,0},actual); }
+            catch (const std::runtime_error&) { failed=true; }
+            assert(failed);
+        }
+    }
+}
+
 void check_sampling() {
     using namespace strata::nemochonk;
     std::vector<float> logits(262144, -100.f);
@@ -236,6 +336,9 @@ void check_sampling() {
 int main() {
     check_clamp_edges();
     check_prompt_cache();
+    check_admission();
+    check_history();
+    check_candidates();
     check_scheduler();
     check_grouping();
     check_demand();

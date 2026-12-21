@@ -43,7 +43,7 @@ struct Job {
 };
 struct Engine {
     virtual ~Engine() = default;
-    virtual void submit(Job& job)=0;
+    virtual void submit(std::span<Job* const> jobs)=0;
     virtual void step(const std::atomic<bool>& incoming)=0;
 };
 std::unique_ptr<Engine> load(const Options&);

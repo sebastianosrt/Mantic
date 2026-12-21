@@ -188,16 +188,19 @@ int main(int argc,char** argv) try {
                     queue.pop_front();
                 }
             }
+            Job* admitted[max_sessions];
+            int count=0;
             for (auto& cmd:start) {
                 try {
                     cmd->job.request=request(cmd->line,o);
                     cmd->line.clear();
-                    model->submit(cmd->job);
+                    admitted[count++]=&cmd->job;
                 } catch (const std::logic_error& e) {
                     cmd->job.send(std::string("ERR ")+e.what());
                     cmd->job.done=true;
                 }
             }
+            if (count) model->submit({admitted,size_t(count)});
             model->step(incoming);
         }
     } catch (const std::exception& e) {

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace strata::nemochonk {
 
@@ -31,12 +33,11 @@ bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
 
-inline void nc_check_cublas(cublasStatus_t st, const char* where) {
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[nc] FATAL cuBLAS error %d in %s\n", (int)st, where);
-        std::fflush(stderr);
-        std::abort();
-    }
+inline void nc_check_cublas(cublasStatus_t status, const char* operation, int m, int n, int k) {
+    if (status != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(std::string(operation) + " failed with cuBLAS status " +
+                                 std::to_string(int(status)) + " (M=" + std::to_string(m) +
+                                 ", N=" + std::to_string(n) + ", K=" + std::to_string(k) + ")");
 }
 
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
@@ -211,7 +212,9 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
-void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+// First rows elements hold the results. Each row also needs 32 partials.
+constexpr int nc_argmax_stride = 33;
+void nc_argmax_f32(const float* logits, int rows, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 struct NcRollbackDesc {
     void* dst;
     const void* hist;

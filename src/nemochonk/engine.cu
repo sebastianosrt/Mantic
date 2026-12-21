@@ -15,7 +15,6 @@
 #include <fstream>
 #include <numeric>
 #include <sstream>
-#include "program/session_choice.hpp"
 
 namespace mantic::nemo {
 namespace {
@@ -495,7 +494,7 @@ struct Model final : Engine {
                 kv_bytes+=bytes;
                 size_experts();
                 require(kv.map_range(0,n,[]{return uint64_t(0);}),"out of memory restoring attention cache");
-                check(cudaMemcpy(kv.base(),ptr.host,std::min(bytes,ptr.bytes),cudaMemcpyHostToDevice));
+                if (bytes) check(cudaMemcpy(kv.base(),ptr.host,std::min(bytes,ptr.bytes),cudaMemcpyHostToDevice));
                 resize_spill(ptr,0);
             }
         for (auto& seq:sessions) if (seq.host && kv_bytes<=capacity-seq.bytes) {
@@ -589,8 +588,8 @@ struct Model final : Engine {
         sum=arena.device<float>(n*L);
         logits=arena.device<float>(V*W);
 
-        argmax=arena.device<int>(W+32);
-        max_val=arena.device<float>(W+32);
+        argmax=arena.device<int>(W*nc_argmax_stride);
+        max_val=arena.device<float>(W*nc_argmax_stride);
         token_ids=arena.device<int>(n);
         proposal=arena.device<Proposal>(1);
         host={arena.host<float>(n*L),arena.host<int>(n*K),nullptr};
@@ -687,6 +686,7 @@ struct Model final : Engine {
     }
 
     void tap(int slot) {
+        if (!features) return;
         check(cudaMemcpy2DAsync(features+slot*H,5*H*2,normed,H*2,H*2,
                                               rows,cudaMemcpyDeviceToDevice,s));
     }
@@ -947,7 +947,7 @@ struct Model final : Engine {
     }
     int best[W];
     void prepare(int count) {
-        for (int r=0;r<count;++r) nc_argmax_f32(logits+r*V,V,argmax+r,max_val+r,s);
+        nc_argmax_f32(logits,count,V,argmax,max_val,s);
         check(cudaMemcpyAsync(best,argmax,count*4,cudaMemcpyDeviceToHost,s));
         check(cudaStreamSynchronize(s));
     }
@@ -968,6 +968,7 @@ struct Model final : Engine {
         }
         // Exactly one target draw per visited node. Other sessions and
         // rejected branches never advance this request's random stream.
+        if (!c.sampling && best[row]<0) throw std::runtime_error("nonfinite target logits");
         if (c.thinking && req.budget>0 && c.thought>=req.budget) c.pending=35;
         else if (!c.sampling) c.pending=best[row];
         else c.pending=nc_sample_logits(logit_row.data(),V,req.sampling,c.rng);
@@ -1004,11 +1005,29 @@ struct Model final : Engine {
         c.job=nullptr;
         c.used=++serial;
     }
-    void submit(Job& job) override {
-        auto& req=job.request;
-        auto& ids=req.prompt;
-        program::SessionView views[max_sessions]{};
-        bool fresh=req.fresh.value_or(opts.benchmark && !req.mode.empty());
+    void submit(std::span<Job* const> jobs) override {
+        SlotViews views[max_sessions]{};
+        for (size_t i=0;i<jobs.size();++i) {
+            auto& req=jobs[i]->request;
+            bool fresh=jobs[i]->cancel || req.fresh.value_or(opts.benchmark && !req.mode.empty());
+            describe(views[i],req.prompt,fresh);
+        }
+        SlotCopies copies{};
+        for (int i=0;i<opts.parallel;++i) {
+            if (sessions[i].job || sessions[i].checkpoint.empty()) continue;
+            for (int j=0;j<i;++j) {
+                if (sessions[j].job || sessions[j].checkpoint!=sessions[i].checkpoint) continue;
+                copies[i]|=1u<<j;
+                copies[j]|=1u<<i;
+            }
+        }
+        auto slots=reserve_slots({views,jobs.size()},copies);
+        require(slots[0]>=0,"no idle session");
+        for (size_t i=0;i<jobs.size();++i)
+            start_job(*jobs[i],slots[i],views[i][slots[i]]);
+    }
+
+    void describe(SlotViews& views,const std::vector<int>& ids,bool fresh) {
         for (int j=0;j<opts.parallel;++j) {
             auto& c=sessions[j];
             if (c.job) continue;
@@ -1024,8 +1043,11 @@ struct Model final : Engine {
             v.skip=reusable_prefix(history,c.sealed,ids);
             v.common=std::mismatch(history.begin(),history.end(),ids.begin(),ids.end()).first-history.begin();
         }
-        int slot=program::choose_session(views,opts.parallel).index;
-        require(slot>=0,"no idle session");
+    }
+
+    void start_job(Job& job,int slot,const program::SessionView& view) {
+        auto& req=job.request;
+        auto& ids=req.prompt;
         auto& c=sessions[slot];
         c.job=&job;
         c.start=Clock::now();
@@ -1038,7 +1060,7 @@ struct Model final : Engine {
         c.thinking=ids.back()==34;
         if (opts.check_rows && mode(c)=="off") control[req.control].clear();
         if (job.cancel) return;
-        c.pos=views[slot].skip;
+        c.pos=view.skip;
         std::string kind="miss";
         if (!c.pos) {
             c.checkpoint.clear();
@@ -1062,7 +1084,7 @@ struct Model final : Engine {
         c.stats.reused=c.pos;
         check(cudaStreamSynchronize(s));
         if (!opts.benchmark || req.mode.empty()) {
-            job.send("CACHE kind="+kind+" matched="+std::to_string(views[slot].common)+
+            job.send("CACHE kind="+kind+" matched="+std::to_string(view.common)+
                      " reused="+std::to_string(c.pos)+" fresh="+std::to_string(ids.size()-c.pos)+
                      " restore_ms="+std::to_string(elapsed(c.start)));
         }
@@ -1111,13 +1133,20 @@ struct Model final : Engine {
         verify=false;
         learn=promotion && rows>=256 && !opts.compare_placement && !hot.empty();
         wide=c.wide;
-        features=c.features;
+        const unsigned remaining=ids.size()-c.pos-rows;
+        // No proposal reads this ring until the prompt has finished.
+        // Drop only whole chunks overwritten in every layer. Retained
+        // projections run with their original shapes and positions.
+        features=keep_draft_chunk(remaining,draft.layers[4].ring) ? c.features : nullptr;
         if (!c.layer) embed(ids.data()+c.pos);
         // Queue consecutive layers without blocking the host after each
         // one. Account for queued CUDA work even when enqueueing is fast.
         const int first=c.layer;
         double queued=0;
-        if (decoders) check(cudaEventRecord(marks[first],s));
+        // Seed each size bucket from a standalone chunk if available.
+        // Its existing final stream fence also completes the timing events.
+        const bool timing=schedule.time_layers(decoders,first,rows);
+        if (timing) check(cudaEventRecord(marks[first],s));
         auto observe=[&] {
             for (int i=first;i<c.layer;++i) {
                 float ms;
@@ -1127,10 +1156,8 @@ struct Model final : Engine {
         };
         while (c.layer<40) {
             block(c.layer);
-            if (decoders) {
-                check(cudaEventRecord(marks[c.layer+1],s));
-                queued+=schedule.estimate(c.layer,rows);
-            }
+            if (timing) check(cudaEventRecord(marks[c.layer+1],s));
+            if (decoders) queued+=schedule.estimate(c.layer,rows);
             ++c.layer;
             if (c.job->cancel) return;
             int slice=c.req().slice ? c.req().slice : opts.slice;
@@ -1147,11 +1174,14 @@ struct Model final : Engine {
                 return;
             }
         }
-        output(c.pos+rows==int(ids.size()));
-        Draft::Commit prompt{features,c.id,c.pos,rows};
-        draft.absorb(&prompt,1);
+        if (features) {
+            output(!remaining);
+            Draft::Commit prompt{features,c.id,c.pos,rows};
+            draft.absorb(&prompt,1,remaining);
+        }
+        check(cudaGetLastError());
         check(cudaStreamSynchronize(s));
-        if (decoders) observe();
+        if (timing) observe();
         c.pos+=rows;
         c.layer=0;
         double ms=elapsed(c.start);
@@ -1299,6 +1329,12 @@ struct Model final : Engine {
             prefill(c,active,incoming);
             if (!c.more()) complete(c);
             break;
+        }
+        // At this dispatch boundary no slot is being admitted. resize()
+        // fences outstanding work before unmapping KV or moving a spill.
+        for (auto& c:sessions) if (!c.job && c.mapped) {
+            int keep=idle_pages(c.mapped,c.checkpoint.size(),host_bytes!=0);
+            if (keep<c.mapped) resize(c,keep*4096);
         }
         // Repopulate one rank per dispatch after a long sequence is replaced.
         if (int(hot.size())<target_slots) refill(1);

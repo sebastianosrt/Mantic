@@ -1,6 +1,7 @@
 // Adapted from TensorFold's NemoChonk DFlash2 forward pass at 864dcba70c.
 // Uses cuBLAS BF16 matrices on Ampere and a single best-first selector launch.
 #include "runtime.cuh"
+#include "scheduler.hpp"
 #include "tensorfold/dflash.cuh"
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -114,7 +115,7 @@ void Draft::load(Arena& arena, const std::string& path, cudaStream_t s, cublasHa
     plan = arena.device<Proposal>(parallel);
 }
 
-void Draft::absorb(const Commit* commits, int count) {
+void Draft::absorb(const Commit* commits, int count, unsigned remaining) {
     // At most eight rows use the same per-row GEMV reduction as a solo
     // step. Keep any wider span (including prefill) in its own GEMM.
     for (int first=0;first<count;) {
@@ -136,6 +137,9 @@ void Draft::absorb(const Commit* commits, int count) {
         nc_df2_norm16<<<rows,256,0,stream>>>(features,hidden,{rows,H,1e-6f,0},context);
         for (unsigned i=0;i<5;++i) {
             auto& a=layers[i];
+            // A whole padded ring of subsequent prompt writes makes
+            // this layer's KV dead, even after an anchor rewind.
+            if (!keep_draft_chunk(remaining,a.ring)) continue;
             nc_bf16_linear(blas,context,a.qkv+H*H,qkv,rows,2048,H,stream);
             int offset=0;
             for (int j=first;j<end;++j) {
@@ -170,6 +174,10 @@ __global__ void select_paths(const float* scores, const unsigned* ids, const BF*
     for (int n=1; n<=count; ++n) {
         __syncthreads();
         int slot=out->paths[expand].size-1, prev=out->ids[expand];
+        if (unsigned(prev)>=V) {
+            if (!tid) out->size=0;
+            return;
+        }
         if (tid < 256)
             proj[tid]=nc_bf16_round(float(pred[prev*256+tid])*float(hidden[slot*256+tid]));
         __syncthreads();
@@ -181,8 +189,14 @@ __global__ void select_paths(const float* scores, const unsigned* ids, const BF*
             v=nc_dot4(p[0],nc_load_bf16x4(b))+nc_dot4(p[1],nc_load_bf16x4(b+4));
         }
         v=nc_warp_sum(v);
-        if (!lane) raw[cand]=id<V ? nc_bf16_round(scores[slot*32+cand]+nc_bf16_round(v)) : -INFINITY;
-        __syncthreads();
+        float value=id<V ? nc_bf16_round(scores[slot*32+cand]+nc_bf16_round(v)) : -INFINITY;
+        if (!lane) raw[cand]=value;
+        // A bad top-k partition poisons the row with sentinel IDs.
+        // Leave the entire block together before normalizing or expanding it.
+        if (__syncthreads_or(!lane && !isfinite(value))) {
+            if (!tid) out->size=0;
+            return;
+        }
         if (tid<32) {
             float peak=nc_warp_max(raw[lane]);
             float w=expf(raw[lane]-peak);
@@ -267,6 +281,10 @@ void Draft::propose(const DraftInput* in, int batch, const BF* embedding, const 
     Df2TopkArgs top{rows,vocab,32,vocab,vocab/2048,0};
     nc_df2_topk32_part<<<dim3(top.chunks,rows),256,0,stream>>>(reinterpret_cast<uint16_t*>(logits),top,part,indices,nullptr);
     nc_df2_topk32_join<<<rows,256,0,stream>>>(part,indices,top,values,ids);
+    select(in,batch,result);
+}
+
+void Draft::select(const DraftInput* in, int batch, Proposal* result) {
     int base=0;
     for (int j=0;j<batch;++j) {
         auto& d=in[j];
@@ -277,6 +295,16 @@ void Draft::propose(const DraftInput* in, int batch, const BF* embedding, const 
     check(cudaMemcpyAsync(result,plan,batch*sizeof(Proposal),cudaMemcpyDeviceToHost,stream));
     check(cudaStreamSynchronize(stream));
     for (int j=0;j<batch;++j) {
+        // Zero is the selector's invalid-row signal. The target supplied
+        // the root, so only this session loses speculation for this step.
+        if (!result[j].size) {
+            result[j]={};
+            result[j].size=1;
+            result[j].ids[0]=in[j].token;
+            result[j].parent[0]=-1;
+            result[j].paths[0].size=1;
+            continue;
+        }
         require(result[j].size==in[j].count+1,"invalid draft size");
         for (int i=1;i<=in[j].count;++i)
             require(unsigned(result[j].ids[i])<V && unsigned(result[j].parent[i])<unsigned(i), "invalid draft");
