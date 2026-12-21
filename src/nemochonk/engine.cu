@@ -1368,9 +1368,10 @@ struct Model final : Engine {
             c.chunk=block.rows;
             resize(c,c.pos+c.chunk);
             if (c.pos+c.chunk==int(ids.size()) && c.pos && !block.sealed) {
-                // Invalidate before overwriting. Publish a new boundary
-                // only after every layer has completed.
-                c.sealed=0;
+                // This writes only the next rewind buffer. A fully sealed
+                // checkpoint still has its own saved state and untouched KV
+                // prefix if this extension is cancelled. Partial checkpoints
+                // were already invalidated when rewinding in start_job().
                 c.snapshot(true,true,s);
             }
         }

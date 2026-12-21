@@ -221,6 +221,19 @@ class Bench:
         if retry["reused"] or any(a["tokens"] != b["tokens"] for a, b in zip(refs, group[:3] + [retry])):
             raise RuntimeError("Restored an invalidated checkpoint or changed another response")
 
+        # A complete block can survive a cancelled tail. Unlike an anchor
+        # rewind this has not overwritten any KV covered by the saved prompt.
+        self.run("sealed", [self.request(3, 4096, 4, "mode=off control=3 fresh=0")])
+        peers = [self.request(j, 640, 48, f"control={j}", bool(j % 2)) for j in range(3)]
+        tail = self.request(3, 4192, 8, "control=3 slice=1")
+        self.run("cancel_tail", peers, tail, cancel_arrival=True)
+        if tail["reused"] != 4096 or not tail.get("blocks") or tail["tokens"]:
+            raise RuntimeError("Missed cancellation in the final partial block")
+        resumed, = self.run("retry_tail", [self.request(3, 4192, 8, "mode=off control=3 fresh=0")])
+        cold, = self.run("cold_tail", [self.request(3, 4192, 8, "mode=auto control=3")])
+        if resumed["reused"] != 4096 or cold["reused"] or resumed["tokens"] != cold["tokens"]:
+            raise RuntimeError("Lost a sealed checkpoint or changed its continuation")
+
     def spill(self):
         """One short window fits in 64 MiB. Its second page forces mapped host KV."""
         before, = self.run("baseline", [self.request(0, 96, 8, "mode=off control=0")])

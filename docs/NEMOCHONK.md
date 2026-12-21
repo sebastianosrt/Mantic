@@ -590,7 +590,10 @@ order. `capacity` grows four histories through 65,536, 131,072 and 261,120
 tokens, checks cached decode with the automatic controller, then fills
 four 262,144-token windows. The `--repeats` count also applies to the
 last 32-token group. `cancel` interrupts a cached extension while three
-other decoders run and verifies both the survivors and a retry.
+other decoders run and verifies both the survivors and a retry. The retry
+must discard a partially overwritten prompt. A cancelled extension of a
+fully sealed 4,096-token prompt must still reuse all 4,096 tokens and
+match the cold continuation.
 
 The `sustained` suite sends a fresh prompt during one, two and three
 long answers. Each original stream must emit a token after the new
