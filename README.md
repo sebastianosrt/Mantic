@@ -7,7 +7,7 @@ Anthropic messages.
 
 | Model | Draft model | Inputs | Session benchmarks |
 | --- | --- | --- | --- |
-| [NemoChonk Nano Preview](#nemochonk-nano-with-dflash2) | DFlash2 | Text | [Preview GGUF](#nemochonk-nano-preview-session-throughput) |
+| [NemoChonk Nano Preview](#nemochonk-nano-with-dflash2) | DFlash2 or DMTP-5 | Text | [Preview GGUF](#nemochonk-nano-preview-session-throughput) |
 | [DeepSeek Flash 1214](#flash-1214-iq2_xxs) and [1017](#flash-1017) | DSpark | Text and optional images | [Flash 1214](#flash-1214-iq2_xxs-session-throughput) · [Flash 1017](#flash-1017-single-request-baseline) |
 
 [Setup](#setup) · [Download a DeepSeek model](#download-a-model) ·
@@ -77,6 +77,11 @@ Select **nemochonk** in `./mantic.sh` or run these commands after setup.
 ./mantic chat --model nemochonk -p 'Explain how a prefix cache works.'
 ```
 
+Preview can also [select DMTP-5 automatically](docs/NEMOCHONK.md#automatic-drafter-selection).
+With the optional companion installed, the first startup times both
+drafters and loads the winner for your configuration. Later starts reuse
+the result. Check `drafter` in `/health` to see which one is active.
+
 For the [Derisked safetensors](docs/NEMOCHONK.md#derisked-safetensors),
 use `nemochonk-derisked` in all three commands. The loader reads the four
 shards directly and uses the same DFlash2 files. Stop a detached server
@@ -84,7 +89,7 @@ with `podman stop mantic` before switching models.
 
 Both variants accept [`--quantize`](docs/NEMOCHONK.md#optional-s8_k-weights).
 This converts selected BF16 target weights to Strata S8_K in memory at
-startup, keeping the MXFP4 experts and BF16 DFlash2. It changes scores
+startup, keeping the MXFP4 experts. It changes scores
 and can change answers. The original weights remain the default on
 every launch.
 
@@ -97,8 +102,8 @@ The engine supports **four active sessions by default**, each with up to
 262,144 tokens including the reply. Set `nemochonk_sessions` to 1–4 to
 limit concurrency. Send the full history on each turn for prefix reuse.
 While a new prompt is being read, the scheduler interleaves prompt work
-with ongoing generation. It batches DFlash2 proposals and verifies them
-against the target model for each session. See [cache reuse and scheduling](docs/NEMOCHONK.md#concurrent-conversations).
+with ongoing generation. It verifies candidates for active sessions
+together on the target model. See [cache reuse and scheduling](docs/NEMOCHONK.md#concurrent-conversations).
 
 ### Download a model
 
@@ -243,10 +248,45 @@ See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ### NemoChonk Nano Preview session throughput
 
-#### Optimized build and opt-in S8_K
+#### Automatic DMTP-5 selection
+
+On the RTX 3090 at 250 W and Radeon 8060S, DMTP-5 won calibration
+with both target precisions. Single-session greedy decode on eight
+prompts rose from **92.52 to 127.08 tokens/s** with `--quantize`. The
+default BF16 target reached **108.43 tokens/s**. These are medians
+of three passes with 128K configured. The four coding prompts were
+about 4K each. The other four prompts were short. On the same inputs,
+the fastest local Strata Ultra setting tested reached 98.92 tokens/s.
+The targets use different weights and generated different answers.
+
+The table uses a separate sampled agent benchmark with four configured
+slots, one 4K prompt per active session, ten cached follow-ups with tool
+results and three synchronized decode rounds. Rates are aggregate.
+Each cell shows the previous DFlash2 build followed by the new DMTP-5
+build using the same target precision.
+
+| Active sessions | BF16 turns/min | S8_K turns/min | BF16 decode tok/s | S8_K decode tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 17.01 → 23.37 | 17.16 → 22.56 | 75.77 → 105.31 | 85.56 → 123.85 |
+| 2 | 21.16 → 28.88 | 21.25 → 28.19 | 113.44 → 164.71 | 123.58 → 178.20 |
+| 3 | 21.97 → 29.33 | 22.05 → 29.14 | 135.66 → 197.53 | 144.70 → 222.09 |
+| 4 | 23.17 → 29.62 | 23.99 → 30.84 | 135.42 → unavailable | 146.51 → 250.63 |
+
+In both four-session BF16 attempts, a short answer finished before the
+last session began decoding in one round. The turns/min measurement
+completed, but the three-round aggregate decode rate is unavailable.
+In the separate 4K–32K traffic sweep, median cached decode improved
+43% with BF16 and 48% with S8_K. Median fresh prefill was within 1% of
+the previous rates. Some first-token times increased. For example, all
+four S8_K agents received their first tokens in 14.63 seconds, up from
+14.12. All 880 target score vectors per precision matched the previous
+build exactly, including cache-boundary replay. See the [measurements,
+Strata comparison and reproduction steps](docs/NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements).
+
+#### Earlier DFlash2 build and opt-in S8_K
 
 The Preview GGUF with DFlash2 ran on the RTX 3090 at 250 W and the
-Radeon 8060S. The new build used engine `4024d355b9a0` and helper
+Radeon 8060S. That build used engine `4024d355b9a0` and helper
 `073573f43670`. Both modes used the same four coding prompts (4,083–4,147
 tokens), ten cached follow-ups with tool results and three synchronized
 decode rounds. Neither mode recorded a follow-up cache miss or a wait

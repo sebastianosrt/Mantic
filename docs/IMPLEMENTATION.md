@@ -8,11 +8,16 @@ changes. There is no throughput preset.
 
 ## NemoChonk Nano
 
-The [DFlash2 engine](NEMOCHONK.md) loads the Preview GGUF or the four
-Derisked safetensors shards. It has its own target kernels, draft weights,
+The [NemoChonk engine](NEMOCHONK.md) loads the Preview GGUF or the four
+Derisked safetensors shards. Preview supports [automatic selection
+between DFlash2 and DMTP-5](NEMOCHONK.md#automatic-drafter-selection).
+It has its own target kernels, draft weights,
 Tekken tokenizer and scheduler for up to four sessions. The
 [session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
-use the original Preview GGUF. See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
+use the original Preview GGUF. [Drafter and transfer measurements](NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements)
+cover exact scores, sampled turns and prompt arrivals. The four-session
+BF16 sampled test lacked simultaneous decode in one of its three rounds.
+See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
 for the earlier build. [S8_K validation](NEMOCHONK.md#optimized-preview-build)
 covers the original Preview GGUF. The flag is also available for Derisked,
 whose conversion and performance on the new binary have not been tested on GPU.

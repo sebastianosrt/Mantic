@@ -1,4 +1,4 @@
-# NemoChonk Nano with DFlash2
+# NemoChonk Nano with DFlash2 or DMTP-5
 
 Mantic serves up to four active text generations on the RTX 3090 and Radeon
 8060S. Additional requests wait in the API's FIFO queue. The picker still starts DeepSeek
@@ -65,6 +65,62 @@ thinking pair, falling back to the compact prompt when space is tight.
 This changes the input IDs for some short replies. Temperature must be
 nonnegative, top-p in (0, 1] and min-p in [0, 1]. Explicit nonnumeric,
 nonfinite and out-of-range values are rejected before streaming.
+
+## Automatic drafter selection
+
+Preview can use [Strata's DMTP-5 companion](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/tree/d0bfcb0caf0f74feb6537c84bc82a1efff98fb36).
+Keep the standard DFlash2 installation. To add the optional 1.00 GiB file,
+run this from the directory containing the Preview GGUF folder.
+
+```bash
+hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
+  NemoChonk-Nano-95B-A7B-DMTP5.strata \
+  --revision d0bfcb0caf0f74feb6537c84bc82a1efff98fb36 \
+  --local-dir NemoChonk-Nano-95B-A7B-Preview-Strata
+```
+
+The launcher checks the companion's SHA-256. With the verified file in
+place, the first real startup benchmarks both candidates serially under
+the service GPU lock. Allow time for two extra model loads. The service
+then loads only the winner. Missing or invalid optional weights, a failed
+comparison or differing output tokens leave DFlash2 selected. Derisked
+always uses DFlash2. The Ultra target pack is only needed to benchmark
+Strata separately.
+
+`./mantic check --model nemochonk` reports `drafter` and `calibration`. A
+pending result means the next launch will measure both. Check never runs
+a generation. The running service reports `drafter` and `precision` at
+`/health`. Add `--quantize` to both check and serve for the separate
+S8_K profile. No drafter setting changes the target precision.
+
+Calibration uses three passes over two greedy tasks and one seeded sampled
+task, with 64 generated tokens per task. It measures cached generation
+from first to last token for one active session and again at the configured
+capacity when that exceeds one. DMTP-5 must improve the geometric mean of
+the median throughput ratios by over 2% and stay within 2% of DFlash2
+or faster at each level. The launcher checks the output hashes across
+both candidates. It saves results under `runtime/nemo-calibration/`,
+keyed by target, companions, binary and HIP hashes, image, GPU and driver,
+power limit, precision, context and session count. Removing the matching
+`result.json` while stopped forces a new comparison on next launch.
+
+The DMTP-5 implementation uses the one-layer recurrent proposal path from
+the pack. It pairs the next input embedding with the preceding normalized
+target readout, uses all 512 draft experts as routing candidates, and
+scores a 65,536-token shortlist with a two-bit proxy and rescoring.
+The shortlist and the 8,192-entry INT8 attention ring are draft-only.
+The target retains its full vocabulary and original KV formats. A CUDA
+graph proposes up to six tokens in sequence, stopping on low confidence.
+The target verifies candidates across all active sessions. Each slot
+checkpoints its own previous readout and ring. After rejection the next
+step sees only committed cells. Accepted descendants are refreshed from
+verified states. This implementation uses neither the auxiliary slot LoRA
+tensors nor the Ultra pack's token-frequency table.
+
+Native validation tools use DFlash2 unless given `--dmtp`. Use the latter
+with `tools.bench_nemochonk_sessions`, `tools.bench_nemochonk_agent` or
+`tools.score_nemochonk` to exercise DMTP-5 even when calibration chose
+DFlash2. These switches are specific to the benchmarks.
 
 ## Derisked safetensors
 
@@ -154,9 +210,9 @@ goes to the existing expert cache, which can still shrink as KV grows.
 
 The embedding lookup, router, latent projections, recurrent state,
 normalizations, MXFP4 experts, BF16 KV and DFlash2 retain their existing
-formats. The drafter keeps its BF16 output shortlist when the target
-head uses S8_K. This is a local conversion. Strata's separate Ultra pack
-and DMTP decoder are outside this mode.
+formats. DFlash2 retains its BF16 output shortlist when the target
+head uses S8_K. DMTP-5 builds its proxy from the selected output head.
+Both drafters work with either target precision.
 
 ## Concurrent conversations
 
@@ -194,7 +250,8 @@ The native scheduler interleaves prompt work at transformer block boundaries.
 It rotates through prompts, with a separate residual and saved readouts for
 each unfinished chunk. A standalone prompt can seed layer timing estimates
 for later arrivals in the same row range. During decode, DFlash2 batches its projections across
-sessions. The target verifies their candidates together. Attention, convolution,
+sessions. DMTP-5 proposes one chain per session. The target verifies
+candidates together in either case. Attention, convolution,
 recurrence, branch rollback, sampling and cancellation are isolated by request.
 The verifier reserves a root and at least one proposal per concurrent decoder, then
 allocates spare rows by observed acceptance. Its starting order rotates.
@@ -218,8 +275,8 @@ target verification shared with at least one other decoder.
 ## Execution
 
 * By default the CUDA coordinator keeps the BF16 dense weights, FP32 wide residuals and
-  recurrent state and the five-layer BF16 drafter on the RTX 3090. With
-  multiple sessions, the embedding lookup uses mapped host memory to free
+  recurrent state and the selected drafter on the RTX 3090.
+  Ordered execution maps the embedding table from host memory to free
   1.5 GiB for inference. The target uses all 262,144 vocabulary entries.
   The pinned GGUF stores target normalization and convolution coefficients
   in FP32. All 2,620,416 of those entries were checked to have zero low
@@ -239,12 +296,14 @@ target verification shared with at least one other decoder.
   original FP32 operations, including the separate arithmetic for isolated
   routes and verification. The RTX also groups verification routes.
   On the Radeon, a byte permutation unpacks four signed MXFP4 values
-  during prompt processing. Ordered execution transfers the original
+  during both prefill and verification. CUDA uses an equivalent lookup
+  and converts two pairs of half values to FP32. Ordered execution transfers the original
   BF16 latent rows to the Radeon and expands them to FP32 during the
   transpose. Only the computed FP32 routes come back. The final merge
   uses the original weight indices and reduction order. Keep the matching
   engine and Radeon helper together. The interface is `nemo_helper_v5`.
-  The helper can return ordered routes directly into CUDA-pinned memory
+  During verification the Radeon reads small dispatches directly from
+  mapped host buffers. It can write ordered routes into CUDA-pinned memory
   when HIP accepts the registration. Otherwise it copies through its own
   staging buffer. Sorting the merge mask overlaps expert execution.
 * The initial expert order uses fixed per-layer counts from a separate
@@ -262,8 +321,9 @@ target verification shared with at least one other decoder.
   replacement on a rotating basis when at least eight expert ranks fit.
   A candidate needs at least two votes and twice the resident score.
   Uploads overlap the next draft. The engine rechecks both experts'
-  locations after intervening prompt work or cache resizing and updates
-  the mapping only when the copies have finished.
+  locations after intervening prompt work or cache resizing. CUDA waits
+  on a separate event for each affected layer. Two staging buffers keep
+  the CPU from overwriting an upload in progress.
 * The configured context defaults to 262,144 and is capped there for this
   engine. CUDA virtual memory grows in 4,096-position increments and
   releases expert slots as needed. The service reserves eight positions
@@ -287,7 +347,7 @@ target verification shared with at least one other decoder.
   the ring offset once for each contiguous 128-key partition.
   Draft prediction uses the first 65,536 head rows and a trained top-32
   pair selector. These bounds apply only to proposals.
-* Automatic decoding can copy a continuation of an exact six-token
+* Automatic decoding can copy a continuation of an exact four-token
   suffix of the current request, or briefly probe target-only decoding
   after costly misses. Copied candidates go through normal verification.
   Only committed tokens enter the suffix index. A new job resets it.
@@ -477,6 +537,188 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Preview drafter and expert transfer measurements
+
+The tested engine is `1d628b286571` with Radeon helper `901f97f26ab1`.
+The previous pair was `4024d355b9a0` and `073573f43670`. All results
+below use the base Preview GGUF on the same RTX 3090 at 250 W and Radeon
+8060S host. The external Strata runs use its own Ultra target.
+
+### Fidelity checks
+
+In each precision, the 576 plain score vectors from the placement suite
+and the 304 vectors from cache-boundary replay matched the previous
+build byte for byte. Each vector contains all 262,144 FP32 scores.
+The placement suite also compared both drafters against their own plain
+controls, including greedy and seeded sampling, four concurrent slots
+and Radeon-only expert execution versus normal placement. Cancellation
+and forced host spill passed with DMTP-5. The CUDA test exhaustively
+compared the packed MXFP4 lookup with the scalar unpacker for all
+65,536 four-nibble inputs.
+
+On 7,396 teacher-forced positions S8_K matched BF16's highest-scoring
+token on 98.84% of rows. Mean KL from BF16 to S8_K was 0.001587 nats
+and mean NLL increased by 0.001083 nats. The two captures used the
+same tokens and cache histories. These comparisons do not require a
+fresh prefill to equal a different cached history.
+
+### Single-session Preview performance
+
+These are greedy decode tokens/s. Each cold result is the median of
+three complete passes. The four short prompts are weighted by their
+elapsed time, just like the four 4K coding prompts.
+
+| Target and drafter | All eight | Four coding | Four short |
+| --- | ---: | ---: | ---: |
+| Previous S8_K with DFlash2 | 92.52 | 87.98 | 98.44 |
+| BF16 with DFlash2 | 86.19 | 82.00 | 90.84 |
+| BF16 with DMTP-5 | 108.43 | 120.65 | 98.46 |
+| S8_K with DFlash2 | 99.55 | 94.50 | 105.19 |
+| S8_K with DMTP-5 | 127.08 | 141.57 | 115.07 |
+
+The three mixed S8_K passes with DMTP-5 measured 125.59, 127.08 and
+127.10 tokens/s. Changing the drafter preserved every generated ID in
+24 requests per precision. Comparing S8_K to the previous S8_K build
+also gave identical answers. The quantized and original targets can
+produce different answers.
+
+A separate test reused each full coding prompt before timing generation.
+BF16 rose from 76.46 to 120.75 tokens/s and S8_K rose from 87.90 to
+141.51. All 24 timed answers matched the corresponding previous build.
+These tests reuse a fixed prefix. The sampled agent workload below
+instead appends each response and a tool result.
+
+### Local comparison with Strata
+
+The same host ran Strata ncx v0.2.36.1 with the Ultra pack and Mantic
+with the original MXFP4_MOE GGUF. Both used the same 24 prompt ID
+sequences and produced 192 tokens in every timed request. The last
+column is the total number of input tokens on the twelve 4K requests
+divided by the sum of their wall times to first token. It includes
+first-token overhead. The other columns are median decode tokens/s.
+
+| Engine and settings | All eight | Four coding | Four short | 4K input tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Strata Ultra, speculation off | 48.32 | 49.56 | 47.14 | 945.0 |
+| Strata Ultra, automatic | 48.41 | 50.79 | 44.97 | 907.9 |
+| Strata Ultra, speculation on | 48.50 | 51.34 | 45.49 | 907.6 |
+| Strata Ultra, speculation on with CPU experts | 98.92 | 101.40 | 96.55 | 904.5 |
+| Mantic BF16, DMTP-5 | 108.43 | 120.65 | 98.46 | 1,207.6 |
+| Mantic S8_K, DMTP-5 | 127.08 | 141.57 | 115.07 | 1,175.8 |
+
+The RTX 3090 negotiated PCIe 4.0 ×4 during the run. Strata's automatic
+mode enabled speculation. Its log reported 36% expert residency and the
+first 4K prefill with speculation forced on transferred 23.53 GiB of
+expert data over PCIe. The [Ampere settings](https://github.com/Niko1221/Strata/blob/5e99cab09deed62e2628d2b5a710dfe99cee9ab8/engine/src/nemochonk/ncx/ncx_arch.hpp#L228)
+disable the default CPU expert pool at 35% residency. The extra CPU
+run explicitly enables miss computation with 16 workers. Mantic can
+compute nonresident experts on the Radeon from shared memory and send
+the resulting vectors back to CUDA. These measurements include different
+target formats and different answers. They cannot isolate the speedup
+from adding the Radeon alone.
+
+### Sampled agent replay
+
+The [agent table](../README.md#automatic-dmtp-5-selection) uses the frozen
+four coding prompts, 11 closed-loop turns per session, temperature 1,
+top-k 64, top-p 0.95 and seed 1017. All initial requests forced fresh
+prefill. Follow-ups include assistant output and tool results. The decode
+column uses three separate synchronized rounds. All runs used the
+250 W power limit. We reran the BF16 agent suite after one initial round
+lacked four-way overlap. A 144-token answer ended about 0.48 seconds
+before the last prompt was ready, so that attempt had no valid four-way
+decode rate. The retry also lacked simultaneous decode in the same round.
+We report the original completed turns and leave its four-way decode
+rate unavailable. The two valid rounds in the first attempt ran at
+211.69 and 232.82 tokens/s. The retry reached 30.25 turns/min. Neither
+attempt had a cache miss. The separate 4K–32K traffic benchmarks below
+passed all overlap and output checks in both precision modes.
+
+### Paired traffic at 4K, 16K and 32K
+
+Each target precision used one process per build with 94 groups, 96
+output tokens per measured turn, three repetitions and mixed greedy and
+sampled requests. This includes fresh prompts, exact repeats, rendered
+follow-ups and a new cold prompt during generation. All paired groups
+matched on request and output identity, including cache reuse. The
+table gives the median percentage change across 12 size and session
+combinations or nine combinations for arrivals. The range runs from
+the smallest to the largest change across those combinations.
+
+| Metric | BF16 median (range) | S8_K median (range) |
+| --- | ---: | ---: |
+| Fresh prefill tok/s | +0.5% (−0.6% to +2.0%) | +0.9% (−0.8% to +1.9%) |
+| Cached decode tok/s | +43.0% (+16.6% to +53.9%) | +48.0% (+19.1% to +64.6%) |
+| Follow-up turns/min | +31.0% (+24.8% to +42.9%) | +37.9% (+28.6% to +45.9%) |
+| Ongoing decode during arrivals, tok/s | +17.5% (+10.5% to +28.3%) | +14.3% (+4.8% to +27.6%) |
+| Worst client p95 gap during arrivals | −9.3% (−15.7% to −6.3%) | −13.9% (−16.0% to −6.2%) |
+| New first-token latency | −2.8% (−10.9% to −1.6%) | −2.7% (−11.2% to +4.0%) |
+
+The fresh prefill differences are small. The clearest improvements
+were in decoding and follow-up turns. With one active S8_K decoder, a
+new 16K prompt took 15.87 seconds to its first token, up from 15.26.
+All nine BF16 arrival cases had shorter first-token times.
+
+| Prompt | BF16 cached tok/s at 1 / 2 / 3 / 4 sessions | S8_K cached tok/s at 1 / 2 / 3 / 4 sessions |
+| --- | ---: | ---: |
+| 4,096 | 96.6 / 141.0 / 176.3 / 211.5 | 105.8 / 153.7 / 188.7 / 224.5 |
+| 16,384 | 89.2 / 144.8 / 185.6 / 204.9 | 102.6 / 165.1 / 192.7 / 235.2 |
+| 32,768 | 80.3 / 146.6 / 180.9 / 203.7 | 92.3 / 164.1 / 196.2 / 223.7 |
+
+These cases use the repeated-body benchmark. The chat benchmark uses
+a different token distribution. Longer contexts on this revision and
+Derisked GPU runs remain untested.
+
+### Reproduce the timing runs
+
+Use the frozen coding fixture from the [session benchmark](#reproduce-the-preview-session-benchmarks).
+The solo comparison uses the four agent prompts in that fixture plus
+four short prompts covering logic, math, prose and structured output.
+Both engines receive identical Tekken IDs. Each process runs one
+untimed warm-up, then three passes with greedy sampling, one configured
+session, a 131,072-token context and up to 192 generated tokens per
+request. The rate for a pass divides the total number of intervals
+between emitted tokens by the sum of first-to-last wall times. The
+reported value is the median pass. Cold requests have zero reused
+tokens. A warm test first sends the entire prompt with a one-token limit
+and checks reuse on the timed request. These are native engine timings.
+
+```bash
+py=.venv/bin/python
+"$py" -m tools.bench_nemochonk_agent --prepare-only --length 4096 \
+  --source "$source_dir" --out artifacts/preview-fixture
+solo=("$py" -m tools.bench_nemo_solo --cases artifacts/preview-fixture/cases.json)
+"${solo[@]}" --extra --quantize --dmtp --out artifacts/preview-s8-mtp
+"${solo[@]}" --extra --quantize --out artifacts/preview-s8-dflash
+"${solo[@]}" --extra --dmtp --out artifacts/preview-bf16-mtp
+"${solo[@]}" --extra --out artifacts/preview-bf16-dflash
+"${solo[@]}" --cached --quantize --dmtp --out artifacts/preview-s8-cached
+```
+
+For the independent engine, set `ncx` to the compiled
+[Strata v0.2.36.1](https://github.com/Niko1221/Strata/tree/5e99cab09deed62e2628d2b5a710dfe99cee9ab8/engine/src/nemochonk/ncx)
+executable inside this checkout's artifacts directory. Set `pack` to
+the directory containing the matching Ultra and DMTP-5 packs.
+Strata [reported 119.7 tok/s](https://github.com/Niko1221/Strata/releases/tag/v0.2.36)
+on an RTX 3090. Its published prompts and environment differ from this
+local comparison. Different target weights can also yield different
+answers to the same input IDs.
+
+```bash
+for spec in on auto off; do
+    "${solo[@]}" --extra --ncx "$ncx" --pack-dir "$pack" \
+      --spec "$spec" --out "artifacts/strata-$spec"
+done
+"${solo[@]}" --extra --ncx "$ncx" --pack-dir "$pack" --spec on \
+  --ncx-cpu-experts 16 --out artifacts/strata-cpu
+```
+
+Use `tools.assess_nemochonk --compare-drafters --pair BASE CANDIDATE`
+to compare complete throughput suites across the two pinned Preview
+companions. This still checks the target assets, precision, prompts,
+sampling, cache hits, finish reasons and output tokens. By default
+the assessor requires identical drafter settings too.
 
 ## Optimized Preview build
 
