@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -19,7 +20,7 @@ struct NcSamplingParams {
 };
 
 inline float nc_min_cutoff(float peak, const NcSamplingParams& sp) {
-    return sp.min_p > 0 ? peak + sp.temp * std::log(sp.min_p) : -1e30f;
+    return sp.min_p > 0 ? peak + sp.temp * std::log(sp.min_p) : -INFINITY;
 }
 
 // For an uncapped or wider draw the last observed score must be strictly
@@ -39,7 +40,10 @@ struct NcSamplingDist {
 
 inline int nc_argmax_logits(const float* logits, int V) {
     int best = 0;
-    for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
+    for (int i = 0; i < V; ++i) {
+        if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite target logits");
+        if (logits[i] > logits[best]) best = i;
+    }
     return best;
 }
 
@@ -69,6 +73,8 @@ inline void nc_finish_dist(const std::vector<std::pair<float, int>>& cands, floa
     }
     d.ids.resize(keep);
     d.w.resize(keep);
+    d.total = 0.0;
+    d.greedy = false;
     for (size_t i = 0; i < keep; ++i) {
         d.ids[i] = cands[i].second;
         d.w[i] = probs[i];

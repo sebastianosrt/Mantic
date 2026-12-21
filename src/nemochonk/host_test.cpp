@@ -541,6 +541,17 @@ void check_sampling() {
     std::mt19937_64 rng(77), untouched = rng;
     assert(nc_sample_logits(logits.data(), logits.size(), {0, 1, 0, 0}, rng) == 65536);
     assert(rng == untouched);
+
+    // Disabling min-p admits all finite scores, even below -1e30.
+    float tied[2]={-2e30f,-2e30f};
+    nc_sampling_dist(tied,2,{1,1,0,0},dist);
+    assert(!dist.greedy && dist.ids.size()==2 && dist.w[0]==.5 && dist.w[1]==.5);
+    for (float bad:{NAN,INFINITY,-INFINITY}) {
+        tied[1]=bad;
+        try { nc_sample_logits(tied,2,{0,1,0,0},rng); assert(false); }
+        catch (const std::runtime_error&) {}
+    }
+    assert(rng==untouched);
 }
 }
 
