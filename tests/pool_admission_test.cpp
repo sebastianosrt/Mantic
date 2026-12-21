@@ -273,6 +273,9 @@ int main() {
             while (stage.load() < w) std::this_thread::yield();
             t.line_up(w);
             stage.store(w + 1);
+            // pause() returns immediately with an empty queue. Keep worker 0
+            // from finishing before its two competitors have lined up.
+            while (stage.load() < 3) std::this_thread::yield();
             t.wait_turn(w);
             a.arrive(w, prompt);
             for (;;) {
