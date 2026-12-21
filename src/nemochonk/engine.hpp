@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace mantic::nemo {
 using Sampling = strata::nemochonk::NcSamplingParams;
@@ -30,6 +31,9 @@ struct Request {
     std::optional<bool> fresh;
     std::string mode;
 };
+Options parse_options(int argc,const char* const* argv);
+std::optional<std::string> request_id(std::string_view line);
+Request parse_request(const std::string& line,const Options& options);
 struct Stats {
     int generated=0, reused=0, accepted=0, offered=0, rounds=0;
     int joint=0, peak=0;
@@ -41,7 +45,12 @@ struct Job {
     Request request;
     std::atomic<bool> cancel{false};
     bool done=false;
-    std::function<void(const std::string&)> send;
+    std::function<void(const std::string&,bool)> respond;
+    void send(const std::string& line) { respond(line,false); }
+    void finish(const std::string& line) {
+        done=true;
+        respond(line,true);
+    }
 };
 struct Engine {
     virtual ~Engine() = default;

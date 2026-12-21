@@ -233,6 +233,41 @@ class Bench:
         cold, = self.run("cold_tail", [self.request(3, 4192, 8, "mode=auto control=3")])
         if resumed["reused"] != 4096 or cold["reused"] or resumed["tokens"] != cold["tokens"]:
             raise RuntimeError("Lost a sealed checkpoint or changed its continuation")
+        self.check_id_reuse()
+
+    def check_id_reuse(self):
+        """A terminal reply frees its ID even in the middle of a peer's prefill."""
+        peer = self.request(0, 3072, 1, "mode=off control=0 fresh=1")
+        probe = self.request(3, 4192, 1, "mode=off control=3 fresh=0")
+        self.send([peer])
+        while True:
+            _, line = self.receive()
+            if line.startswith(f"@{peer['rid']} PP "):
+                break
+            if " DONE " in line:
+                raise RuntimeError("Missed peer prefill")
+        for error in (True, False, False):
+            command = probe["line"]
+            if error:
+                command = command.replace("GEN 1 ", "GEN 1 top_k=3.5 ", 1)
+            self.process.stdin.write(command)
+            self.process.stdin.flush()
+            while True:
+                _, line = self.receive()
+                if line.startswith(f"@{peer['rid']} ") and " DONE " not in line:
+                    continue
+                if not line.startswith(f"@{probe['rid']} "):
+                    raise RuntimeError(f"Missed concurrent ID reuse at {line}")
+                if " ERR " in line or " DONE " in line:
+                    if error != (" ERR " in line):
+                        raise RuntimeError(f"Wrong terminal reply at {line}")
+                    break
+        while True:
+            _, line = self.receive()
+            if not line.startswith(f"@{peer['rid']} ") or " ERR " in line:
+                raise RuntimeError(f"Unexpected peer reply at {line}")
+            if " DONE " in line:
+                break
 
     def spill(self):
         """One short window fits in 64 MiB. Its second page forces mapped host KV."""

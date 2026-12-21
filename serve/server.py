@@ -2154,8 +2154,7 @@ NEMO_SAMPLING = ("temperature", "top_p", "min_p", "top_k", "seed")
 
 def nemo_sampler_value(key, value):
     if key in ("temperature", "top_p", "min_p"):
-        # The worker reads these fields with std::stof. Reject overflow and
-        # subnormal values before starting an HTTP stream.
+        # Match the worker's float32 range before starting an HTTP stream.
         maximum = float.fromhex("0x1.fffffep127") if key == "temperature" else 1
         if (type(value) not in (int, float) or not 0 <= value <= maximum or
                 (value == 0 and key == "top_p") or 0 < value < 2**-126):

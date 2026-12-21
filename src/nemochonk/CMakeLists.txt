@@ -1,4 +1,4 @@
-add_executable(mantic-nemochonk main.cpp engine.cu dmtp.cu s8.cu dflash.cu shards.cpp sampling.cpp experts.cpp strata/nc_kernels.cu)
+add_executable(mantic-nemochonk main.cpp protocol.cpp engine.cu dmtp.cu s8.cu dflash.cu shards.cpp sampling.cpp experts.cpp strata/nc_kernels.cu)
 set_target_properties(mantic-nemochonk PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 target_link_libraries(mantic-nemochonk PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
 target_include_directories(mantic-nemochonk PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
@@ -24,7 +24,7 @@ add_custom_command(TARGET mantic-nemochonk POST_BUILD
 set_source_files_properties(strata/nc_kernels.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
 if(MANTIC_BUILD_TESTS)
-  add_executable(nemochonk_host_test host_test.cpp sampling.cpp experts.cpp shards.cpp shards_test.cpp)
+  add_executable(nemochonk_host_test host_test.cpp protocol.cpp sampling.cpp experts.cpp shards.cpp shards_test.cpp)
   target_include_directories(nemochonk_host_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
   target_link_libraries(nemochonk_host_test PRIVATE OpenMP::OpenMP_CXX)
   target_compile_options(nemochonk_host_test PRIVATE -UNDEBUG)

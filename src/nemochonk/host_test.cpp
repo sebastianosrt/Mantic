@@ -1,12 +1,39 @@
 #include "experts.hpp"
 #include "strata/s8_codec.hpp"
-#include "scheduler.hpp"
-#include "strata/nc_sampling.hpp"
+#include "engine.hpp"
 #include <bit>
 #include <cassert>
 #include <stdexcept>
 
 namespace {
+void check_protocol() {
+    using namespace mantic::nemo;
+    const char* args[]={"nemo","--benchmark","--max-context","16","--quantize"};
+    auto options=parse_options(5,args);
+    assert(options.context==16 && options.quantize);
+    args[3]="16rows";
+    try { parse_options(5,args); assert(false); }
+    catch (const std::invalid_argument&) {}
+
+    std::string line="GEN 2\trid=a1\tseed=18446744073709551615 temperature=8e-1 "
+                     "top_p=1 min_p=0 top_k=262144 think_budget=2 think_end=35 force=1,2 0,262143\r";
+    assert(request_id(line)=="a1" && !request_id("GEN 2 grid=1 0,1"));
+    auto r=parse_request(line,options);
+    assert(r.limit==2 && r.seed==UINT64_MAX && r.sampling.temp==.8f && r.budget==2);
+    assert(r.sampling.top_k==262144 && r.prompt==std::vector<int>({0,262143}));
+    assert(r.forced==std::vector<int>({1,2}));
+    assert(parse_request("GEN 15 1",options).limit==15);
+    for (auto bad:{"GEN 1.5 1","GEN 16 1","GEN 1","GEN 1 1,","GEN 1 1,,2","GEN 1 1 2",
+                   "GEN 1 2test","GEN 1 262144","GEN 1 -1","GEN 1 1 ignored=2",
+                   "GEN 1 rid= 1","GEN 1 rid=a rid=b 1","GEN 1 force=1, 1","GEN 2 force=1 1",
+                   "GEN 1 seed=-1 1","GEN 1 seed=18446744073709551616 1","GEN 1 think_budget=-1 1",
+                   "GEN 1 top_k=3.5 1","GEN 1 top_p=0.9test 1","GEN 1 temperature=0.1junk 1",
+                   "GEN 1 temperature=1e-40 1","GEN 1 temperature=inf 1","GEN 1 min_p=nan 1","GEN 1 top_p=0 1"}) {
+        try { parse_request(bad,options); assert(false); }
+        catch (const std::invalid_argument&) {}
+    }
+}
+
 void check_codec() {
     using namespace mantic::nemo::s8codec;
     float x[256]{}, reconstructed[256];
@@ -520,6 +547,7 @@ void check_sampling() {
 void check_shards();
 
 int main() {
+    check_protocol();
     check_shards();
     check_codec();
     check_suffix();

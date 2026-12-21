@@ -1248,8 +1248,7 @@ struct Model final : Engine {
             <<" "<<a.finish<<" "<<a.accepted<<" "<<a.offered<<" "<<a.reused<<" "
             <<a.hits<<" "<<a.routes<<" "<<a.rounds<<" "<<a.draft<<" "<<a.verify<<" "
             <<a.joint<<" "<<a.peak<<" "<<kv_bytes<<" "<<host_bytes<<" "<<hot.size();
-        c.job->send(line.str());
-        c.job->done=true;
+        c.job->finish(line.str());
         c.job=nullptr;
         c.used=++serial;
     }
