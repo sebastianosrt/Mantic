@@ -1,4 +1,4 @@
-# NemoChonk Nano with DFlash2 or DMTP-5
+# NemoChonk Nano with DMTP-5
 
 Mantic serves up to four active text generations on the RTX 3090 and Radeon
 8060S. Additional requests wait in the API's FIFO queue. The picker still starts DeepSeek
@@ -7,23 +7,26 @@ by default unless you change `default_model`.
 ## Start
 
 Follow the [build instructions](../README.md#setup) to install the
-engine and HIP library. For the Preview GGUF, keep these two directories beside your configured
+engine and HIP library. To start from scratch, press `d` in `./mantic.sh`
+and select **NemoChonk Nano Derisked + DMTP-5**. See [Derisked safetensors](#derisked-safetensors)
+for the headless commands.
+
+For an existing Preview GGUF, keep these directories beside your configured
 `model_dir`, or specify the target under `models` and set
-`nemochonk_draft_dir` as shown in [mantic.example.yaml](../mantic.example.yaml).
+`nemochonk_dmtp_dir` as shown in [mantic.example.yaml](../mantic.example.yaml).
 
 ```text
 NemoChonk-Nano-95B-A7B-Preview-GGUF/
     NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE.gguf
     tekken.json
     chat_template.jinja
-NemoChonk-Nano-95B-A7B-DFlash2/
-    config.json
-    model.safetensors
+NemoChonk-Nano-95B-A7B-Preview-Strata/
+    NemoChonk-Nano-95B-A7B-DMTP5.strata
 ```
 
-The [asset pins](../tools/nemochonk.py) identify these five files. The first
-check reads each file and writes a verification stamp beside it. Model weights
-and the original four validation shards are separate from this checkout.
+The [asset pins](../tools/nemochonk.py) identify these files. The first
+check reads each file and writes a verification stamp beside it.
+The picker offers the companion separately for an existing Preview target.
 
 Select **nemochonk** in `./mantic.sh`, or run the following commands.
 
@@ -68,41 +71,29 @@ nonfinite and out-of-range values are rejected before streaming.
 
 ## Automatic drafter selection
 
-Preview can use [Strata's DMTP-5 companion](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/tree/d0bfcb0caf0f74feb6537c84bc82a1efff98fb36).
-Keep the standard DFlash2 installation. To add the optional 1.00 GiB file,
-run this from the directory containing the Preview GGUF folder.
+Both models share [Strata’s DMTP-5 companion](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/tree/d0bfcb0caf0f74feb6537c84bc82a1efff98fb36).
+To add just this 1.00 GiB file, select **NemoChonk DMTP-5 companion only**
+or run the command below. It leaves registrations and `default_model`
+unchanged. You can then select either installed target.
 
 ```bash
-hf download strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata \
-  NemoChonk-Nano-95B-A7B-DMTP5.strata \
-  --revision d0bfcb0caf0f74feb6537c84bc82a1efff98fb36 \
-  --local-dir NemoChonk-Nano-95B-A7B-Preview-Strata
+.venv/bin/python -m tools.restore_assets --model nemochonk-dmtp5
 ```
 
-The launcher checks the companion's SHA-256. With the verified file in
-place, the first real startup benchmarks both candidates serially under
-the service GPU lock. Allow time for two extra model loads. The service
-then loads only the winner. Missing or invalid optional weights, a failed
-comparison or differing output tokens leave DFlash2 selected. Derisked
-always uses DFlash2. The Ultra target pack is only needed to benchmark
-Strata separately.
+Set `nemochonk_dmtp_dir` to override the shared folder for both downloads
+and serving. Otherwise Mantic looks beside `model_dir` and can reuse a
+companion beside an externally registered target. The launcher checks
+the file’s SHA-256 and stops on a mismatch. Only the DMTP-5 file is
+downloaded from Strata. Ultra and Compact target packs are unsupported.
 
-`./mantic check --model nemochonk` reports `drafter` and `calibration`. A
-pending result means the next launch will measure both. Check never runs
-a generation. The running service reports `drafter` and `precision` at
-`/health`. Add `--quantize` to both check and serve for the separate
-S8_K profile. No drafter setting changes the target precision.
-
-Calibration uses three passes over two greedy tasks and one seeded sampled
-task, with 64 generated tokens per task. It measures cached generation
-from first to last token for one active session and again at the configured
-capacity when that exceeds one. DMTP-5 must improve the geometric mean of
-the median throughput ratios by over 2% and stay within 2% of DFlash2
-or faster at each level. The launcher checks the output hashes across
-both candidates. It saves results under `runtime/nemo-calibration/`,
-keyed by target, companions, binary and HIP hashes, image, GPU and driver,
-power limit, precision, context and session count. Removing the matching
-`result.json` while stopped forces a new comparison on next launch.
+Derisked requires this file, including for upgrades from DFlash2. Preview
+falls back to the existing `NemoChonk-Nano-95B-A7B-DFlash2/` directory
+(`config.json` and `model.safetensors`) when DMTP-5 is absent.
+`nemochonk_draft_dir` overrides that legacy location. No first-launch
+benchmark runs, and earlier calibration results are ignored.
+`./mantic check --model nemochonk` reports `drafter` and `calibration`.
+Check `drafter` and `precision` at `/health` after launch. Drafter selection
+is independent of the target’s precision.
 
 The DMTP-5 implementation uses the one-layer recurrent proposal path from
 the pack. It pairs the next input embedding with the preceding normalized
@@ -117,15 +108,15 @@ step sees only committed cells. Accepted descendants are refreshed from
 verified states. This implementation uses neither the auxiliary slot LoRA
 tensors nor the Ultra pack's token-frequency table.
 
-Native validation tools use DFlash2 unless given `--dmtp`. Use the latter
-with `tools.bench_nemochonk_sessions`, `tools.bench_nemochonk_agent` or
-`tools.score_nemochonk` to exercise DMTP-5 even when calibration chose
-DFlash2. These switches are specific to the benchmarks.
+Native benchmarks use the same selection as serving. They accept `--dmtp` to require DMTP-5 or `--dflash2`
+to reproduce historical Preview comparisons.
 
 ## Derisked safetensors
 
 Select `nemochonk-derisked` in the picker or use the commands below.
-The model is discovered beside `model_dir`. The two Preview variants can
+The downloader takes seven files from [Blackfrost Research](https://huggingface.co/Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked/tree/1871c11f1f0132a62c12be506f7b08cff56868df)
+and adds the shared DMTP-5 file. It verifies all eight files before registering
+the model. Allow 64.4 GB for a fresh download. The two Preview variants can
 coexist. For a different location, add a `models:` entry as shown in
 [mantic.example.yaml](../mantic.example.yaml). The API model ID is
 `nemochonk-derisked` even when you use a custom picker name.
@@ -139,12 +130,12 @@ NemoChonk-Nano-95B-A7B-Preview-Derisked/
     consolidated.safetensors.index.json
     params.json
     tekken.json
-NemoChonk-Nano-95B-A7B-DFlash2/
-    config.json
-    model.safetensors
+NemoChonk-Nano-95B-A7B-Preview-Strata/
+    NemoChonk-Nano-95B-A7B-DMTP5.strata
 ```
 
 ```bash
+.venv/bin/python -m tools.restore_assets --model nemochonk-derisked
 ./mantic check --model nemochonk-derisked
 ./mantic serve --model nemochonk-derisked
 ```
@@ -155,7 +146,7 @@ It checks each tensor against the shard index, folds the 72 sublayers into
 40 text blocks, applies the block FP8 scales, and rearranges the recurrent
 weights and MXFP4 experts in memory. The API uses the shard tokenizer and
 the bundled [Tekken template](../serve/nemochonk-chat_template.jinja).
-This path uses DFlash2 for speculation and supports text only.
+This path uses DMTP-5 for speculation and supports text only.
 
 To use the staged build without an installation, build the
 `mantic-nemochonk` target and set `nemochonk_staged: true` in the local
@@ -163,7 +154,26 @@ To use the staged build without an installation, build the
 `build-dev/src/nemochonk/BUILD.json`. This setting applies to both
 NemoChonk models. DeepSeek and vision keep their installed paths.
 
-### Derisked checks on 21 December 2026
+## v0.3.0 validation
+
+The release candidate `1e85e5c1102d` with HIP helper `17d59888a183`
+ran on the RTX 3090 and Radeon 8060S with DMTP-5. The Derisked checks
+used both BF16 and `--quantize`. For each precision, four simultaneous
+requests mixed greedy and seeded sampling at 96 and 2,052 prompt tokens.
+The engine verified speculative target rows against 384 plain reference
+rows, each with 262,144 FP32 scores. The controls placed all routed experts
+on the Radeon. The cache boundary test used another 304 plain rows per
+precision. Cancellation of a fourth request, retry, forced host spill,
+4,140-token replay and replacement passed.
+
+Preview controls at 96, 2,044 and 4,092 tokens also matched the saved
+[optimized build](#preview-prompt-and-decode-measurements) byte for byte
+on 576 BF16 rows and 541 S8_K rows. One sampled S8_K sequence reached
+the stop token early. These tests compare each precision against its own
+controls. They cover short Derisked workloads. The long-context and
+throughput tables below use Preview.
+
+### Earlier Derisked checks with DFlash2 on 21 December 2026
 
 All four published shard digests, the index, params, tokenizer, template
 and DFlash2 files passed their pinned checks. A host comparison linked
@@ -455,7 +465,7 @@ The four-slot `parity` suite checks both sampled and
 greedy decoders against independent solo runs. `--compare-placement` runs
 all routed experts on the Radeon for the controls. `--cache-mib` caps the
 dynamic GPU cache budget to force host spills. `anchor` uses one slot to
-compare DFlash2 and plain decoding after restoring the same prefix. It
+compare speculative and plain decoding after restoring the same prefix. It
 requires exact agreement against cold prefill for both conversation turns
 and raw extensions. `spill` runs one slot under a 64 MiB cap, verifies
 replay with host KV and checks memory reclamation after a replacement.
@@ -683,7 +693,7 @@ With two S8_K decoders, cached throughput changed by −0.1% in the first
 run and was up 0.8% across both runs. During a cold arrival at that
 concurrency, output during overlap changed by −1.2% and +0.7%.
 BF16 arrival first-token times ranged from 3.1% faster to 0.3% slower.
-For the DFlash2 test, omit `--dmtp` in the throughput command below
+For the DFlash2 test, replace `--dmtp` with `--dflash2` in the throughput command below
 and use `--lengths 4096`.
 
 ### Score checks
@@ -830,7 +840,7 @@ from adding the Radeon alone.
 
 ### Sampled agent replay
 
-The [agent table](../README.md#automatic-dmtp-5-selection) uses the frozen
+The [agent table](../README.md#earlier-dmtp-5-comparison) uses the frozen
 four coding prompts, 11 closed-loop turns per session, temperature 1,
 top-k 64, top-p 0.95 and seed 1017. All initial requests forced fresh
 prefill. Follow-ups include assistant output and tool results. The decode
@@ -900,9 +910,9 @@ py=.venv/bin/python
   --source "$source_dir" --out artifacts/preview-fixture
 solo=("$py" -m tools.bench_nemo_solo --cases artifacts/preview-fixture/cases.json)
 "${solo[@]}" --extra --quantize --dmtp --out artifacts/preview-s8-mtp
-"${solo[@]}" --extra --quantize --out artifacts/preview-s8-dflash
+"${solo[@]}" --extra --quantize --dflash2 --out artifacts/preview-s8-dflash
 "${solo[@]}" --extra --dmtp --out artifacts/preview-bf16-mtp
-"${solo[@]}" --extra --out artifacts/preview-bf16-dflash
+"${solo[@]}" --extra --dflash2 --out artifacts/preview-bf16-dflash
 "${solo[@]}" --cached --quantize --dmtp --out artifacts/preview-s8-cached
 ```
 
@@ -950,7 +960,7 @@ their output projections, the dense and shared FFN matrices and the
 target vocabulary head. The Derisked loader supports the same flag.
 Its new GPU path has not been qualified.
 
-For the [4K agent comparison](../README.md#optimized-build-and-opt-in-s8_k),
+For the [4K agent comparison](../README.md#earlier-dflash2-build-and-opt-in-s8_k),
 use the benchmark recipe below with `--length 4096` once per mode,
 adding `--quantize` for the S8_K run. Use `--staged` to test before
 installation. Keep each mode's outputs in a separate directory.
@@ -1055,7 +1065,7 @@ set -e
 source_dir=/path/to/mantic-0.1.0
 for length in 4096 60000 131072 245760; do
   for run in 1 2 3; do
-    .venv/bin/python -u -m tools.bench_nemochonk_agent --source "$source_dir" \
+    .venv/bin/python -u -m tools.bench_nemochonk_agent --source "$source_dir" --dflash2 \
       --length "$length" --out "artifacts/preview-$length-$run"
   done
   .venv/bin/python -m tools.assess_ds41_sessions --table \

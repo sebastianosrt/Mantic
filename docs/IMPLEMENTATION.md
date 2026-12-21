@@ -9,21 +9,23 @@ changes. There is no throughput preset.
 ## NemoChonk Nano
 
 The [NemoChonk engine](NEMOCHONK.md) loads the Preview GGUF or the four
-Derisked safetensors shards. Preview supports [automatic selection
-between DFlash2 and DMTP-5](NEMOCHONK.md#automatic-drafter-selection).
-It has its own target kernels, draft weights,
-Tekken tokenizer and scheduler for up to four sessions. The
-[session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
-use the original Preview GGUF. The [staged prompt and decode results](NEMOCHONK.md#preview-prompt-and-decode-measurements)
+Derisked safetensors shards. Both run with the shared
+[DMTP-5 drafter](NEMOCHONK.md#automatic-drafter-selection).
+Preview also supports DFlash2 when DMTP-5 is absent. The native engine
+uses separate target kernels, draft weights, a Tekken tokenizer and a
+scheduler for up to four sessions.
+
+The [release checks](NEMOCHONK.md#v030-validation) cover both models
+with DMTP-5. The [session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
+use the original Preview GGUF. The [prompt and decode measurements](NEMOCHONK.md#preview-prompt-and-decode-measurements)
 cover 4K–32K traffic with DMTP-5, the DFlash2 comparison at 4K and
 default sampling during sustained arrivals.
 [Earlier drafter and transfer measurements](NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements)
 cover exact scores, sampled turns and prompt arrivals. The four-session
 BF16 sampled test lacked simultaneous decode in one of its three rounds.
-See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
-for the earlier build. [S8_K validation](NEMOCHONK.md#optimized-preview-build)
-covers the original Preview GGUF. The flag is also available for Derisked,
-whose conversion and performance on the new binary have not been tested on GPU.
+See [the earlier installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
+and [Preview S8_K validation](NEMOCHONK.md#optimized-preview-build).
+Four simultaneous full 262,144-token windows remain unqualified.
 
 ## Unsloth and Maya Flash 1214
 

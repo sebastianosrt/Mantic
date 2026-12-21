@@ -19,7 +19,11 @@ free RAM and GPU memory before loading. The launcher acquires the shared
 acquire the lock, use `flock` on that file. Keep the service idle between tests.
 
 Install only with Mantic stopped. For NemoChonk, follow the
-[DFlash2 checks](NEMOCHONK.md#reproduce-the-checks) with the direct GGUF loader.
+[direct loader checks](NEMOCHONK.md#reproduce-the-checks). Use
+`--model nemochonk-derisked` for the shards and `--model nemochonk` for
+Preview. Verify the selected drafter in `./mantic check` and `/health`.
+Test the default BF16 target separately from the optional S8_K conversion.
+See the [v0.3.0 checks](NEMOCHONK.md#v030-validation) for coverage.
 For DeepSeek, verify the selected bundle checksums, prepare the
 pack and run `./mantic check`. Start `./mantic serve` in the foreground. In a
 second terminal check `/health` for the expected version, model, context and

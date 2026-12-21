@@ -7,10 +7,10 @@ Anthropic messages.
 
 | Model | Draft model | Inputs | Session benchmarks |
 | --- | --- | --- | --- |
-| [NemoChonk Nano Preview](#nemochonk-nano-with-dflash2) | DFlash2 or DMTP-5 | Text | [Preview GGUF](#nemochonk-nano-preview-session-throughput) |
+| [NemoChonk Nano Preview and Derisked](#nemochonk-nano) | DMTP-5 | Text | [Preview GGUF](#nemochonk-nano-preview-session-throughput) |
 | [DeepSeek Flash 1214](#flash-1214-iq2_xxs) and [1017](#flash-1017) | DSpark | Text and optional images | [Flash 1214](#flash-1214-iq2_xxs-session-throughput) · [Flash 1017](#flash-1017-single-request-baseline) |
 
-[Setup](#setup) · [Download a DeepSeek model](#download-a-model) ·
+[Setup](#setup) · [Download a model](#download-a-model) ·
 [Memory allocation](#dynamic-kv-and-pool-allocation) · [Validation limits](docs/IMPLEMENTATION.md)
 
 **DeepSeek numerical qualification failed on the dual-GPU configuration.**
@@ -18,16 +18,15 @@ See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using t
 
 ## Quick start
 
-Install Git and Python 3.12 with `venv` and `pip`. **Use the current Git
-checkout for NemoChonk.** The v0.2.0 archive predates this engine.
+Install Git and Python 3.12 with `venv` and `pip`.
 For a Git checkout, run
 `git submodule update --init` from the repository root. The source archive
-attached to the release includes both pinned llama.cpp trees. To use it, run
+for v0.3.0 includes both pinned llama.cpp trees. To use it, run
 
 ```bash
-sha256sum -c mantic-0.2.0.tar.gz.sha256
-tar -xzf mantic-0.2.0.tar.gz
-cd mantic-0.2.0
+sha256sum -c mantic-0.3.0.tar.gz.sha256
+tar -xzf mantic-0.3.0.tar.gz
+cd mantic-0.3.0
 ```
 
 From the repository root, install the Python packages and create your local
@@ -63,29 +62,35 @@ With Mantic stopped, build, test and install the engine, then open the model pic
 ./mantic.sh
 ```
 
-### NemoChonk Nano with DFlash2
+### NemoChonk Nano
 
-Place the [Preview GGUF, tokenizer, chat template and DFlash2 files](docs/NEMOCHONK.md#start)
-in sibling directories beside `model_dir`, or specify their paths in
-[`mantic.yaml`](mantic.example.yaml). The 59.8 GB MXFP4_MOE GGUF and
-1.84 GB drafter load directly. The first check verifies file hashes.
-Select **nemochonk** in `./mantic.sh` or run these commands after setup.
+Press **`d`** in `./mantic.sh` and choose **NemoChonk Nano Derisked + DMTP-5**
+to download, verify and start the model. The four Blackfrost shards load
+directly. The download includes Strata’s shared DMTP-5 drafter. Your
+configured `default_model` stays unchanged.
+
+For headless setup, run the following from the repository root.
 
 ```bash
-./mantic check --model nemochonk
-./mantic serve --model nemochonk --detach
-./mantic chat --model nemochonk -p 'Explain how a prefix cache works.'
+.venv/bin/python -m tools.restore_assets --model nemochonk-derisked
+./mantic check --model nemochonk-derisked
+./mantic serve --model nemochonk-derisked --detach
+./mantic chat --model nemochonk-derisked -p 'Explain how a prefix cache works.'
 ```
 
-Preview can also [select DMTP-5 automatically](docs/NEMOCHONK.md#automatic-drafter-selection).
-With the optional companion installed, the first startup times both
-drafters and loads the winner for your configuration. Later starts reuse
-the result. Check `drafter` in `/health` to see which one is active.
+Already have [Derisked](docs/NEMOCHONK.md#derisked-safetensors) or a
+[Preview GGUF](docs/NEMOCHONK.md#start)? Choose **NemoChonk DMTP-5 companion only**
+in the picker or run this command once for both models.
 
-For the [Derisked safetensors](docs/NEMOCHONK.md#derisked-safetensors),
-use `nemochonk-derisked` in all three commands. The loader reads the four
-shards directly and uses the same DFlash2 files. Stop a detached server
-with `podman stop mantic` before switching models.
+```bash
+.venv/bin/python -m tools.restore_assets --model nemochonk-dmtp5
+```
+
+Derisked requires DMTP-5. Preview (`--model nemochonk`) uses DMTP-5 when
+present and supports existing DFlash2 installations when it is absent.
+Startup skips the drafter benchmark. See [drafter selection](docs/NEMOCHONK.md#automatic-drafter-selection)
+for locations and verification. Stop a detached server with
+`podman stop mantic` before switching models.
 
 Both variants accept [`--quantize`](docs/NEMOCHONK.md#optional-s8_k-weights).
 This converts selected BF16 target weights to Strata S8_K in memory at
@@ -107,18 +112,18 @@ together on the target model. See [cache reuse and scheduling](docs/NEMOCHONK.md
 
 ### Download a model
 
-The download menu below covers DeepSeek. For local NemoChonk files, use
-the [setup above](#nemochonk-nano-with-dflash2).
-
 1. Press **`d`** in `./mantic.sh` and choose a model.
 2. Check the destination folders, remaining download and free space. Press
-   **`y`** to download and start. Mantic verifies each file, builds the pack,
-   calibrates prefill if needed, starts the service and opens its dashboard.
+   **`y`** to download and verify each file. The companion-only download returns
+   to the picker. For a model, Mantic prepares any required DeepSeek pack and
+   calibration, starts the service and opens its dashboard.
 3. When the dashboard says **Ready**, run `./mantic chat -p 'Hello'` in another
    terminal. Press `q` to leave the service running or `s` to stop it.
 
 | Model | Quantization | Full text download | Headless restore flag |
 | --- | --- | ---: | --- |
+| NemoChonk Nano Derisked + DMTP-5 | MXFP4 | 64.4 GB | `--model nemochonk-derisked` |
+| NemoChonk DMTP-5 companion only | Draft | 1.08 GB | `--model nemochonk-dmtp5` |
 | Flash 1214 Uncensored | IQ2_XXS | 257.5 GB | `--1214` |
 | Flash 1214 Standard | IQ2_XXS | 257.5 GB | `--1214-standard` |
 | Flash 1214 Unsloth | UD-IQ1_M | 258.9 GB | `--1214-unsloth-iq1-m` |
@@ -129,7 +134,7 @@ the [setup above](#nemochonk-nano-with-dflash2).
 | Flash 1017 Small | IQ1_M | 236.2 GB | `--small` |
 | Flash 1017 Coder | IQ2_XXS | 187.6 GB | `--coder` |
 
-Sizes include DSpark and the Engram table. The three 1017 builds can share
+DeepSeek sizes include DSpark and the Engram table. The three 1017 builds can share
 both. Mantic detects installed [vision files](docs/REFERENCE.md#images)
 automatically. Set `mmproj_file` before downloading to fetch a missing
 projector (about 1 GB extra).
@@ -248,9 +253,9 @@ See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ### NemoChonk Nano Preview session throughput
 
-#### Staged prompt and decode improvements
+#### Prompt and decode improvements in v0.3.0
 
-[The staged Preview build](docs/NEMOCHONK.md#preview-prompt-and-decode-measurements)
+[The Preview optimization benchmark](docs/NEMOCHONK.md#preview-prompt-and-decode-measurements)
 improved median fresh prompt throughput by **24.5% in BF16** and
 **27.0% with `--quantize`** over the DMTP-5 build below. The 4K–32K
 sweep covered one to four active sessions. Median cached decode rose
@@ -258,7 +263,7 @@ sweep covered one to four active sessions. Median cached decode rose
 in BF16 and 3.1% with S8_K. On the separate sampled coding replay,
 four S8_K sessions completed 33.03 turns/min, up from 30.84.
 
-#### Automatic DMTP-5 selection
+#### Earlier DMTP-5 comparison
 
 On the RTX 3090 at 250 W and Radeon 8060S, DMTP-5 won calibration
 with both target precisions. Single-session greedy decode on eight

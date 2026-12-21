@@ -74,7 +74,7 @@ The [Strata subset](src/nemochonk/strata) includes its
 CUDA kernels, cache allocation code and sampler for a single RTX 3090.
 Changes include branch-specific recurrent history and sparse attention,
 stable top-k selection and deterministic sampling tie breaks.
-The optional DMTP-5 drafter adapts the [Strata ncx kernels](https://github.com/Niko1221/Strata/tree/5e99cab09deed62e2628d2b5a710dfe99cee9ab8/engine/src/nemochonk/ncx)
+The DMTP-5 drafter adapts the [Strata ncx kernels](https://github.com/Niko1221/Strata/tree/5e99cab09deed62e2628d2b5a710dfe99cee9ab8/engine/src/nemochonk/ncx)
 for expert evaluation, attention, routing and token proposals. The MIT
 license and the alesha-pro attribution in the notices above apply.
 The [NemoChonk template](serve/nemochonk-chat_template.jinja) comes from
@@ -91,4 +91,4 @@ The [TensorFold subset](src/nemochonk/tensorfold) is distributed under the
 [Apache License 2.0](src/nemochonk/tensorfold/LICENSE). Mantic extracted the
 BF16 CUDA helpers and DFlash2 kernels and adapted the forward pass in
 `src/nemochonk/dflash.cu` for Ampere and cuBLAS.
-See [sources.lock.yaml](sources.lock.yaml) for both revisions.
+See [sources.lock.yaml](sources.lock.yaml) for the pinned revisions.

@@ -2,7 +2,9 @@
 
 See the [quick start](../README.md#quick-start) for installation. Historical measurements
 below describe individual development builds. See [release validation](IMPLEMENTATION.md)
-for the checks performed on v0.1.0.
+for tested configurations. For NemoChonk see [setup and downloads](NEMOCHONK.md#start),
+[DMTP-5 selection](NEMOCHONK.md#automatic-drafter-selection) and
+[optional quantization](NEMOCHONK.md#optional-s8_k-weights).
 
 [Engine profile](#engine-profile) · [Model files](#model-files) ·
 [Configuration](#configuration-and-operation) ·
