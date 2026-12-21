@@ -207,12 +207,20 @@ void check_selector(Arena& arena) {
         else scores[offset+31]=NAN;
         check(cudaMemcpy(d.ids,ids,sizeof(ids),cudaMemcpyHostToDevice));
         check(cudaMemcpy(d.values,scores,sizeof(scores),cudaMemcpyHostToDevice));
+        check(cudaMemset(d.plan,0xa5,batch*sizeof(Proposal)));
         d.select(inputs,batch,out);
         for (int j=0;j<batch;++j) {
             require(out[j].size==(j==1 ? 1 : depth+1),"incorrect fallback session");
             require(out[j].ids[0]==j+1 && out[j].parent[0]==-1 &&
                     out[j].paths[0].size==1 && out[j].paths[0].rows[0]==0,"invalid root");
             if (j==1) continue;
+            for (int k=0;k<W;++k) {
+                const auto& path=out[j].paths[k];
+                require(path.size==(k>depth ? 0 : tree && k ? 2 : k+1),"invalid selector path length");
+                for (int i=path.size;i<W;++i)
+                    require(!path.rows[i],"selector retained an earlier path");
+                require(!out[j].position[k],"selector retained an earlier position");
+            }
             for (int k=1;k<=depth;++k) {
                 require(out[j].parent[k]==(tree ? 0 : k-1),"unexpected parent");
                 require(out[j].ids[k]==(tree ? k-1 : 0),"unexpected proposal token");

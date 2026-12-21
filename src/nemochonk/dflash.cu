@@ -160,19 +160,24 @@ __global__ void select_paths(const float* scores, const unsigned* ids, const BF*
                              const BF* pred, const BF* succ, int root, int count, bool tree,
                              Proposal* out) {
     __shared__ float frontier[W][32], raw[32], sum[W], proj[256];
-    __shared__ int expand;
     int tid = threadIdx.x, cand = tid/32, lane = tid%32;
+    // The host copies a complete proposal and each child inherits an
+    // entire path, including the unused tail. Never copy a previous job.
+    if (tid<W) {
+        out->ids[tid]=tid ? 0 : root;
+        out->parent[tid]=-1;
+        out->paths[tid]={};
+        out->position[tid]=0;
+    }
     if (tid == 0) {
-        out->ids[0]=root;
-        out->parent[0]=-1;
         out->paths[0].size=1;
-        out->paths[0].rows[0]=0;
         out->size=1;
         sum[0]=1;
-        expand=0;
     }
     for (int n=1; n<=count; ++n) {
         __syncthreads();
+        // The last inserted node is the only one not yet expanded.
+        const int expand=n-1;
         int slot=out->paths[expand].size-1, prev=out->ids[expand];
         if (unsigned(prev)>=V) {
             if (!tid) out->size=0;
@@ -219,7 +224,6 @@ __global__ void select_paths(const float* scores, const unsigned* ids, const BF*
                 out->paths[n].size=depth+1;
                 sum[n]=best;
                 frontier[parent][lane]=-1;
-                expand=n;
                 out->size=n+1;
             }
         }
