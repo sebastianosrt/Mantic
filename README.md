@@ -1,24 +1,26 @@
 # Mantic
 
-Mantic's DeepSeek engine runs **DeepSeek V4.1 Flash 1214** and **Flash 1017** on Linux.
-Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. The API supports OpenAI chat completions and Anthropic
-messages, including streaming and optional image inputs.
+Mantic runs **NemoChonk Nano 95B A7B** and **DeepSeek V4.1 Flash** on Linux.
+Up to four conversations share an RTX 3090, a Radeon 8060S and host memory.
+Both engines support streaming, tool calls, OpenAI chat completions and
+Anthropic messages.
 
-The second engine serves [NemoChonk Nano with DFlash2](docs/NEMOCHONK.md)
-for up to four concurrent text conversations. Select `nemochonk` for the
-Preview GGUF or [`nemochonk-derisked`](docs/NEMOCHONK.md#derisked-safetensors)
-for the four Derisked safetensors shards. Both appear in `./mantic.sh`
-and work with `./mantic serve --model NAME` and the same DFlash2 companion.
+| Model | Draft model | Inputs | Session benchmarks |
+| --- | --- | --- | --- |
+| [NemoChonk Nano Preview](#nemochonk-nano-with-dflash2) | DFlash2 | Text | [Preview GGUF](#nemochonk-nano-preview-session-throughput) |
+| [DeepSeek Flash 1214](#flash-1214-iq2_xxs) and [1017](#flash-1017) | DSpark | Text and optional images | [Flash 1214](#flash-1214-iq2_xxs-session-throughput) · [Flash 1017](#flash-1017-single-request-baseline) |
 
-[Download a model](#download-a-model) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
-[Session benchmarks](#benchmarks) · [Validation limits](docs/IMPLEMENTATION.md)
+[Setup](#setup) · [Download a DeepSeek model](#download-a-model) ·
+[Memory allocation](#dynamic-kv-and-pool-allocation) · [Validation limits](docs/IMPLEMENTATION.md)
 
 **DeepSeek numerical qualification failed on the dual-GPU configuration.**
 See the [measured drift](docs/IMPLEMENTATION.md#numerical-checks) before using this build.
 
 ## Quick start
 
-Install Git and Python 3.12 with `venv` and `pip`. For a Git checkout, run
+Install Git and Python 3.12 with `venv` and `pip`. **Use the current Git
+checkout for NemoChonk.** The v0.2.0 archive predates this engine.
+For a Git checkout, run
 `git submodule update --init` from the repository root. The source archive
 attached to the release includes both pinned llama.cpp trees. To use it, run
 
@@ -45,8 +47,8 @@ Press Ctrl+C in the server terminal to stop it.
 ## Setup
 
 **Tested hardware** — Ryzen AI Max+ 395, Radeon 8060S, RTX 3090 (24 GB),
-128 GB RAM and local NVMe. Allow space for the [model](#download-a-model),
-its pack, the build, container images and caches.
+128 GB RAM and local NVMe. Allow space for the model, draft weights,
+build, container images and caches. DeepSeek also needs a model pack.
 
 On Linux x86_64, install rootless Podman with `keep-groups` support, NVIDIA
 Container Toolkit and drivers for both GPUs. Check that `nvidia-smi` sees the RTX 3090 and your user
@@ -61,7 +63,36 @@ With Mantic stopped, build, test and install the engine, then open the model pic
 ./mantic.sh
 ```
 
+### NemoChonk Nano with DFlash2
+
+Place the [Preview GGUF, tokenizer, chat template and DFlash2 files](docs/NEMOCHONK.md#start)
+in sibling directories beside `model_dir`, or specify their paths in
+[`mantic.yaml`](mantic.example.yaml). The 59.8 GB MXFP4_MOE GGUF and
+1.84 GB drafter load directly. The first check verifies file hashes.
+Select **nemochonk** in `./mantic.sh` or run these commands after setup.
+
+```bash
+./mantic check --model nemochonk
+./mantic serve --model nemochonk --detach
+./mantic chat --model nemochonk -p 'Explain how a prefix cache works.'
+```
+
+For the [Derisked safetensors](docs/NEMOCHONK.md#derisked-safetensors),
+use `nemochonk-derisked` in all three commands. The loader reads the four
+shards directly and uses the same DFlash2 files. Stop a detached server
+with `podman stop mantic` before switching models.
+
+The engine supports **four active sessions by default**, each with up to
+262,144 tokens including the reply. Set `nemochonk_sessions` to 1–4 to
+limit concurrency. Send the full history on each turn for prefix reuse.
+While a new prompt is being read, the scheduler interleaves prompt work
+with ongoing generation. It batches DFlash2 proposals and verifies them
+against the target model for each session. See [cache reuse and scheduling](docs/NEMOCHONK.md#concurrent-conversations).
+
 ### Download a model
+
+The download menu below covers DeepSeek. For local NemoChonk files, use
+the [setup above](#nemochonk-nano-with-dflash2).
 
 1. Press **`d`** in `./mantic.sh` and choose a model.
 2. Check the destination folders, remaining download and free space. Press
@@ -171,7 +202,9 @@ commands. Stop the detached server with `podman stop mantic`.
 
 ## Dynamic KV and pool allocation
 
-The following settings are enabled by default in `mantic.yaml`.
+The following DeepSeek settings are enabled by default in `mantic.yaml`.
+NemoChonk uses `max_context` up to its per-session limit and manages
+cache growth automatically.
 
 ```yaml
 max_context: 262144
@@ -196,6 +229,95 @@ and specify `context_pool`. It defaults to `max_context` in that mode.
 See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ## Benchmarks
+
+### NemoChonk Nano Preview session throughput
+
+Measured on 21 December 2026 with the installed Preview MXFP4_MOE GGUF,
+DFlash2 in automatic mode, engine `116db8608d60` and HIP library
+`e98b95e5b718`. The RTX 3090 ran with a **250 W power limit** alongside
+the Radeon 8060S.
+The [Flash 1214 measurements](#flash-1214-iq2_xxs-session-throughput)
+used 350 W. The models also use different tokenizers and can produce
+different answer lengths. These figures cover the original Preview GGUF.
+
+Each cell is the median of three independent engine runs. The
+[benchmark](docs/NEMOCHONK.md#reproduce-the-preview-session-benchmarks)
+replays the Flash 1214 coding tasks with the Tekken tokenizer. Each
+session starts with a fresh prompt and makes ten cached follow-ups with
+tool results. Sampling uses temperature 1, top-k 64, top-p 0.95, min-p 0,
+seed 1017 and up to 192 generated tokens per turn.
+
+- **Time to first token** runs from the first submission until every
+  session receives a token. It excludes model load and HTTP overhead.
+- **Prefill tok/s** divides the total fresh prompt tokens by that interval.
+- **Decode tok/s** counts tokens only while all sessions are generating.
+  It combines the overlapping intervals of three additional synchronized
+  cached rounds, weighted by duration.
+
+**4K** (4,083–4,147 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 4.20 s | 972.4 | 56.01 |
+| 2 | 7.35 s | 1112.5 | 96.33 |
+| 3 | 11.08 s | 1106.9 | 115.08 |
+| 4 | 14.81 s | 1108.4 | 119.23 |
+
+**60K** (59,924–60,053 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 51.77 s | 1159.3 | 68.27 |
+| 2 | 106.83 s | 1123.9 | 88.27 |
+| 3 | 160.32 s | 1122.7 | 109.99 |
+| 4 | 213.48 s | 1124.0 | 117.41 |
+
+**128K** (130,896–131,164 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 119.21 s | 1098.1 | 53.59 |
+| 2 | 240.91 s | 1087.2 | 89.93 |
+| 3 | 367.69 s | 1068.3 | 89.64 |
+| 4 | 490.42 s | 1068.4 | 101.42 |
+
+**240K** (245,372–245,851 fresh tokens per session)
+
+| Sessions | Time to first token | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1 | 240.56 s | 1022.0 | 56.45 |
+| 2 | 486.90 s | 1009.8 | 68.17 |
+| 3 | 741.28 s | 994.7 | 78.19 |
+| 4 | 1028.40 s | 955.6 | 83.39 |
+
+**Completed turns per minute** include prompt reads, queueing, cache
+reuse and generation from the first submission to the last completion.
+The extra synchronized rounds are excluded. Of 1,320 timed turns,
+1,068 reached the 192-token limit and counted as completed generations.
+The test replays tool results without running commands or grading answers.
+
+| Fresh prompt | 1 session | 2 sessions | 3 sessions | 4 sessions |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 16.00 | 20.29 | 21.06 | 22.22 |
+| 60K | 6.87 | 7.51 | 7.81 | 8.02 |
+| 128K | 4.01 | 4.43 | 4.36 | 4.36 |
+| 240K | 2.26 | 2.32 | 2.31 | 2.24 |
+
+At 4K, four sessions completed **39% more turns per minute** than one.
+At 128K and 240K, two sessions completed the most turns. Answer length
+also varied by task. At 128K the first two tasks generated 2,112 and
+618 tokens respectively over their eleven timed turns.
+
+At 240K with four sessions, 87% of the timed interval elapsed before
+every session had a first token. The longest gap between consecutive
+output tokens during timed turns was 110 ms at 4K, 116 ms at 60K,
+136 ms at 128K and 147 ms at 240K. All 1,200 timed follow-ups and
+360 synchronized requests reused cache.
+
+The 240K starting length leaves room for follow-ups in the 262,144-token
+window. The longest prompt reached 256,314 tokens. The 512K and 1M
+DeepSeek workloads exceed this engine's context limit.
+See the [score checks and limits](docs/NEMOCHONK.md#installed-build-checks-on-21-december-2026).
 
 ### Flash 1214 IQ2_XXS session throughput
 

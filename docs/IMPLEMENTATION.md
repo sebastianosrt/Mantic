@@ -2,15 +2,18 @@
 
 The source release targets Linux x86_64, CUDA `sm_86` and HIP
 `gfx1151`. See the [quick start](../README.md#quick-start) for installation.
-Both dynamic allocation settings are enabled. The native code uses the
+Both dynamic allocation settings are enabled. The DeepSeek engine uses the
 scheduler from before the throughput experiments and the 1214 drafter
 changes. There is no throughput preset.
 
 ## NemoChonk Nano
 
-The [DFlash2 engine](NEMOCHONK.md) uses its own GGUF loader, target kernels,
-draft weights, Tekken tokenizer and scheduler for up to four sessions. Its measurements
-and qualification limits are tracked separately from DeepSeek.
+The [DFlash2 engine](NEMOCHONK.md) loads the Preview GGUF or the four
+Derisked safetensors shards. It has its own target kernels, draft weights,
+Tekken tokenizer and scheduler for up to four sessions. The
+[session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
+use the original Preview GGUF. See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
+for the scope of the score comparisons.
 
 ## Unsloth and Maya Flash 1214
 

@@ -107,7 +107,7 @@ To use the staged build without an installation, build the
 `build-dev/src/nemochonk/BUILD.json`. This setting applies to both
 NemoChonk models. DeepSeek and vision keep their installed paths.
 
-### Derisked host checks on 21 December 2026
+### Derisked checks on 21 December 2026
 
 All four published shard digests, the index, params, tokenizer, template
 and DFlash2 files passed their pinned checks. A host comparison linked
@@ -120,9 +120,12 @@ All 68 matched a separate conversion from the Derisked shards byte for
 byte, including all 27 scaled matrices.
 
 The real tokenizer and template passed OpenAI and Anthropic requests
-with a mock engine. GPU startup, regenerated CUDA factors, target scores,
-speculative acceptance and throughput remain unverified for Derisked.
-The earlier GPU measurements below cover the original Preview model.
+with a mock engine. The installed GPU engine loaded the shard directory
+and completed 54 short checks with a 56-token limit and `--check-rows`.
+The generated tokens, prompt logits and target rows matched plain decoding
+within this model. This checks speculation against the same implementation.
+An independent GPU reference comparison and the session throughput results
+below cover only the original Preview model.
 
 ## Concurrent conversations
 
@@ -411,12 +414,73 @@ option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
 
+## Installed build checks on 21 December 2026
+
+The Release build from `6d8fcc7` produced executable `116db8608d60`
+and HIP library `e98b95e5b718` (SHA-256 prefixes). The Preview GGUF
+ran with ordered experts on the RTX 3090 and Radeon 8060S. The native
+host and device tests passed, including greedy reductions and a bad
+draft row in one of four sessions. A live API check reported
+`nemochonk` with 262,144 tokens per session. A solo request and four
+simultaneous chat completion requests returned the expected answers.
+
+The `parity` and `anchor` suites exported 576 and 304 plain target rows.
+All 880 rows, each with 262,144 FP32 scores, matched the previous
+`56d96ba1345c` build byte for byte with the same inputs and cache states.
+The speculative checks also passed. The cancellation test retried a
+cancelled prompt while preserving the other three streams. In the 64 MiB
+cache test the engine replayed a 4,140-token prompt from cache with 16 MiB
+on the host, then reclaimed that memory when the history was replaced.
+These cases do not establish numerical equivalence for arbitrary prompts,
+cache histories or session lengths.
+
+### Reproduce the Preview session benchmarks
+
+The [README tables](../README.md#nemochonk-nano-preview-session-throughput)
+use the Flash 1214 benchmark's frozen v0.1.0 source tree. Set `source_dir`
+to the extracted tree or use this checkout for a new workload. The
+file order and excerpts depend on the exact contents of the source tree.
+Leave the service stopped and configure four sessions with a 262,144-token
+window. Each command launches an independent engine and takes the GPU lock.
+
+```bash
+set -e
+source_dir=/path/to/mantic-0.1.0
+for length in 4096 60000 131072 245760; do
+  for run in 1 2 3; do
+    .venv/bin/python -u -m tools.bench_nemochonk_agent --source "$source_dir" \
+      --length "$length" --out "artifacts/preview-$length-$run"
+  done
+  .venv/bin/python -m tools.assess_ds41_sessions --table \
+    "artifacts/preview-$length-"{1,2,3}/sessions.json
+done
+```
+
+The runner renders the write, edit, heredoc and recall tasks with the
+Preview chat template and Tekken tokenizer. Before each session count it
+overwrites all four histories with distinct short prompts and verifies
+that each is resident. It bypasses cache lookup for every initial prompt
+and checks that no continuation reuses more than its own previous prompt.
+Each worker submits its next request as soon as its answer finishes.
+It appends that answer, the end token and the next of ten fixed tool
+results. The three extra synchronized rounds append 48-token excerpts
+from each original prompt, as in the Flash 1214 test. Tool outputs are
+replayed, and generated commands are never executed. `cases.json` holds
+the input token IDs. `sessions.json` records per-request measurements,
+including `summary.turns_per_min` for each session count. Take the median
+of those rates over the three runs.
+
+An earlier pass bypassed initial lookups but left idle histories intact.
+Some final synchronized requests matched a previous group's prompt in
+full. The tables exclude that pass. A 250,000-token trial also had a
+34-token answer finish before the other session began decoding, leaving
+no common interval for that round. The longest reported workload targets
+245,760 tokens and keeps the same requirement for three common intervals.
+
 ## Staged host checks on 21 December 2026
 
 These CPU timings compare the new code with `1d36faf`. The installed
-service occupied the GPUs. End-to-end turns per minute, prompt throughput,
-decode speed, score parity on newly computed rows and device failure
-handling remain unverified for this build.
+build checks above cover the subsequent GPU runs.
 
 The default CPU sampler took 0.037 ms per row versus 0.626 ms previously
 on 576 saved 262,144-entry rows, using the median of three alternating
