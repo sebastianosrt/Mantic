@@ -70,6 +70,7 @@ def main():
     p.add_argument("--binary-dir", type=Path, default=ROOT / "build")
     p.add_argument("--ncx", type=Path)
     p.add_argument("--pack-dir", type=Path)
+    p.add_argument("--ncx-cpu-experts", type=int, help="override ncx CPU worker count and enable CPU misses during speculation")
     p.add_argument("--spec", choices=["auto", "on", "off"], default="auto")
     p.add_argument("--quantize", action="store_true")
     p.add_argument("--dmtp", action="store_true")
@@ -79,6 +80,8 @@ def main():
     p.add_argument("--tokens", type=int, default=192)
     p.add_argument("--sessions", type=int, default=1)
     args = p.parse_args()
+    if args.ncx_cpu_experts is not None and (not args.ncx or args.ncx_cpu_experts < 1):
+        p.error("--ncx-cpu-experts requires ncx and a positive worker count")
     if args.tokens < 2 or args.repeats < 1 or args.sessions not in range(1, 5):
         p.error("Expected at least two tokens, one pass and one to four sessions")
     cfg = load(model="nemochonk", quantize=args.quantize)
@@ -95,6 +98,9 @@ def main():
         base = "NemoChonk-Nano-95B-A7B-"
         native = [args.ncx.resolve(), "serve", "--model", pack / (base+"Ultra.strata"),
                   "--ctx", 131072, "--prefix-cache", int(args.cached)]
+        if args.ncx_cpu_experts:
+            native.extend(["--cpu-experts", args.ncx_cpu_experts])
+            cfg["env"]["NCX_SPEC_CPU"] = "1"
         if args.spec != "off":
             native.extend(["--dmtp5", pack / (base+"DMTP5.strata")])
         if args.spec != "auto":
@@ -112,7 +118,7 @@ def main():
     identity = [Path(native[0])]
     if not args.ncx:
         identity.append(identity[0].with_name("libmantic_nemo_hip.so"))
-    plan = dict(cached=args.cached, tokens=args.tokens, repeats=args.repeats,
+    plan = dict(cached=args.cached, tokens=args.tokens, repeats=args.repeats, env=cfg["env"],
                 native=list(map(str, native)), hashes=[hashlib.sha256(f.read_bytes()).hexdigest() for f in identity])
     with gpu(), (out/"engine.log").open("w") as log, (out/"results.jsonl").open("w") as results:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
