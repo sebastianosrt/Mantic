@@ -460,7 +460,8 @@ def openai_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) -> 
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
-    kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort")))
+    effort = req.get("reasoning_effort")
+    kwargs.update(effort_kwargs(reasoning.get("effort") if effort in (None, "") else effort))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:

@@ -434,7 +434,7 @@ class Service:
         if effort:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
-                if not req.get("reasoning_effort") and not req.get("reasoning") and \
+                if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
             elif not req.get("thinking") and not req.get("output_config"):
@@ -766,10 +766,15 @@ class Service:
         _, _, _, size, thinking, _ = result
         room = self.engine.max_context - CTX_SLACK - size
         # A fitted request may have less room than its original limit suggested.
-        if thinking and self.think_budget != 0 and 0 < room <= self.short_limit and (
+        if thinking and self.think_budget != 0 and room <= self.short_limit and (
                 max_new is None or max_new <= 0 or self.fit_max_tokens):
-            max_new = room
-            result = self._render_prompt(messages, tools, kwargs, max_new)
+            if room > 0:
+                max_new = room
+                result = self._render_prompt(messages, tools, kwargs, max_new)
+            elif self.nemo:
+                # The settings header alone can consume the last available
+                # positions. Try the compact prompt before rejecting the turn.
+                return self._render_prompt(messages, tools, {**kwargs, "enable_thinking": False}, max_new)
         # At a full window the stable header and empty THINK pair can
         # consume the last answer tokens. Retain the compact rendering there.
         if (self.nemo and kwargs.get("_force_tool") is None and self.think_budget != 0 and
@@ -829,6 +834,8 @@ class Service:
         rows = [block_rows(*picture_size(data)) for data in pictures]
         size = sum(map(len, parts)) + sum(rows)
         thinking = kwargs.get("enable_thinking", True) is not False and not kwargs.get("skip_thinking")
+        if self.nemo and kwargs.get("reasoning_effort", "high") in ("none", None):
+            thinking = False
         return parts, pictures, rows, size, thinking, prefill
 
     def prepare(self, messages, tools, kwargs, max_new=None):

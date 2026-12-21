@@ -484,6 +484,33 @@ class LocalTokenizer(unittest.TestCase):
             self.assertEqual(ids, encoded(anth, pairs[::-1]))
             self.assertNotEqual(ids, encoded(anth, [("Paris", "rain"), ("Rome", "sun")]))
 
+    def test_explicit_thinking_off_overrides_saved_effort(self):
+        svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl)
+        svc.set_shared({"reasoning_effort": "max"})
+        messages = [dict(role="user", content="Hello")]
+        off = svc.prepare(messages, None, dict(enable_thinking=False), 64)
+        for value in (False, "none"):
+            req = svc.with_shared(dict(messages=messages, reasoning_effort=value), "openai")
+            self.assertEqual(svc.prepare(*openai_to_messages(req, nemo=True), 64), off)
+        self.assertEqual(svc.prepare(messages, None, dict(reasoning_effort="none"), 64), off)
+        self.assertTrue(svc.prepare(*openai_to_messages(svc.with_shared(dict(messages=messages), "openai"),
+                                                       nemo=True), 64)[1])
+
+    def test_context_fit_when_only_compact_header_fits(self):
+        svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl, fit_max_tokens=True)
+        messages = [dict(role="user", content="Hello")]
+        compact = svc.prepare(messages, None, dict(enable_thinking=False), 64)[0]
+        normal = svc.prepare(messages, None, {}, 64)[0]
+        self.assertGreater(len(normal), len(compact))
+        for room in (1, len(normal) - len(compact)):
+            svc.engine.max_context = len(compact) + CTX_SLACK + room
+            for limit in (None, 0, 64):
+                self.assertEqual(svc.prepare(messages, None, {}, limit), (compact, False, room))
+            self.assertEqual(svc.count_tokens({"messages": messages})["tokens"], len(compact))
+        svc.engine.max_context = len(compact) + CTX_SLACK
+        with self.assertRaisesRegex(ValueError, "no room"):
+            svc.prepare(messages, None, {}, 64)
+
     def test_incomplete_or_invalid_call(self):
         for anth in (True, False):
             for cutoff in (True, False):
