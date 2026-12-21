@@ -19,6 +19,8 @@ from mantic_config import ROOT, load, validate_assets
 from serve.frontend import ShieldedPrompt
 from serve.nemochonk import NemoTemplate, Tekken
 from tools import launch
+from tools.assess_nemochonk import DEFAULT_LENGTHS, run_manifest
+from tools.nemochonk import PINS
 from tools.bench_ds41_sessions import together
 from tools.bench_nemochonk import PROMPTS, VOCAB, score
 from tools.setup_model import gpu
@@ -46,6 +48,8 @@ def agent_tail(tok, tpl, messages):
 
 
 class Bench:
+    sampling = "mixed"
+
     def __init__(self, process, body, directory):
         self.process, self.body, self.directory = process, body, directory
         self.serial = 0
@@ -71,8 +75,11 @@ class Bench:
             raise ValueError("Chat suffix exceeds the requested prompt length")
         ids = [1, 3] + (body * (pad // len(body) + 1))[:pad] + list(suffix)
         self.serial += 1
-        sampler = f"temperature=0.8 top_p=0.96 top_k=40 seed={42+agent}" if sampled else "temperature=0"
+        if self.sampling != "mixed":
+            sampled = self.sampling == "sampled"
+        sampler = f"temperature=0.8 top_p=0.96 top_k=40 min_p=0.005 seed={42+agent}" if sampled else "temperature=0"
         return dict(rid=str(self.serial), agent=agent, length=length, sampled=sampled, times=[], tokens=[],
+                    limit=tokens, sampler=sampler, options=options,
                     ids_sha256=hashlib.sha256(np.asarray(ids, dtype="<i4")).hexdigest(),
                     line=f"GEN {tokens} rid={self.serial} {sampler} {options} {','.join(map(str, ids))}\n")
 
@@ -474,6 +481,8 @@ def main():
     build.add_argument("--staged", action="store_true")
     build.add_argument("--binary-dir", type=Path, help="frozen engine and HIP helper under the checkout")
     parser.add_argument("--arrivals", action="store_true", help="submit a new prompt while other sessions decode")
+    parser.add_argument("--sampling", choices=("mixed", "greedy", "sampled"), default="mixed",
+                        help="sampler mix for throughput, sustained or capacity")
     parser.add_argument("--document", type=Path, help="use a plain UTF-8 prompt body for throughput, sustained or parity")
     parser.add_argument("--compare-placement", action="store_true", help="run plain controls entirely on Radeon for MoE")
     parser.add_argument("--cache-mib", type=int, help="cap the dynamic RTX budget to test host spill")
@@ -483,6 +492,12 @@ def main():
     args = parser.parse_args()
     if args.tokens is None:
         args.tokens = 768 if args.suite == "sustained" else 128
+    if args.suite in DEFAULT_LENGTHS:
+        args.lengths = args.lengths or DEFAULT_LENGTHS[args.suite]
+        if len(set(args.lengths)) != len(args.lengths):
+            parser.error("Use --repeats for repeated lengths")
+    elif args.sampling != "mixed":
+        parser.error("--sampling requires throughput, sustained or capacity")
     if args.document and args.suite not in ("throughput", "parity", "sustained"):
         parser.error("--document requires --suite throughput, sustained or parity")
     if args.export_controls and args.suite not in ("parity", "anchor"):
@@ -540,6 +555,7 @@ def main():
         cmd.insert(2, "-i")
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True) as proc:
             bench = Bench(proc, body, directory)
+            bench.sampling = args.sampling
             try:
                 while not bench.receive()[1].startswith("READY "):
                     pass
@@ -556,12 +572,12 @@ def main():
                 elif args.suite == "agents":
                     bench.agents(tok, tpl, args.lengths or [65536, 131072, 261120], args.repeats, args.tokens)
                 elif args.suite == "sustained":
-                    bench.sustained(tok, tpl, args.lengths or [4096], args.repeats, args.tokens)
+                    bench.sustained(tok, tpl, args.lengths, args.repeats, args.tokens)
                 elif args.suite == "throughput":
-                    bench.throughput(tok, tpl, args.lengths or [4096, 16384, 32768],
+                    bench.throughput(tok, tpl, args.lengths,
                                      args.repeats, args.tokens, args.arrivals, sessions)
                 elif args.suite == "capacity":
-                    bench.capacity(tok, tpl, args.lengths or [65536, 131072, 261120], args.repeats, args.tokens)
+                    bench.capacity(tok, tpl, args.lengths, args.repeats, args.tokens)
                 elif args.suite == "cached":
                     bench.cached(args.lengths or [65536, 131072, 261120], args.widths, args.repeats, args.tokens,
                                  args.arrivals)
@@ -577,6 +593,14 @@ def main():
                         pass
             if proc.wait(timeout=60):
                 raise RuntimeError(f"Engine failed. See {directory}/engine.log")
+    if args.suite in DEFAULT_LENGTHS:
+        plan = dict(suite=args.suite, lengths=args.lengths, tokens=args.tokens, repeats=args.repeats,
+                    sessions=sessions, arrivals=args.arrivals, sampling=args.sampling, native=native,
+                    cache_mib=args.cache_mib, assets=PINS, env=cfg["env"],
+                    body_sha256=hashlib.sha256(np.asarray(body, dtype="<i4")).hexdigest())
+        # Last write only after successful native exit and the entire matrix.
+        manifest = run_manifest(directory, plan)
+        (directory / "run.json").write_text(json.dumps(manifest, indent=2))
 
 
 if __name__ == "__main__":

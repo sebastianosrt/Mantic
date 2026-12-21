@@ -50,13 +50,21 @@ format. It rejects missing, duplicate or unmatched associations. A named tool
 choice restricts the response to that tool. Disabling tools suppresses calls.
 The collected response includes only complete JSON objects. Streaming clients
 should wait for a successful tool finish before acting on argument deltas.
-A token limit can cut off a streamed argument.
+A token limit can cut off a streamed argument. A malformed call, including
+a nested nonfinite number, prevents a successful tool finish for the batch.
+Collected replies retain earlier complete objects. Stop strings match visible
+answer text. A control token starts its own channel after any unmatched stop
+prefix has been delivered.
 
 NemoChonk accepts `top_k` from 0 through 262,144 and unsigned 64-bit seeds,
 including 0, in configuration, shared settings and requests. Zero top-k
 keeps the whole vocabulary eligible. With the default reasoning budget,
 limits of five tokens or fewer suppress optional thinking to leave room for
-an answer.
+an answer. The API keeps the reasoning header stable and appends an empty
+thinking pair, falling back to the compact prompt when space is tight.
+This changes the input IDs for some short replies. Temperature must be
+nonnegative, top-p in (0, 1] and min-p in [0, 1]. Explicit nonnumeric,
+nonfinite and out-of-range values are rejected before streaming.
 
 ## Concurrent conversations
 
@@ -70,6 +78,15 @@ Send the full message history on each turn. The engine finds a matching idle
 session by token prefix. Each holds its own recurrent state, attention keys
 and values, draft history and last prompt snapshot. Simultaneous branches
 require separate histories. A fifth unrelated conversation can replace an idle one.
+The worker considers the cache hits of all commands admitted together
+before assigning slots in FIFO order. It prefers to evict a duplicate
+checkpoint over the last copy of another conversation. It never waits
+for more commands to form a batch.
+
+Tekken reuses exact plain spans between template controls. A process
+retains at most 64 such spans and 32 MiB of text and token tuples per
+tokenizer. The cache is in memory and shared across sessions. Changing
+one span recomputes that entire span to preserve boundary merges.
 
 An exact repeat restores the full prompt and logits. For an extension, the
 engine restores the last complete prefill block and processes the remainder
@@ -83,7 +100,8 @@ while keeping the history's reasoning setting stable.
 
 The native scheduler interleaves prompt work at transformer block boundaries.
 It rotates through prompts, with a separate residual and saved readouts for
-each unfinished chunk. During decode, DFlash2 batches its projections across
+each unfinished chunk. A standalone prompt can seed layer timing estimates
+for later arrivals in the same row range. During decode, DFlash2 batches its projections across
 sessions. The target verifies their candidates together. Attention, convolution,
 recurrence, branch rollback, sampling and cancellation are isolated by request.
 The verifier reserves a root and at least one proposal per decoder, then
@@ -156,10 +174,14 @@ target verification shared with at least one other decoder.
   and value arrays, to mapped host memory. Attention index keys stay on
   the RTX. Spill buffers grow with the mapped extent. When shorter histories
   free enough space, the engine brings arrays and snapshots back to the RTX,
-  releases their pinned buffers and refills the expert cache.
+  releases their pinned buffers and refills the expert cache. Idle sessions
+  release cancelled reads with no checkpoint and discard long decode tails.
+  A single extra page may stay mapped for a repeated answer until spill.
 * The target supplies the first token. DFlash2 consumes readouts from
-  blocks 0, 10, 19, 29 and 39. Intermediate prompt chunks retain all five
-  readouts and skip the vocabulary projection. Its four sliding layers keep 4,096 positions
+  blocks 0, 10, 19, 29 and 39. Intermediate chunks skip the vocabulary
+  projection. Each draft layer skips a chunk when the remaining prompt
+  will overwrite its entire padded ring. If all layers skip it, the target
+  omits the draft readouts too. Its four sliding layers keep 4,096 positions
   each. The global draft layer keeps a bounded 16,384-position history.
   DFlash2 refreshes its history by projecting up to eight accepted rows
   together, then writing each session's keys and values to its own ring.
@@ -171,11 +193,17 @@ target verification shared with at least one other decoder.
   only its ancestors. After rejection, the engine restores recurrence and
   convolution state, compacts accepted KV rows and absorbs only committed
   features. The controller estimates milliseconds per committed token
-  from observed acceptance and round times. It always drafts during decode.
+  from observed acceptance and round times. An invalid draft row disables
+  speculation for just that session and step. Verification uses its pending
+  target token. A failed cuBLAS operation ends the worker with its status
+  and matrix dimensions before the affected scores can be used.
   Long-context verification computes the sparse attention cutoff using
   parallel radix histograms and retains key order across partitions,
   even at tied scores.
-* For greedy requests the target argmax determines each token. For sampling
+* Greedy verification reduces all rows with two CUDA launches. Sampling
+  filters candidates on the CPU with AVX2 when available. It uses a partial
+  sort for small top-k lists and a stable radix sort for large sets.
+  Ties follow token ID order. For sampling
   the target draws once from its full filtered distribution, then follows
   a matching child if present. An unmatched draw starts the next round.
   No random draws are spent on unvisited rows. Plain decoding is a benchmark
@@ -256,6 +284,13 @@ directory under the checkout. Both benchmark tools accept `--binary-dir`.
 The session tool also accepts `--staged` for `build-dev/src/nemochonk`.
 Neither option installs the engine. Each session run records both binary
 hashes, input token hashes, actual reuse, output IDs and timing data.
+The paired suites also record the request limit, sampler and scheduler
+options. Use `--sampling sampled` or `--sampling greedy` to replace the
+default mix. Successful runs write `run.json` after the engine exits.
+The assessor checks the complete planned matrix, build identities, asset
+pins, workload settings and result checksum. Use `--legacy` only for
+historical pairs that predate completion manifests. Those results lack
+the same assurance of completeness.
 
 By default, `throughput` tests one through the configured number of slots.
 Use `--sessions 1` for the one-slot configuration. At each concurrency
@@ -303,6 +338,10 @@ all arrivals, `tools.assess_nemochonk` also reports completed prompt
 tokens and aggregate and per-client output rates from submission through
 the earlier of the new first token and the first original stream's last
 token. Only completed prompt blocks count toward input progress.
+The assessor reports the longest gap and worst client p95 among gaps
+intersecting that interval. It also times the first progress report at
+or beyond 1,024 tokens and indicates whether all clients were still
+generating then.
 
 For cross-build score checks, run the same `parity` or `anchor` suite
 with `--export-controls` on both builds and compare the two `controls.bin`
@@ -311,6 +350,52 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Staged host checks on 21 December 2026
+
+These CPU timings compare the new code with `1d36faf`. The installed
+service occupied the GPUs. End-to-end turns per minute, prompt throughput,
+decode speed, score parity on newly computed rows and device failure
+handling remain unverified for this build.
+
+The default CPU sampler took 0.037 ms per row versus 0.626 ms previously
+on 576 saved 262,144-entry rows, using the median of three alternating
+runs. A separate replay linked the staged sampler object. Candidate IDs,
+probability and total bytes, and three seeded draws per row matched on
+1,072 saved target rows for both default and top-k 40 sampling. Another
+108 rows drawn from those sets matched with min-p zero, with and without
+top-k 40.
+
+The table gives median wall time in milliseconds to prepare all requests
+in a group using the real Tekken vocabulary, template and a mock engine.
+Each document contained about 32K tokens followed by a short assistant
+answer and user follow-up. Six alternating trials followed one warmup.
+Changing the document suffix forced a segment miss. All IDs matched for
+these 128-token output limits.
+
+| Concurrent requests | Repeated document, before → after | Changed document, before → after |
+| ---: | ---: | ---: |
+| 1 | 20.31 → 4.64 | 20.71 → 13.67 |
+| 2 | 60.22 → 9.27 | 60.57 → 27.60 |
+| 3 | 157.47 → 14.10 | 155.53 → 44.76 |
+| 4 | 266.45 → 20.36 | 265.03 → 59.51 |
+
+For the explicit GPU regression test, build `nemochonk_device_test` in
+the same pinned CMake environment as `mantic-nemochonk`. It checks greedy
+reductions and a poisoned draft row in one of four sessions in both linear
+and tree mode. With serving stopped, use the normal GPU lock and container.
+
+```bash
+.venv/bin/python - <<'PYTHON'
+import subprocess
+from mantic_config import ROOT, load
+from tools import launch
+from tools.setup_model import gpu
+with gpu():
+    test = ROOT / "build-dev/src/nemochonk/nemochonk_device_test"
+    subprocess.run(launch.tool_command(load(model="nemochonk"), "mantic-nemo-test", [test]), check=True)
+PYTHON
+```
 
 ## Second throughput pass on 20 December 2026
 

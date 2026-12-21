@@ -51,6 +51,10 @@ class TestSessionRates(unittest.TestCase):
         item = dict(case="arrival", count=2, streams=[first, second, incoming],
                     overlap=None, turns_min=10, prompt_slices=2)
         values = metrics(item)
+        self.assertAlmostEqual(values["arrival_1024_ms"], 2100)
+        self.assertEqual(values["arrival_1024_during_overlap"], 0)
+        self.assertEqual(values["overlap_p95_gap_ms"], 2000)
+        self.assertEqual(values["overlap_max_gap_ms"], 2000)
         self.assertEqual(values["overlap_prompt_tokens"], 512)
         self.assertEqual(values["overlap_prompt_tok_s"], 256)
         self.assertEqual(values["overlap_output_tok_s"], 1.5)
@@ -143,6 +147,46 @@ class TestSessionRates(unittest.TestCase):
             Fixture(None, []).capacity(None, None, [261120], 3, 96)
         self.assertEqual(windows, [[262144] * 4] * 3)
 
+    def test_matrix(self):
+        from tools.assess_nemochonk import case_matrix
+        plan = dict(suite="throughput", lengths=[4096, 32768], sessions=4, repeats=3, arrivals=True)
+        self.assertEqual(len(list(case_matrix(plan))), 63)
+        plan.update(suite="sustained", repeats=1, lengths=[4096])
+        self.assertEqual(len(list(case_matrix(plan))), 6)
+        plan.update(suite="capacity", lengths=[65536, 131072, 261120])
+        self.assertEqual(len(list(case_matrix(plan))), 29)
+
+    def test_manifest(self):
+        from tools.assess_nemochonk import case_matrix, compare, run_manifest
+        plan = dict(suite="throughput", lengths=[512], tokens=16, sessions=1, repeats=1, arrivals=False)
+        with tempfile.TemporaryDirectory() as folder:
+            pair = [Path(folder) / name for name in ("base", "stage")]
+            for index, directory in enumerate(pair):
+                directory.mkdir()
+                (directory / "build.json").write_text(json.dumps({"test": index}))
+                stream = dict(agent=0, length=512, sampled=False, ids_sha256="fixture", reused=0,
+                              tokens=[42], finish="length", ttft_ms=10, p95_ms=0, max_ms=0,
+                              sampler="temperature=0", limit=16, options="")
+                rows = [dict(case=case, size=size, count=n, rep=rep, streams=[stream], turns_min=6,
+                             fresh_tok_s=100, overlap=dict(tok_s=42, each_tok_s=[42]))
+                        for size, n, case, rep in case_matrix(plan)]
+                results = directory / "results.jsonl"
+                results.write_text("\n".join(map(json.dumps, rows)))
+                (directory / "run.json").write_text(json.dumps(run_manifest(directory, plan)))
+            self.assertTrue(list(compare([pair])))
+            manifest = pair[1] / "run.json"
+            manifest.write_text(json.dumps(run_manifest(pair[1], {**plan, "tokens": 32})))
+            with self.assertRaisesRegex(ValueError, "settings mismatch"):
+                list(compare([pair]))
+            manifest.write_text(json.dumps(run_manifest(pair[1], plan)))
+            results.write_text(results.read_text() + "\n")
+            with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+                list(compare([pair]))
+            for directory in pair:
+                (directory / "results.jsonl").write_text(json.dumps(rows[1]))
+            with self.assertRaisesRegex(ValueError, "case matrix"):
+                list(compare([pair]))
+
     def test_compare_paired_runs(self):
         from tools.assess_nemochonk import compare
         with tempfile.TemporaryDirectory() as folder:
@@ -155,11 +199,14 @@ class TestSessionRates(unittest.TestCase):
                 data = dict(case="fresh", size=512, count=1, streams=[stream], turns_min=6,
                             fresh_tok_s=100 + index * 25, overlap=None)
                 (directory / "results.jsonl").write_text(json.dumps(data))
-            results = {r["metric"]: r for r in compare([pair])}
+            with self.assertRaisesRegex(ValueError, "Missing completed run"):
+                list(compare([pair]))
+            results = {r["metric"]: r for r in compare([pair], legacy=True)}
             self.assertEqual(results["prefill_tok_s"]["paired_pct"], 25)
-            for key, value in (("tokens", [41]), ("reused", 32), ("ids_sha256", "different")):
+            for key, value in (("tokens", [41]), ("reused", 32), ("ids_sha256", "different"),
+                               ("sampler", "temperature=1"), ("limit", 20), ("options", "slice=60")):
                 with self.subTest(key=key):
                     data["streams"] = [{**stream, key: value}]
                     (pair[1] / "results.jsonl").write_text(json.dumps(data))
                     with self.assertRaisesRegex(ValueError, "mismatch"):
-                        list(compare([pair]))
+                        list(compare([pair], legacy=True))
