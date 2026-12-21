@@ -17,7 +17,11 @@ scheduler for up to four sessions.
 
 The [release checks](NEMOCHONK.md#v030-validation) cover both models
 with DMTP-5. The [session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
-use the original Preview GGUF. The [prompt and decode measurements](NEMOCHONK.md#preview-prompt-and-decode-measurements)
+use the original Preview GGUF. The [post-release expert scheduling and
+MXFP4 checks](NEMOCHONK.md#preview-expert-scheduling-and-mxfp4-measurements)
+cover Preview with DMTP-5, including cache resizing and full score
+comparisons against v0.3.0 in both precisions.
+The [prompt and decode measurements](NEMOCHONK.md#preview-prompt-and-decode-measurements)
 cover 4K–32K traffic with DMTP-5, the DFlash2 comparison at 4K and
 default sampling during sustained arrivals.
 [Earlier drafter and transfer measurements](NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements)

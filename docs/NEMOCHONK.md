@@ -285,9 +285,10 @@ when to yield. An individual layer can run longer.
 `live.capacity`. The dashboard shows the peak verification batch on the last
 request. Completed requests report `joint_rounds`, `peak_batch`, total mapped
 GPU attention bytes (`kv_bytes`), additional host spill (`host_bytes`) and
-allocated expert ranks per layer (`hot_ranks`). After a cache resize,
-individual layers can still be filling those ranks. A joint round counts one
-target verification shared with at least one other decoder.
+the average number of allocated expert slots per routed layer
+(`hot_ranks`). After a cache resize, individual layers can still be
+filling those slots. A joint round counts one target verification
+shared with at least one other decoder.
 
 ## Execution
 
@@ -317,9 +318,14 @@ target verification shared with at least one other decoder.
   and converts two pairs of half values to FP32. Ordered execution transfers the original
   BF16 latent rows to the Radeon. Both devices store the transposed
   latents and already rounded expert activations as 16-bit words. They
-  expand them to FP32 in registers. Only the computed FP32 routes come
-  back. The final merge
-  uses the original weight indices and reduction order. Keep the matching
+  expand them to FP32 in registers. During prefill the RTX reuses those
+  activations across two output rows for groups of two and four output
+  rows for larger groups. The Radeon uses four rows on the up projection
+  for groups of at least three. On the down projection it pairs rows
+  only for full groups of eight. Each row keeps its own eight partial
+  sums. Verification and single routes still use one row at a time.
+  Only the computed FP32 routes come back. The final merge uses the
+  original weight indices and reduction order. Keep the matching
   engine and Radeon helper together. The interface is `nemo_helper_v5`.
   During verification the Radeon reads small dispatches directly from
   mapped host buffers. It can write ordered routes into CUDA-pinned memory
@@ -330,9 +336,22 @@ target verification shared with at least one other decoder.
   the estimated work of the Radeon, it can send whole eight-route groups
   to the Radeon. This ratio was tuned on the 3090 and 8060S. The group
   membership and the order of the final sum stay fixed.
+  During ordered DMTP-5 verification of two or more rows, the scheduler
+  counts groups that already need the Radeon. If they account for less
+  than 30% of all groups, it can send additional single-route groups
+  up to that share. A resident weight still counts as a cache hit when
+  the Radeon computes its output.
 * The initial expert order uses fixed per-layer counts from a separate
   source-code calibration. It contains no client history. The host still
-  groups resident verification routes before dispatching them to CUDA.
+  groups resident verification routes before dispatch. Ordered DMTP-5
+  keeps the same total cache budget, in allocations of 28 experts.
+  The first six routed layers spent the most time waiting for the Radeon
+  in Preview traces. In every fourth allocation among the first 256,
+  each of these layers receives two extra slots from twelve later layers.
+  For example, 176 allocations give the first six layers 264 slots each,
+  twelve layers 132 each and the other ten 176 each. Above 256 allocations
+  that difference decreases until every layer holds all 512 experts.
+  Cache shrink removes the most recent allocations first.
 * Each routed layer can replace up to five RTX experts per prompt chunk
   of at least 256 rows. A candidate's lower route count over two such
   chunks must reach twice the resident's higher count, with a minimum
@@ -348,8 +367,12 @@ target verification shared with at least one other decoder.
   transfer budgets. Vacant slots need no eviction.
 * Verification tracks recent demand separately by layer, discounting
   older observations by 1/32 per round. Each expert earns at most two
-  votes per round. Seven of the 28 routed layers can each stage one
-  replacement on a rotating basis when at least eight expert ranks fit.
+  votes per round. A layer with at least eight slots can stage one
+  replacement when its turn comes. One DMTP-5 decoder rotates through
+  ten sets of layers, allowing two or three uploads per round. Multiple
+  decoders rotate separately through four sets of seven. The longer
+  solo rotation reduces PCIe contention during short drafts. DFlash2
+  retains the four-set rotation.
   A candidate needs at least two votes and twice the resident score.
   Uploads overlap the next draft. The engine rechecks both experts'
   locations after intervening prompt work or cache resizing. CUDA waits
@@ -588,6 +611,144 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Preview expert scheduling and MXFP4 measurements
+
+The build from `6c9b9ab` (engine `adc9cae6c08b`, HIP `65a04e2d800e`)
+ran against the installed v0.3.0 pair (`1de67056fe5e`, HIP `b773d6eb7e6e`) on the
+RTX 3090 at 250 W and Radeon 8060S. Both used the same Preview GGUF,
+DMTP-5, four configured slots and the 262,144-token context setting.
+All comparisons use the same target precision on both builds. BF16 is
+still the default. S8_K requires `--quantize`.
+
+### Fresh prompts and rendered follow-ups
+
+Each build ran `tools.bench_nemochonk_sessions --suite throughput --dmtp
+--lengths 4096 16384 32768 --repeats 3 --tokens 96 --arrivals` once per
+precision. The 94 groups include warm-up, one fresh prompt per session
+at each size and concurrency level, three cached repeats and three
+rendered chat extensions. The first client uses greedy decoding and
+alternate clients use seeded top-k 40 sampling. The prompt body repeats
+source text. A separate coding replay below uses different files and
+tool results.
+
+The paired assessor matched input hashes, sampler settings, cache reuse,
+finish reasons and generated tokens. Each percentage compares the medians
+within a build at one size and session count. The table gives the median
+and range across 12 combinations, or nine for arrivals. The arrival
+test submits another prompt during one to three active answers. The
+overlap ends when that prompt gets a token or an original answer ends,
+whichever comes first. Lower gaps and first-token times are better.
+
+| Measurement | BF16 | S8_K |
+| --- | ---: | ---: |
+| Fresh prompt tok/s | +22.7% (+16.6% to +23.2%) | +21.6% (+20.2% to +22.3%) |
+| Cached decode tok/s | +3.6% (−0.2% to +4.3%) | +3.9% (+0.8% to +6.0%) |
+| Rendered follow-up turns/min | +3.2% (+1.1% to +6.1%) | +5.7% (+3.5% to +7.1%) |
+| Turns/min including the arriving prompt | +19.7% (+13.8% to +20.7%) | +19.3% (+13.7% to +20.2%) |
+| Existing streams during overlap, tok/s | +1.7% (−1.3% to +4.6%) | −0.3% (−1.9% to +3.2%) |
+| Worst client p95 gap during overlap | −2.7% (−6.9% to +2.6%) | +0.8% (−6.2% to +5.4%) |
+| New prompt time to first token | −16.7% (−17.3% to −12.4%) | −16.4% (−16.9% to −12.3%) |
+
+These are the new aggregate rates at each session count. Cached decode
+counts only the time all answers overlap. Follow-up turns/min includes
+time spent processing the extension.
+
+| Target | Prompt | Prefill tok/s, 1 / 2 / 3 / 4 | Cached decode tok/s, 1 / 2 / 3 / 4 | Follow-up turns/min, 1 / 2 / 3 / 4 |
+| --- | ---: | ---: | ---: | ---: |
+| BF16 | 4,096 | 1687 / 1818 / 1781 / 1783 | 97.4 / 148.3 / 183.8 / 222.1 | 59.4 / 80.5 / 92.1 / 107.1 |
+| BF16 | 16,384 | 1760 / 1769 / 1767 / 1768 | 94.0 / 152.1 / 195.5 / 216.2 | 55.5 / 85.6 / 87.3 / 102.3 |
+| BF16 | 32,768 | 1735 / 1743 / 1743 / 1742 | 83.6 / 155.0 / 188.6 / 212.2 | 49.9 / 81.9 / 90.9 / 104.5 |
+| S8_K | 4,096 | 1719 / 1729 / 1727 / 1721 | 108.2 / 163.0 / 204.0 / 238.4 | 64.8 / 90.2 / 100.9 / 115.8 |
+| S8_K | 16,384 | 1698 / 1677 / 1677 / 1678 | 110.0 / 171.2 / 202.7 / 247.7 | 66.8 / 90.3 / 102.2 / 117.4 |
+| S8_K | 32,768 | 1665 / 1654 / 1654 / 1655 | 97.8 / 172.3 / 207.4 / 235.3 | 62.3 / 102.2 / 108.2 / 116.3 |
+
+A second 4K run reversed the build order. Fresh prompt throughput
+and follow-up turns/min improved at every session count in both runs.
+The one lower cached decode median was BF16 with one active session
+at 4K, down 0.18% and 0.31%. The middle of three repeats slowed down
+slightly in each run. The first and third repeats were faster, giving
+0.42% and 0.32% higher aggregate throughput across the three repeats.
+An extended 4K run kept four slots configured and one active. Over
+12 identical cached turns, BF16 median decode rose from 99.9 to
+102.6 tok/s (+2.7%). Only the second turn was slower.
+
+### Sampled coding turns after v0.3.0
+
+Each client started with a different coding task of about 4K tokens,
+then submitted ten cached follow-ups with tool results. The replay
+used temperature 1, top-k 64, top-p 0.95, min-p 0, seed 1017 and up
+to 192 tokens per answer. Three additional synchronized decode rounds
+measured aggregate output while all clients were generating.
+
+The table compares v0.3.0 with the optimized engine. It shows the
+median of two runs per build, reversing the build order for the second
+pair. Within each pair, the inputs, generated lengths, cache counts
+and finish reasons matched. This replay records lengths for the answers.
+The separate traffic and score tests check token identity. All 16 paired
+comparisons improved both completed turns/min and synchronized decode.
+
+| Target | Sessions | Turns/min | Change | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 24.05 → 26.29 | +9.3% | 1276 → 1534 | 107.1 → 109.7 |
+| BF16 | 2 | 29.50 → 32.47 | +10.1% | 1138 → 1362 | 167.6 → 169.8 |
+| BF16 | 3 | 29.69 → 32.98 | +11.1% | 1177 → 1378 | 206.8 → 212.3 |
+| BF16 | 4 | 30.62 → 34.45 | +12.5% | 1213 → 1419 | 221.6 → 228.4 |
+| S8_K | 1 | 23.73 → 26.13 | +10.1% | 1304 → 1598 | 126.4 → 130.8 |
+| S8_K | 2 | 29.56 → 33.10 | +12.0% | 1251 → 1539 | 180.8 → 188.3 |
+| S8_K | 3 | 30.61 → 34.81 | +13.7% | 1266 → 1531 | 228.1 → 237.4 |
+| S8_K | 4 | 32.92 → 37.43 | +13.7% | 1273 → 1557 | 248.5 → 258.8 |
+
+### A new prompt during sustained sampling
+
+The sustained suite sent a fresh 4K prompt during one to three answers
+of up to 768 tokens each, using default sampling. Each build ran twice
+with two arrivals per session count in each run, reversing build order.
+The table reports the median of the two run medians. TTFT is the new
+request's time to first token. The other columns describe the original
+streams. The gap column uses the worst client p95 during prefill.
+Full decode measures the entire interval when all original streams
+were generating, including time after prefill.
+
+| Target | Active answers | New TTFT, s | During prefill, tok/s | Full decode, tok/s | Worst p95 gap, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 4.90 → 3.94 | 41.4 → 40.4 | 75.8 → 81.5 | 67.7 → 66.1 |
+| BF16 | 2 | 5.14 → 4.09 | 69.2 → 67.2 | 116.5 → 125.4 | 71.2 → 70.0 |
+| BF16 | 3 | 5.31 → 4.24 | 92.3 → 93.9 | 151.4 → 162.8 | 72.5 → 70.9 |
+| S8_K | 1 | 4.59 → 3.68 | 47.2 → 41.9 | 91.0 → 98.9 | 62.2 → 62.0 |
+| S8_K | 2 | 4.93 → 3.94 | 77.2 → 78.4 | 131.9 → 143.7 | 66.4 → 66.7 |
+| S8_K | 3 | 5.13 → 4.12 | 100.9 → 102.4 | 167.6 → 179.1 | 66.5 → 68.2 |
+
+The new request received its first token about 20% sooner. During
+prefill alone, output throughput fell most with one S8_K stream,
+from 47.2 to 41.9 tok/s. The two rates cover different portions of
+the same generated answer. At the instant the optimized build emitted
+the new request's first token, the original stream was level with
+v0.3.0 in three trials and four tokens behind in one. By the time
+v0.3.0 delivered that first token, the optimized build had produced
+83–98 more tokens on the original stream. Across all six configurations,
+full decode throughput rose 6.8–8.9%.
+
+### Expert placement and score checks
+
+The CUDA and HIP kernels matched the previous implementation byte for
+byte on synthetic groups of every width from one through eight and on
+mixed widths. Both the BF16 intermediate activations and FP32 outputs
+were compared for prompt and verification arithmetic.
+
+For Preview, each exported row contained all 262,144 FP32 scores. The
+baseline and candidate matched byte for byte on 576 BF16 rows and 541
+S8_K rows at 96, 2,044 and 4,092 tokens. This passed with placement
+comparison enabled and again with normal expert replacement enabled.
+A 940 MiB cache budget forced the average expert allocation from nine
+slots per layer down to six and back to eight. Repeating the 96-token
+inputs after that cycle added 192 matching rows per precision. A separate
+test matched 304 rows per precision at DMTP-5 cache boundaries. Together
+these checks covered 4,343 exported rows including repeated inputs.
+Cancellation, retry, forced host spill and reclamation also passed.
+
+The results cover Preview with DMTP-5. This pass did not test Derisked,
+DFlash2 or four simultaneous full context windows.
 
 ## Preview prompt and decode measurements
 

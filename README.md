@@ -253,6 +253,22 @@ See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ### NemoChonk Nano Preview session throughput
 
+#### Expert scheduling and MXFP4 after v0.3.0
+
+[The Preview comparison against v0.3.0](docs/NEMOCHONK.md#preview-expert-scheduling-and-mxfp4-measurements)
+used DMTP-5 on the RTX 3090 at 250 W and Radeon 8060S. Across 4K, 16K
+and 32K prompts with one to four sessions, median prompt throughput
+improved **22.7% in BF16** and **21.6% with `--quantize`**. Median
+cached decode rose 3.6% and 3.9%, respectively. Rendered follow-ups
+completed 3.2% and 5.7% more turns per minute.
+
+In [two sampled coding replays](docs/NEMOCHONK.md#sampled-coding-turns-after-v030),
+completed turns per minute rose **9.3–12.5% in BF16** and **10.1–13.7%
+in S8_K**. Four S8_K sessions went from 32.92 to 37.43 turns/min and
+from 248.5 to 258.8 aggregate decode tok/s. All exported target scores
+matched v0.3.0 within each precision. The detailed results cover mixed
+traffic and a small drop in median BF16 solo decode at 4K.
+
 #### Prompt and decode improvements in v0.3.0
 
 [The Preview optimization benchmark](docs/NEMOCHONK.md#preview-prompt-and-decode-measurements)
