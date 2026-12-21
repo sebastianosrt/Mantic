@@ -486,7 +486,11 @@ logits. The service uses ordered execution for both phases.
 
 The four-slot `parity` suite checks both sampled and
 greedy decoders against independent solo runs. `--compare-placement` runs
-all routed experts on the Radeon for the controls. `--cache-mib` caps the
+all routed experts on the Radeon for the controls. Under `--check-rows`
+the worker verifies reference and speculative requests in separate batches.
+Each control writer needs a distinct control number until it finishes.
+`--suite cancel --compare-placement` checks both policies while a second
+request is active. `--cache-mib` caps the
 dynamic GPU cache budget to force host spills. `anchor` uses one slot to
 compare speculative and plain decoding after restoring the same prefix. It
 requires exact agreement against cold prefill for both conversation turns

@@ -207,11 +207,19 @@ class Bench:
             if warm["reused"] != size // 512 * 512 or warm["tokens"] != fresh["tokens"]:
                 raise RuntimeError("Inconsistent partial block replay")
 
-    def cancel(self):
+    def cancel(self, compare_placement=False):
         """Cancel an interrupted extension while three independent streams verify."""
         refs = []
         for j in range(4):
             refs += self.run("control", [self.request(j, 640, 48, f"mode=off control={j}", bool(j % 2))])
+        if compare_placement:
+            control, compared = self.run("mixed_controls", [
+                self.request(0, 640, 48, "mode=off control=0 fresh=0"),
+                self.request(1, 640, 48, "mode=auto control=1 fresh=0", True),
+            ])
+            if (not control["routes"] or control["hits"] or control["joint"] or
+                    control["tokens"] != refs[0]["tokens"] or compared["tokens"] != refs[1]["tokens"]):
+                raise RuntimeError("A concurrent request changed the target-only control")
         group = [self.request(j, 640, 48, f"control={j}", bool(j % 2)) for j in range(3)]
         extension = self.request(3, 4096, 8, "control=3")
         self.run("cancel", group, extension, cancel_arrival=True)
@@ -246,10 +254,12 @@ class Bench:
                 break
             if " DONE " in line:
                 raise RuntimeError("Missed peer prefill")
-        for error in (True, False, False):
-            command = probe["line"]
-            if error:
-                command = command.replace("GEN 1 ", "GEN 1 top_k=3.5 ", 1)
+        # Reuse the same ID after a parse error, a conflicting control
+        # writer, and a successful completion. The peer must stay alive.
+        bad = f"GEN 1 rid={probe['rid']} top_k=3.5 1\n"
+        conflict = f"GEN 1 rid={probe['rid']} mode=off control=0 1\n"
+        for command, expected in ((bad, "ERR invalid number"), (conflict, "ERR score control in use"),
+                                  (probe["line"], "DONE 1 "), (probe["line"], "DONE 1 ")):
             self.process.stdin.write(command)
             self.process.stdin.flush()
             while True:
@@ -259,7 +269,7 @@ class Bench:
                 if not line.startswith(f"@{probe['rid']} "):
                     raise RuntimeError(f"Missed concurrent ID reuse at {line}")
                 if " ERR " in line or " DONE " in line:
-                    if error != (" ERR " in line):
+                    if not line.startswith(f"@{probe['rid']} {expected}"):
                         raise RuntimeError(f"Wrong terminal reply at {line}")
                     break
         while True:
@@ -576,8 +586,10 @@ def main():
     if args.profile:
         native.append("--profile")
     native[native.index("--parallel") + 1] = str(sessions)
-    if args.compare_placement and args.suite != "parity":
-        parser.error("--compare-placement requires --suite parity")
+    if args.compare_placement and args.suite not in ("parity", "cancel"):
+        parser.error("--compare-placement requires --suite parity or cancel")
+    if args.suite == "cancel" and cfg["max_context"] < 4200:
+        parser.error("cancel requires at least 4200 context positions")
     if args.tokens < 1 or args.repeats < 1 or any(n < 4 for n in args.lengths or ()):
         parser.error("Use positive tokens and repeats and at least four prompt tokens")
     if args.suite in ("throughput", "sustained") and (min(args.lengths or [4096]) < 128 or args.tokens < 9):
@@ -625,7 +637,7 @@ def main():
                 elif args.suite == "anchor":
                     bench.anchor(args.lengths or [96, 513, 514, 1960])
                 elif args.suite == "cancel":
-                    bench.cancel()
+                    bench.cancel(args.compare_placement)
                 elif args.suite == "spill":
                     bench.spill()
                 elif args.suite == "solo":

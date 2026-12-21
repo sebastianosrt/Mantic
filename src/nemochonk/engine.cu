@@ -1598,6 +1598,16 @@ struct Model final : Engine {
             else if (c.decoding) batch[n++]=&c;
         }
         rotation=(rotation+1)%opts.parallel;
+        // The reference indexer and --compare-placement policy apply to a
+        // whole verification batch. Never let the rotating first slot choose
+        // those policies for a different request's control or comparison.
+        if (opts.check_rows && n>1) {
+            auto first=std::stable_partition(batch,batch+n,[&](Session* c){return mode(*c)=="off";});
+            if (first!=batch && first!=batch+n) {
+                decode(first-batch);
+                n=std::copy(first,batch+n,batch)-batch;
+            }
+        }
         if (n) decode(n);
         int active=0;
         for (auto& c:sessions) if (c.job) {

@@ -95,8 +95,20 @@ int main(int argc,char** argv) try {
             int count=0;
             for (auto& cmd:start) {
                 try {
-                    cmd->job.request=parse_request(cmd->line,o);
+                    auto& req=cmd->job.request;
+                    req=parse_request(cmd->line,o);
                     cmd->line.clear();
+                    if (o.check_rows) {
+                        auto writes=[&](const Request& r){return (r.mode.empty() ? o.mode : r.mode)=="off";};
+                        // Readers may share a finished control. A writer
+                        // clears it at admission and needs exclusive access.
+                        for (auto& peer:running) {
+                            if (peer==cmd) break;
+                            auto& other=peer->job.request;
+                            if (!peer->job.done && req.control==other.control && (writes(req) || writes(other)))
+                                throw std::invalid_argument("score control in use");
+                        }
+                    }
                     admitted[count++]=&cmd->job;
                 } catch (const std::logic_error& e) {
                     cmd->job.finish(std::string("ERR ")+e.what());
