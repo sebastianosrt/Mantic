@@ -20,7 +20,7 @@ from serve.frontend import ShieldedPrompt
 from serve.nemochonk import NemoTemplate, Tekken
 from tools import launch
 from tools.assess_nemochonk import DEFAULT_LENGTHS, run_manifest
-from tools.nemochonk import pins
+from tools.nemochonk import benchmark_drafters, pins, select
 from tools.bench_ds41_sessions import together
 from tools.bench_nemochonk import PROMPTS, VOCAB, score
 from tools.setup_model import gpu
@@ -472,7 +472,7 @@ class Bench:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--dmtp", action="store_true", help="benchmark the pinned Preview DMTP-5 drafter")
+    benchmark_drafters(parser)
     parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "sustained", "agents", "throughput"], required=True)
     parser.add_argument("--config")
@@ -510,9 +510,8 @@ def main():
     if args.export_controls and args.suite not in ("parity", "anchor"):
         parser.error("--export-controls requires parity or anchor")
     cfg = load(args.config, quantize=args.quantize, model=args.model)
-    if args.dmtp:
-        from tools.nemo_calibration import select
-        cfg = select(cfg, "dmtp5")
+    if args.drafter:
+        cfg = select(cfg, args.drafter)
     if cfg["checkpoint"] != "nemochonk":
         parser.error("Select a NemoChonk model")
     validate_assets(cfg, binary=not (args.staged or args.binary_dir))

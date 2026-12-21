@@ -615,10 +615,9 @@ struct Model final : Engine {
 
     void init() {
         check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
-        require(!opts.use_dmtp() || !std::filesystem::is_directory(opts.model),
-                "DMTP-5 requires the Preview GGUF");
         if (std::filesystem::is_directory(opts.model) &&
             std::filesystem::is_regular_file(std::filesystem::path(opts.model)/"consolidated.safetensors.index.json")) {
+            require(opts.use_dmtp(),"Derisked requires the DMTP-5 drafter");
             Arena staging;
             auto lut=staging.device<float>(ShardWeights::factors);
             nc_shard_factors(lut,s);

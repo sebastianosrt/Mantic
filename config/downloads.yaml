@@ -288,6 +288,47 @@ models:
         sha256: 3665b48c3bd46330780caf286ee40a087ac11499e5b7df8c943b098d10f426d4
 
 # The shared Engram is used when the final 1017 table shard is omitted.
+  # Both NemoChonk targets share the companion below. The chat template
+  # for the consolidated shards ships with Mantic.
+  nemochonk-derisked:
+    label: NemoChonk Nano Derisked + DMTP-5
+    checkpoint: nemochonk
+    folder: NemoChonk-Nano-95B-A7B-Preview-Derisked
+    repo: Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked
+    revision: 1871c11f1f0132a62c12be506f7b08cff56868df
+    files:
+      consolidated-00001-of-00004.safetensors:
+        bytes: 19998636866
+        sha256: 2cdd02a14459a1b427e886fc635aec8c9e69fcd55b5ee6d911cd4db37ec35c06
+      consolidated-00002-of-00004.safetensors:
+        bytes: 19978548994
+        sha256: 188702b2526cc519b4fde186a3670981a93ac819475f285de4adf925faf52cc4
+      consolidated-00003-of-00004.safetensors:
+        bytes: 19998712212
+        sha256: e5730c437df733ee15e025b5a0f4edfa4c066044b5dcb37469dc212f9aa38c34
+      consolidated-00004-of-00004.safetensors:
+        bytes: 3314684526
+        sha256: 259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54
+      consolidated.safetensors.index.json:
+        bytes: 5169469
+        sha256: 9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c
+      params.json:
+        bytes: 3908
+        sha256: 71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297
+      tekken.json:
+        bytes: 33528416
+        sha256: 27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c
+
+  nemochonk-dmtp5:
+    label: NemoChonk DMTP-5 companion only
+    checkpoint: nemochonk
+    repo: strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata
+    revision: d0bfcb0caf0f74feb6537c84bc82a1efff98fb36
+    files:
+      NemoChonk-Nano-95B-A7B-DMTP5.strata:
+        bytes: 1075544064
+        sha256: af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a
+
 shared_1017:
   engram:
     repo: ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF

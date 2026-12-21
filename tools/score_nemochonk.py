@@ -14,6 +14,7 @@ from serve.nemochonk import Tekken, NemoTemplate
 from tools import launch
 from tools.bench_ds41_sessions import Engine
 from tools.bench_nemochonk import VOCAB
+from tools.nemochonk import benchmark_drafters, select
 from tools.setup_model import gpu
 
 QUESTIONS = {
@@ -118,16 +119,15 @@ def main():
     parser.add_argument("--model", default="nemochonk")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--binary-dir", type=Path, default=ROOT / "build-dev/src/nemochonk")
-    parser.add_argument("--dmtp", action="store_true", help="benchmark the pinned Preview DMTP-5 drafter")
+    benchmark_drafters(parser)
     parser.add_argument("--quantize", action="store_true", required=True, help="compare S8_K against BF16")
     args = parser.parse_args()
     directory = args.binary_dir.resolve()
     out = args.out.resolve()
     out.mkdir(parents=True)
     configs = [load(args.config, model=args.model, quantize=q) for q in (False, True)]
-    if args.dmtp:
-        from tools.nemo_calibration import select
-        configs = [select(cfg, "dmtp5") for cfg in configs]
+    if args.drafter:
+        configs = [select(cfg, args.drafter) for cfg in configs]
     for cfg in configs:
         validate_assets(cfg, binary=False)
     files = ("mantic-nemochonk", "libmantic_nemo_hip.so")

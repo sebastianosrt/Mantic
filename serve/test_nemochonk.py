@@ -58,9 +58,9 @@ class Configuration(unittest.TestCase):
         self.assertNotIn("mmproj_file", cfg)
         self.assertNotIn("MANTIC_DS4_DSPARK", cfg["env"])
         self.assertEqual(config.model_files(cfg), ([self.target / nemochonk.GGUF], []))
-        self.assertEqual(setup_model.inspect_folder(self.target, self.root)["quant"], nemochonk.LABEL)
+        self.assertEqual(setup_model.inspect_folder(self.target, self.root)["quant"], nemochonk.PREVIEW_LABEL)
         row = next(r for r in tui.model_rows(self.config) if r["name"] == "nemochonk")
-        self.assertEqual(row["quant"], nemochonk.LABEL)
+        self.assertEqual(row["quant"], "MXFP4_MOE + DFlash2")
         self.assertEqual(row["steps"], [])
         self.assertIn("tekken.json", row["blocked"])
         self.assertEqual(len(tui.engram_rows(self.config, row["name"])), 1)
@@ -77,13 +77,50 @@ class Configuration(unittest.TestCase):
         self.assertEqual(cfg["draft_dir"], str(self.root / "dflash"))
         self.assertNotIn("nemochonk", cfg["models"])
 
+    def test_shared_dmtp_preferred_and_corruption_blocks_start(self):
+        for name in nemochonk.PREVIEW_TARGET:
+            (self.target / name).touch()
+        draft = self.root / nemochonk.DRAFT
+        draft.mkdir()
+        for name in nemochonk.DFLASH_PINS:
+            (draft / name).touch()
+        legacy = config.load(self.config, model="nemochonk")
+        self.assertEqual(legacy["nemo_drafter"], "dflash2")
+        path = self.root / nemochonk.DMTP_FOLDER / nemochonk.DMTP
+        path.parent.mkdir()
+        path.write_bytes(b"bad")
+        cfg = config.load(self.config, model="nemochonk", quantize=True)
+        self.assertEqual(cfg["args"][3], str(path))
+        self.assertEqual(cfg["draft_dir"], str(path.parent))
+        self.assertEqual(cfg["nemo_drafter"], "dmtp5")
+        self.assertEqual(nemochonk.select(cfg, "dflash2")["args"], [*legacy["args"], "--quantize"])
+        self.assertEqual(cfg["args"][3], str(path))
+        self.assertFalse(nemochonk.DFLASH_PINS.keys() & nemochonk.pins(cfg).keys())
+        with mock.patch.object(nemochonk, "stamped_hash", side_effect=lambda p: nemochonk.PREVIEW_TARGET.get(p.name)):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                config.validate_assets(cfg, binary=False)
+
+    def test_derisked_missing_companion_shows_repair_command(self):
+        raw = self.root / nemochonk.DERISKED
+        raw.mkdir()
+        for name in nemochonk.DERISKED_TARGET:
+            (raw / name).touch()
+        draft = self.root / nemochonk.DRAFT
+        draft.mkdir()
+        for name in nemochonk.DFLASH_PINS:
+            (draft / name).touch()
+        cfg = config.load(self.config, model=nemochonk.DERISKED_ID)
+        self.assertIn("tools.restore_assets --model nemochonk-dmtp5", setup_model.pending(cfg)[1])
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            nemochonk.select(cfg, "dflash2")
+
     def test_derisked_beside_original(self):
         raw = self.root / nemochonk.DERISKED
         raw.mkdir()
         (raw / nemochonk.INDEX).touch()
         cfg = config.load(self.config, model=nemochonk.DERISKED_ID)
         self.assertEqual(cfg["model_name"], "nemochonk-derisked")
-        self.assertEqual(cfg["args"][:4], ["--model", str(raw), "--drafter", str(self.root / nemochonk.DRAFT)])
+        self.assertEqual(cfg["args"][:4], ["--model", str(raw), "--drafter", str(self.root / nemochonk.DMTP_FOLDER / nemochonk.DMTP)])
         self.assertEqual(Path(cfg["nemo_template"]), nemochonk.TEMPLATE)
         self.assertEqual(cfg["context_pool"], 4 * 262144)
         self.assertEqual(config.model_files(cfg), ([raw / f for f in nemochonk.SHARDS], []))
@@ -101,7 +138,7 @@ class Configuration(unittest.TestCase):
             self.assertEqual(prepare_assets.prepare(cfg), raw)
         rows = {r["name"]: r for r in tui.model_rows(self.config)}
         self.assertEqual(rows["nemochonk-derisked"]["quant"], nemochonk.DERISKED_LABEL)
-        self.assertEqual(rows["nemochonk"]["quant"], nemochonk.LABEL)
+        self.assertEqual(rows["nemochonk"]["quant"], "MXFP4_MOE + DFlash2")
         self.assertNotEqual(config.load(self.config, model="nemochonk")["log"], cfg["log"])
         self.assertEqual(config.load(self.config)["model"], "base")
 
@@ -112,7 +149,7 @@ class Configuration(unittest.TestCase):
         (raw / nemochonk.INDEX).touch()
         (raw / nemochonk.SHARDS[0]).write_bytes(b"test")
         self.config.write_text("model_dir: ds41\nmodels:\n  custom: custom-folder\n"
-                               "nemochonk_sessions: 2\nnemochonk_draft_dir: my-draft\n")
+                               "nemochonk_sessions: 2\nnemochonk_dmtp_dir: my-draft\n")
         cfg = config.load(self.config, model="custom")
         self.assertEqual(cfg["model_name"], nemochonk.DERISKED_ID)
         self.assertEqual(cfg["args"][-2:], ["--parallel", "2"])
@@ -127,11 +164,11 @@ class Configuration(unittest.TestCase):
                 config.validate_assets(cfg, binary=False)
             (self.root / "my-draft").mkdir()
             for name in set(nemochonk.DERISKED_PINS)-{"chat_template.jinja"}:
-                folder = self.root / "my-draft" if name in ("config.json", "model.safetensors") else raw
+                folder = self.root / "my-draft" if name == nemochonk.DMTP else raw
                 (folder / name).touch()
             files = config.validate_assets(cfg, binary=False)
         self.assertIn(nemochonk.TEMPLATE, files)
-        self.assertEqual(len(files), 10)
+        self.assertEqual(len(files), 9)
 
     def test_staged_nemo_only(self):
         import hashlib

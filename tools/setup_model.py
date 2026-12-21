@@ -265,7 +265,7 @@ def inspect_folder(folder, base_dir):
         if missing:
             raise ValueError(f"Missing NemoChonk files in {folder}: {', '.join(missing)}")
         return dict(folder=folder, shards=shards, engrams=[], bytes=sum(p.stat().st_size for p in shards),
-                    quant=nemo.DERISKED_LABEL if raw else nemo.LABEL)
+                    quant=nemo.DERISKED_LABEL if raw else nemo.PREVIEW_LABEL)
     if folder.is_dir() and not any(folder.glob("*-00001-of-*.gguf")):
         choices = sorted({p.parent for p in folder.glob("*/*-00001-of-*.gguf") if SHARD.fullmatch(p.name)})
         if len(choices) > 1:

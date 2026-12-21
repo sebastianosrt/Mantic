@@ -1,4 +1,4 @@
-"""Measure DFlash2 against identical target execution in one resident process.
+"""Measure speculative decoding against identical target execution in one resident process.
 
 Use --reference to check the GGUF against Strata on original shards.
 --contexts measures successive extensions of one deterministic token stream.
@@ -16,7 +16,7 @@ import numpy as np
 from mantic_config import ROOT, load, validate_assets
 from serve.nemochonk import NemoTemplate, Tekken
 from tools import launch
-from tools.nemochonk import TARGET
+from tools.nemochonk import TARGET, benchmark_drafters, select
 
 PROMPTS = (
     "What is 17 times 23? Reply with the number only.",
@@ -122,7 +122,7 @@ def run(cfg, args, folder):
                     verify_ms=float(row[13]), accepted=int(row[6]), offered=int(row[7]), rounds=int(row[11]),
                     tps=max(0, len(tokens)-1) * 1000 / float(row[4]) if float(row[4]) else None)
         if mode != "off" and len(tokens) > 1 and not item["offered"]:
-            raise ValueError(f"DFlash2 did not draft in case {i}")
+            raise ValueError(f"The selected drafter did not draft in case {i}")
         if args.contexts and results and item["reused"] < results[-1]["prompt_tokens"]:
             raise ValueError(f"Lost the previous prefix in case {i}")
         if args.boundary and len(tokens) <= 5:
@@ -142,6 +142,7 @@ def run(cfg, args, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    benchmark_drafters(parser)
     parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--binary-dir", type=Path, help="frozen engine and HIP helper under the checkout")
     parser.add_argument("--config")
@@ -164,6 +165,8 @@ def main():
     cfg = load(args.config, quantize=args.quantize, model=args.model)
     if cfg["checkpoint"] != "nemochonk" or not 1 <= args.tokens <= 4096:
         parser.error("Select NemoChonk and a token count from 1 through 4096")
+    if args.drafter:
+        cfg = select(cfg, args.drafter)
     if args.contexts and cfg["max_context"] < 262144:
         parser.error("--contexts needs max_context of 262144")
     if args.boundary and (args.tokens <= 5 or args.boundary - 4 + args.tokens > cfg["max_context"]):

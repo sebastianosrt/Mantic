@@ -275,6 +275,8 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None, quantiz
     for name, default in (("model_dir", "models/ds41"), ("draft_dir", "models/dspark"),
                           ("overlay_file", "models/overlay/attention.gguf")):
         cfg[name] = resolve(cfg.get(name, default))
+    if "nemochonk_dmtp_dir" in cfg:
+        cfg["nemochonk_dmtp_dir"] = resolve(cfg["nemochonk_dmtp_dir"])
     added = added_models(cfg, resolve)
     for name, subdir, marker in (("nemochonk", nemochonk.TARGET + "-GGUF", nemochonk.GGUF),
                                  (nemochonk.DERISKED_ID, nemochonk.DERISKED, nemochonk.INDEX)):

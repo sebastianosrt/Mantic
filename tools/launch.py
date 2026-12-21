@@ -129,8 +129,7 @@ def check(cfg, *, need_image=True):
 
     draft = {}
     if not errors and cfg.get("checkpoint") == "nemochonk":
-        from tools.nemo_calibration import resolve
-        draft = resolve(cfg, ROOT)
+        draft = dict(drafter=cfg["nemo_drafter"], calibration="disabled")
     nodes = amd_gpu_nodes()
     if not any(node.get("arch") == "gfx1151" for node in nodes):
         errors.append("The required gfx1151 Radeon 8060S is unavailable")
@@ -379,9 +378,6 @@ def launch(cfg, *, mock=False, detach=False, dry_run=False, wait=True):
                 "GPU is owned by an existing compute process; existing service was left running"
             )
         if cfg.get("checkpoint") == "nemochonk":
-            from tools.nemo_calibration import resolve, select
-            result = resolve(cfg, ROOT, calibrate=True)
-            cfg = select(cfg, result["drafter"])
             validate_assets(cfg)
         effective = write_effective(cfg)
         cmd = command(cfg, effective)

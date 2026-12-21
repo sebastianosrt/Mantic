@@ -12,7 +12,7 @@ import yaml
 
 import model_fixture as fixture
 from mantic_config import DRAFT, DRAFT_1214, ENGRAM, MODELS, PREFIX_1214, PROJECTOR_1214, ROOT, load
-from tools import hub_download, restore_assets
+from tools import hub_download, nemochonk, restore_assets
 from tools.restore_assets import inventory, restore
 from tools.source_integrity import stamped_hash
 
@@ -49,6 +49,77 @@ class ReleaseSetup(unittest.TestCase):
         for key in ('model_dir', 'draft_dir', 'overlay_file', 'small_dir', 'coder_dir'):
             self.assertEqual(example[key], defaults[key])
             self.assertTrue(Path(example[key]).is_relative_to(self.root))
+
+    def test_nemo_registration_resume_and_shared_draft(self):
+        self.config.write_text('default_model: small\nnemochonk_dmtp_dir: shared\n')
+        original = self.config.read_bytes()
+        files = inventory(self.config, nemochonk.DERISKED_ID).files
+        self.assertEqual(len(files), 8)
+        companion = inventory(self.config, nemochonk.DMTP_ID)
+        self.assertEqual(companion.files, [files[-1]])
+        self.assertTrue(companion.companion_only)
+        self.assertEqual(files[-1].path, self.root / 'shared' / nemochonk.DMTP)
+        self.assertEqual(files[-1].digest, nemochonk.DMTP_HASH)
+        self.assertEqual(sum(f.size for f in files), 64404828455)
+        self.enterContext(patch.object(restore_assets, 'catalog', return_value=self.pins))
+        for key in (nemochonk.DERISKED_ID, nemochonk.DMTP_ID):
+            specs = self.pins['models'][key]['files']
+            for name in specs:
+                specs[name] = pin(name.encode())
+
+        def fetch(asset, stream, progress):
+            stream.write(asset.filename.encode()[stream.tell():])
+
+        with patch.object(hub_download, 'transfer', side_effect=fetch) as transfer:
+            restore(self.config, nemochonk.DMTP_ID)
+            self.assertEqual(transfer.call_count, 1)
+            self.assertEqual(self.config.read_bytes(), original)
+            first = inventory(self.config, nemochonk.DERISKED_ID).files[0]
+            first.partial.parent.mkdir(exist_ok=True, parents=True)
+            first.partial.write_bytes(first.filename.encode()[:6])
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                restore(self.config, nemochonk.DERISKED_ID, verify_only=True)
+            self.assertEqual(self.config.read_bytes(), original)
+            rows = restore(self.config, nemochonk.DERISKED_ID)
+            self.assertEqual(transfer.call_count, 8)
+            self.assertFalse(first.partial.exists())
+            self.assertEqual(load(self.config)['model'], 'small')
+            self.assertIn(nemochonk.DERISKED_ID, yaml.safe_load(self.config.read_text())['models'])
+            self.assertEqual(load(self.config, model=nemochonk.DERISKED_ID)['args'][3], str(files[-1].path))
+            self.assertEqual(restore(self.config, nemochonk.DERISKED_ID, verify_only=True), rows)
+            files[-1].path.write_bytes(b'x' * len(nemochonk.DMTP))
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                restore(self.config, nemochonk.DERISKED_ID)
+            self.assertEqual(transfer.call_count, 8)
+
+    def test_nemo_existing_external_registration(self):
+        folder = self.root / 'external' / nemochonk.DERISKED
+        draft = folder.parent / nemochonk.DMTP_FOLDER / nemochonk.DMTP
+        draft.parent.mkdir(parents=True)
+        draft.touch()
+        self.config.write_text(f'models:\n  custom: {folder}\n')
+        plan = inventory(self.config, nemochonk.DERISKED_ID)
+        self.assertEqual((plan.model, plan.folder), ('custom', folder))
+        self.assertEqual(plan.files[-1].path, draft)
+        self.assertEqual(inventory(self.config, nemochonk.DMTP_ID).files, [plan.files[-1]])
+        self.assertEqual(load(self.config, model='custom')['args'][3], str(draft))
+        folder.mkdir()
+        (folder / nemochonk.GGUF).touch()
+        with self.assertRaisesRegex(ValueError, 'separate folder'):
+            inventory(self.config, nemochonk.DERISKED_ID)
+
+    def test_nemo_catalog_requires_pinned_companion(self):
+        self.pin_fixture()
+        path = self.root / 'config/downloads.yaml'
+        draft = self.pins['models'].pop(nemochonk.DMTP_ID)
+        path.write_text(yaml.safe_dump(self.pins))
+        with self.assertRaisesRegex(ValueError, 'shared DMTP-5'):
+            restore_assets.catalog()
+        draft['files'][nemochonk.DMTP]['sha256'] = 'f' * 64
+        self.pins['models'][nemochonk.DMTP_ID] = draft
+        path.write_text(yaml.safe_dump(self.pins))
+        with self.assertRaisesRegex(ValueError, 'pinned NemoChonk'):
+            restore_assets.catalog()
 
     def test_bad_config(self):
         self.config.write_text('port: [')

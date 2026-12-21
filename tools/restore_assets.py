@@ -8,6 +8,7 @@ import sys
 
 from mantic_config import (ROOT, DRAFT, ENGRAM, MODELS, OWN_ENGRAM, SHARD,
                            load, model_files, verify_1214)
+from tools import nemochonk
 from tools.download_catalog import read_catalog
 from tools.flash1214 import ATOMIC, LAYOUTS, projector_path
 from tools.hub_download import Asset, disk_space, local_size, restore_file
@@ -18,7 +19,8 @@ class Download:
     model: str
     folder: Path
     files: list[Asset]
-    checkpoint: int
+    checkpoint: int | str
+    companion_only: bool = False
 
 
 def catalog():
@@ -35,7 +37,7 @@ def registered_folder(base, name, spec, models):
         return name, Path(registered[name])
     for alias, location in registered.items():
         existing = Path(location)
-        if existing == folder:
+        if existing == folder or (name == nemochonk.DERISKED_ID and nemochonk.is_derisked(existing)):
             return alias, existing
         # The two AtomicChat sources have identical shard names, so distinguish
         # them by manifest. The other publishers have unique first shard names.
@@ -56,6 +58,24 @@ def registered_folder(base, name, spec, models):
     return name, folder
 
 
+def nemo_inventory(cfg, model, models):
+    directory = nemochonk.dmtp_folder(cfg)
+    draft = models[nemochonk.DMTP_ID]
+    pin = draft['files'][nemochonk.DMTP]
+    companion = Asset(draft['repo'], draft['revision'], nemochonk.DMTP,
+                      directory / nemochonk.DMTP, pin['bytes'], pin['sha256'])
+    if model == nemochonk.DMTP_ID:
+        return Download(model, directory, [companion], 'nemochonk', companion_only=True)
+
+    spec = models[model]
+    name, folder = registered_folder(cfg, model, spec, models)
+    if any(folder.glob('*.gguf')) or any(p.name not in spec['files'] for p in folder.glob('*.safetensors')):
+        raise ValueError(f'{name} needs a separate folder. Another model exists in {folder}.')
+    files = [Asset(spec['repo'], spec['revision'], filename, folder / filename, pin['bytes'], pin['sha256'])
+             for filename, pin in spec['files'].items()]
+    return Download(name, folder, [*files, companion], 'nemochonk')
+
+
 def inventory(config, model='base', ablate=False, *, entries=None):
     """Resolve the same destinations for the picker preview, headless downloads and verification."""
     entries = catalog() if entries is None else entries
@@ -65,6 +85,10 @@ def inventory(config, model='base', ablate=False, *, entries=None):
     spec = models[model]
     builtin = model in MODELS
     cfg = load(config, model=model if builtin else 'base', ablate=ablate, engram=OWN_ENGRAM)
+    if spec['checkpoint'] == 'nemochonk':
+        if ablate:
+            raise ValueError('--ablate applies to the base checkpoint only')
+        return nemo_inventory(cfg, model, models)
     if builtin:
         name, folder = model, Path(cfg['model_dir'])
     else:
@@ -124,18 +148,22 @@ def restore(config, model='base', *, ablate=False, verify_only=False):
         row = restore_file(asset, f'{i}/{len(files)}', verify_only)
         rows[asset.path] = row
         print(json.dumps(row), flush=True)
-    if model not in MODELS:
-        from tools.setup_model import inspect_folder, register_model
+    if model not in MODELS and not verify_only and inventory(config, model) != plan:
+        raise ValueError('The configured download destination changed. Reload the picker.')
+    if model not in MODELS and not plan.companion_only:
+        from tools.setup_model import configured, inspect_folder, register_model
         base = load(config, model='base', engram=OWN_ENGRAM)
         if plan.checkpoint == 1214 and model not in LAYOUTS:
             verify_1214({'draft_dir': plan.folder.parent}, [a.path for a in plan.files if a.filename != 'SHA256SUMS'])
         inspect_folder(plan.folder, base['model_dir'])
+        if plan.checkpoint == 'nemochonk':
+            nemochonk.verify_template()
         if not verify_only:
-            if inventory(config, model) != plan:
-                raise ValueError('The configured download destination changed. Reload the picker.')
-            if plan.model not in base.get('models', {}):
+            # Discovery can see the new folder before it is in the YAML.
+            if plan.model not in (configured(config).get('models') or {}):
                 register_model(config, plan.model, plan.folder)
-            print(f'Flash {plan.checkpoint} is available as --model {plan.model}', file=sys.stderr)
+            label = 'NemoChonk' if plan.checkpoint == 'nemochonk' else f'Flash {plan.checkpoint}'
+            print(f'{label} is available as --model {plan.model}', file=sys.stderr)
     return [rows[asset.path] for asset in plan.files]
 
 

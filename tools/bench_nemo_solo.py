@@ -9,6 +9,7 @@ import time
 from mantic_config import ROOT, load, validate_assets
 from serve.nemochonk import Tekken, NemoTemplate
 from tools import launch
+from tools.nemochonk import benchmark_drafters, select
 from tools.setup_model import gpu
 
 EXTRA = [
@@ -73,7 +74,7 @@ def main():
     p.add_argument("--ncx-cpu-experts", type=int, help="override ncx CPU worker count and enable CPU misses during speculation")
     p.add_argument("--spec", choices=["auto", "on", "off"], default="auto")
     p.add_argument("--quantize", action="store_true")
-    p.add_argument("--dmtp", action="store_true")
+    benchmark_drafters(p)
     p.add_argument("--extra", action="store_true")
     p.add_argument("--cached", action="store_true")
     p.add_argument("--repeats", type=int, default=3)
@@ -85,13 +86,12 @@ def main():
     if args.tokens < 2 or args.repeats < 1 or args.sessions not in range(1, 5):
         p.error("Expected at least two tokens, one pass and one to four sessions")
     cfg = load(model="nemochonk", quantize=args.quantize)
-    if args.dmtp:
-        from tools.nemo_calibration import select
-        cfg = select(cfg, "dmtp5")
+    if args.drafter:
+        cfg = select(cfg, args.drafter)
     validate_assets(cfg, binary=False)
     rows = cases(cfg, args.cases, args.extra)
     if args.ncx:
-        if not args.pack_dir or args.dmtp or args.quantize or args.sessions != 1:
+        if not args.pack_dir or args.drafter or args.quantize or args.sessions != 1:
             p.error("ncx requires --pack-dir and a single session")
         pack = args.pack_dir.resolve()
         cfg["draft_dir"] = str(pack)

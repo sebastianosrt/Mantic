@@ -14,7 +14,7 @@ from tools import launch
 from tools.assess_ds41_sessions import session_table
 from tools.bench_ds41_sessions import Engine, SUFFIX_TOKENS, power_limits_w, run_closed_loop
 from tools.make_ds41_long_fixtures import FILE_CHARS, TOOLS, Transcript, source_files
-from tools.nemochonk import pins
+from tools.nemochonk import benchmark_drafters, pins, select
 from tools.setup_model import gpu
 
 TASKS = ("write", "edit", "heredoc", "recall")
@@ -154,7 +154,7 @@ def measure(cfg, cases, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--dmtp", action="store_true", help="benchmark the pinned Preview DMTP-5 drafter")
+    benchmark_drafters(parser)
     parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--config", type=Path)
@@ -164,9 +164,8 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     cfg = load(args.config, quantize=args.quantize, model="nemochonk")
-    if args.dmtp:
-        from tools.nemo_calibration import select
-        cfg = select(cfg, "dmtp5")
+    if args.drafter:
+        cfg = select(cfg, args.drafter)
     if args.staged:
         cfg["exe"] = str(ROOT / "build-dev/src/nemochonk/mantic-nemochonk")
         cfg["nemochonk_staged"] = True

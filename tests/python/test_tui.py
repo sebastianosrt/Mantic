@@ -278,6 +278,42 @@ class Flow(unittest.TestCase):
                                                          '--port', '18031', '--detach', '--no-wait'])
             self.assertEqual(ui.did('serve')[0][1]['model'], name)
 
+    def test_derisked_download_starts_with_dmtp_without_packing(self):
+        with checkout() as (root, config, _):
+            plan = T.restore_assets.inventory(config, 'nemochonk-derisked')
+            for name in T.mantic_config.nemochonk.BINARIES:
+                (root / 'build' / name).touch()
+
+            def run(cmd):
+                if 'tools.restore_assets' in cmd:
+                    self.assertEqual(cmd[-2:], ['--model', plan.model])
+                    for asset in plan.files:
+                        asset.path.parent.mkdir(parents=True, exist_ok=True)
+                        asset.path.touch()
+                    S.register_model(config, plan.model, plan.folder)
+
+            ui = ScriptedUI(['Download', 'NemoChonk Nano Derisked', 'y', 'Quit'],
+                            on_run=run, on_serve=stopped_here)
+            with patch.object(T, 'running_service', return_value=None), \
+                 patch.object(T, 'disk_space', return_value=[(root, 10, 20)]):
+                self.assertEqual(T.flow(ui, config), 0)
+            self.assertEqual([s for _, s in ui.did('step')], ['Model', 'Start', 'Model'])
+            self.assertEqual(ui.did('serve')[0][1]['model'], plan.model)
+            self.assertEqual(load(config, model=plan.model)['args'][3], str(plan.files[-1].path))
+            self.assertEqual(load(config)['model'], 'base')
+
+    def test_dmtp_only_returns_to_picker_without_starting(self):
+        with checkout() as (root, config, _):
+            before = config.read_bytes()
+            ui = ScriptedUI(['Download', 'NemoChonk DMTP-5', 'y', 'Quit'])
+            with patch.object(T, 'running_service', return_value=None), \
+                 patch.object(T, 'disk_space', return_value=[(root, 10, 20)]):
+                self.assertEqual(T.flow(ui, config), 0)
+            self.assertEqual(ui.did('run')[0][0][-2:], ['--model', 'nemochonk-dmtp5'])
+            self.assertNotIn('start?', ui.did('ask')[0][0])
+            self.assertFalse(ui.did('serve'))
+            self.assertEqual(config.read_bytes(), before)
+
     def test_download_cancel_space_and_transfer_errors_return_to_picker(self):
         with checkout() as (root, config, folder):
             config.write_text('{}')

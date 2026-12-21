@@ -227,7 +227,7 @@ class Quit(Exception):
 
 
 def download_model(ui, config):
-    """Download, verify and select a pinned model, with the Engram that came with it."""
+    """Restore a model for launch or just its shared companion."""
     catalog = restore_assets.catalog()
     models = list(catalog["models"].items())
     width = max(len(spec["label"]) for _, spec in models)
@@ -240,7 +240,7 @@ def download_model(ui, config):
             options.append((label.ljust(width), f"{size / 1e9:.1f} GB", str(plan.folder)))
         except (OSError, ValueError) as e:
             options.append((label, "unavailable", str(e)))
-    pick = ui.choose("Download a model", ["Full sizes include the Engram and DSpark. Existing files are verified."],
+    pick = ui.choose("Download a model", ["Sizes include required companions. Existing files are verified."],
                      options + [("Back", None, "")], 0, keys={"b": len(options)})
     if pick == len(options):
         return None
@@ -265,7 +265,8 @@ def download_model(ui, config):
     if any(need > free for _, need, free in space):
         ui.ask(f"Insufficient disk space for {label}.\n{summary}", ["Back"], "Back")
         return None
-    question = f"{label}\n{destination}\n{summary}\nDownload, verify, prepare and start?"
+    action = "Download and verify the companion?" if plan.companion_only else "Download, verify, prepare and start?"
+    question = f"{label}\n{destination}\n{summary}\n{action}"
     if ui.ask(question, ["y", "n"], "n") != "y":
         return None
     ui.say(f"Restoring {label} ...")
@@ -276,7 +277,7 @@ def download_model(ui, config):
     if restore_assets.inventory(config, model) != plan:
         raise ValueError("The configured model files changed. Reload the picker.")
     ui.ok(f"Verified {label}")
-    return plan.model
+    return None if plan.companion_only else plan.model
 
 
 def add_model(ui, config):
@@ -362,7 +363,7 @@ def pick_model(ui, config, default=None):
             ui.warn(f"Could not update the model list in {Path(config).name}. {e}")
         rows = model_rows(config)
         actions = {
-            "d": ("Download a model ...", None, "Download a supported Flash model from Hugging Face and start it."),
+            "d": ("Download a model ...", None, "Download a NemoChonk or DeepSeek model or the shared DMTP-5 companion."),
             "a": ("Add a model folder ...", None, "Register a folder of local model shards."),
             "e": ("Add an Engram folder ...", None, "Add an alternative Engram table for Flash 1017."),
             "q": ("Quit", None, ""),

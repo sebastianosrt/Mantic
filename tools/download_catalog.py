@@ -5,6 +5,7 @@ import re
 import yaml
 
 from mantic_config import MODEL_NAME, MODELS, RESERVED_MODELS, SHARD, builtin_shards
+from tools import nemochonk
 from tools.flash1214 import ATOMIC, LAYOUTS
 
 
@@ -45,6 +46,18 @@ def check_file(filename, pin):
 
 def check_layout(name, spec):
     files = spec['files']
+    if name in (nemochonk.DERISKED_ID, nemochonk.DMTP_ID) or spec.get('checkpoint') == 'nemochonk':
+        if name == nemochonk.DERISKED_ID:
+            expected = {k: v for k, v in nemochonk.DERISKED_TARGET.items() if k != 'chat_template.jinja'}
+            if spec.get('folder') != nemochonk.DERISKED:
+                raise ValueError(f'{name} needs the Derisked folder')
+        elif name == nemochonk.DMTP_ID and 'folder' not in spec:
+            expected = {nemochonk.DMTP: nemochonk.DMTP_HASH}
+        else:
+            raise ValueError(f'Unsupported NemoChonk download layout for {name}')
+        if spec.get('checkpoint') != 'nemochonk' or {k: v['sha256'] for k, v in files.items()} != expected:
+            raise ValueError(f'{name} must match the pinned NemoChonk assets')
+        return
     if name in LAYOUTS and spec.get('checkpoint') != 1214:
         raise ValueError(f'{name} needs checkpoint 1214')
     if spec.get('checkpoint') == 1214 and name not in MODELS:
@@ -100,6 +113,8 @@ def read_catalog(root):
             for filename, pin in spec['files'].items():
                 check_file(filename, pin)
             check_layout(name, spec)
+        if nemochonk.DERISKED_ID in catalog['models'] and nemochonk.DMTP_ID not in catalog['models']:
+            raise ValueError('Derisked requires the shared DMTP-5 download')
         shared = catalog.get('shared_1017')
         if not isinstance(shared, dict):
             raise ValueError('expected a shared_1017 mapping')

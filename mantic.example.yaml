@@ -16,8 +16,10 @@ overlay_file: models/overlay/attention.gguf
 # default_model: base
 # Use ./mantic serve --model <name> to start one. Press a in ./mantic.sh to add an existing folder.
 # The picker detects the NemoChonk Preview GGUF and Derisked shard directories beside model_dir.
-# Both use DFlash2. The Derisked directory can be used on its own with the drafter.
-# To use a different location, add its folder below and name the DFlash2 folder here.
+# Derisked requires DMTP-5. Preview uses the same file when available.
+# Override its shared download and launch folder here, or use the default beside model_dir.
+# nemochonk_dmtp_dir: ~/models/NemoChonk-Nano-95B-A7B-Preview-Strata
+# Legacy Preview installations can use DFlash2 if the DMTP-5 file is absent.
 # nemochonk_draft_dir: ~/models/NemoChonk-Nano-95B-A7B-DFlash2
 # nemochonk_staged: false  # true uses the verified pair in build-dev/src/nemochonk
 # nemochonk_sessions: 4  # 1–4 independent histories, each up to min(max_context, 262144)
