@@ -768,7 +768,14 @@ class Service:
         # A fitted request may have less room than its original limit suggested.
         if thinking and self.think_budget != 0 and 0 < room <= self.short_limit and (
                 max_new is None or max_new <= 0 or self.fit_max_tokens):
-            return self._render_prompt(messages, tools, kwargs, room)
+            max_new = room
+            result = self._render_prompt(messages, tools, kwargs, max_new)
+        # At a full window the stable header and empty THINK pair can
+        # consume the last answer tokens. Retain the compact rendering there.
+        if (self.nemo and kwargs.get("_force_tool") is None and self.think_budget != 0 and
+                max_new and 0 < max_new <= self.short_limit and
+                result[3] + max_new + CTX_SLACK > self.engine.max_context):
+            return self._render_prompt(messages, tools, {**kwargs, "enable_thinking": False}, max_new)
         return result
 
     def _render_prompt(self, messages, tools, kwargs, max_new):
@@ -781,7 +788,10 @@ class Service:
             # Keep the header stable through the follow-up with the result.
             kwargs["skip_thinking"] = True
         elif (force is not None and tools) or (max_new and 0 < max_new <= self.short_limit and self.think_budget != 0):
-            kwargs["enable_thinking"] = False
+            if self.nemo:
+                kwargs["skip_thinking"] = True
+            else:
+                kwargs["enable_thinking"] = False
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **effort_kwargs(self.default_effort)}   # the run config's thinking level
         # pictures: each one's place in the text is a sentinel until the prompt is rendered (serve/frontend.py
@@ -980,6 +990,7 @@ class Service:
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         pre_events = parser.feed(prefill) if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
+        stopped = False
         held = ""                                       # text that may be the start of a stop marker (stop_texts)
         # the client's own stop strings (OpenAI "stop", Anthropic "stop_sequences"): the answer ends before one.  They
         # apply to the answer, not inside the reasoning; the model's own end-of-turn markers apply everywhere
@@ -1084,11 +1095,18 @@ class Service:
                         raw_ids.append(t)
                         break
                     raw_ids.append(t)
-                    text, stopped = detok.push(t), False
+                    control = self.nemo and parser.is_control(t)
+                    # A real channel switch is outside the visible text. Finish
+                    # the preceding UTF-8 sequence and any partial stop there.
+                    if control:
+                        text = detok.inc.decode(b"", final=True) if detok.inc else ""
+                    else:
+                        text = detok.push(t)
+                    stopped = False
                     in_answer = parser.state == "content" if self.nemo else parser.state != "reasoning"
                     stops = self.stop_texts + (client_stops if in_answer else [])
-                    if is_think_end and parser.state == "reasoning":   # the real end: past the stop scan,
-                        text, held, stops = held + text, "", []         # with what it held back
+                    if control or (is_think_end and parser.state == "reasoning"):
+                        text, held, stops = held + text, "", []
                     if stops:
                         held += text
                         hits = [(i, s) for s, i in ((s, held.find(s)) for s in stops) if i >= 0]
@@ -1100,7 +1118,11 @@ class Service:
                             k = max((j for s in stops for j in range(1, len(s))
                                      if held.endswith(s[:j])), default=0)
                             text, held = held[:len(held) - k], held[len(held) - k:]
-                    evs = parser.feed(text, think_end=is_think_end, **({"token": t} if self.nemo else {}))
+                    if control:
+                        evs = parser.feed(text, token=-1) if text else []
+                        evs.extend(parser.feed("", token=t, think_end=is_think_end))
+                    else:
+                        evs = parser.feed(text, think_end=is_think_end, **({"token": t} if self.nemo else {}))
                     self._note(n, evs, flight)
                     last_print = self._progress(last_print, flight=flight)
                     for ev in evs:
@@ -1108,8 +1130,10 @@ class Service:
                     if stopped:
                         finish = "stop"
                         break
+                if self.nemo and detok.inc and not stopped:
+                    held += detok.inc.decode(b"", final=True)
                 if held:                    # the run ended on what only looked like a marker's start
-                    for ev in parser.feed(held):
+                    for ev in parser.feed(held, **({"token": -1} if self.nemo else {})):
                         yield "event", ev
                     held = ""
                 if cancel.is_set():
@@ -1232,6 +1256,7 @@ class Service:
         for ev in parser.finish():
             yield "event", ev
         yield "done", {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
+                       "invalid_tool": self.nemo and parser.invalid_call,
                        "timings": timings, "stop_sequence": matched if finish == "stop" else None}
 
 
@@ -1344,7 +1369,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         else:
             if held:
                 yield chunk({"content": json_from_text("".join(held))})
-            finish = "tool_calls" if calls and not streamed and x["finish"] == "stop" else \
+            finish = "tool_calls" if calls and not streamed and not x.get("invalid_tool") and x["finish"] == "stop" else \
                 {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))
@@ -1443,7 +1468,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         else:
             if open_kind is not None:
                 yield close()
-            stop = "tool_use" if used_tool and not streamed and x["finish"] == "stop" else \
+            stop = "tool_use" if used_tool and not streamed and not x.get("invalid_tool") and x["finish"] == "stop" else \
                 "stop_sequence" if x.get("stop_sequence") else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
             # the final counts, Anthropic's way: input_tokens leaves out what the conversation cache already held,
@@ -1909,9 +1934,9 @@ def make_handler(svc: Service):
         def _diagnostic_request(self, req):
             req = {k: v for k, v in req.items() if k not in ("_mantic_timings", "_mantic_request_id")}
             if svc.nemo:
-                for key in ("top_k", "seed"):
+                for key in NEMO_SAMPLING:
                     if req.get(key) is not None:
-                        req[key] = nemo_sampler_integer(key, req[key])
+                        req[key] = nemo_sampler_value(key, req[key])
             if self.headers.get("X-Abyss-Timings") != "1":
                 return req
             request_id = self.headers.get("X-Abyss-Request-ID", "")
@@ -2120,7 +2145,19 @@ SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max
                "uncensor")
 
 
-def nemo_sampler_integer(key, value):
+NEMO_SAMPLING = ("temperature", "top_p", "min_p", "top_k", "seed")
+
+
+def nemo_sampler_value(key, value):
+    if key in ("temperature", "top_p", "min_p"):
+        # The worker reads these fields with std::stof. Reject overflow and
+        # subnormal values before starting an HTTP stream.
+        maximum = float.fromhex("0x1.fffffep127") if key == "temperature" else 1
+        if (type(value) not in (int, float) or not 0 <= value <= maximum or
+                (value == 0 and key == "top_p") or 0 < value < 2**-126):
+            bounds = {"temperature": ">= 0", "top_p": "in (0, 1]", "min_p": "in [0, 1]"}
+            raise ValueError(f"{key} must be a finite float32 number {bounds[key]}")
+        return float(value)
     maximum = 262144 if key == "top_k" else (1 << 64) - 1
     if type(value) is not int or not 0 <= value <= maximum:
         raise ValueError(f"{key} must be an integer between 0 and {maximum}")
@@ -2142,6 +2179,8 @@ def clean_shared_defaults(d, *, nemo=False) -> dict:
             if effort_level(value) is None:
                 raise ValueError("reasoning_effort: none, low, high or max")
             value = effort_level(value)
+        elif nemo and key in NEMO_SAMPLING:
+            value = nemo_sampler_value(key, value)
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -2151,8 +2190,6 @@ def clean_shared_defaults(d, *, nemo=False) -> dict:
         elif key == "min_p":                            # the Chat's Min-p (the Creative preset's 0.05)
             if not number or not 0 <= value < 1:
                 raise ValueError("min_p: 0 <= min_p < 1")
-        elif nemo and key in ("top_k", "seed"):
-            value = nemo_sampler_integer(key, value)
         elif key == "top_k":
             if not number or value != int(value) or not 0 <= value <= 64:
                 raise ValueError("top_k: an integer 0..64 (0: no top-k, the whole vocabulary)")
@@ -2197,7 +2234,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         if value is None:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "temperature":
+        if cfg.get("checkpoint") == "nemochonk" and key in NEMO_SAMPLING:
+            try:
+                out[key] = nemo_sampler_value(key, value)
+            except ValueError as exc:
+                raise SystemExit(f"[mantic] config sampling.{exc}") from exc
+        elif key == "temperature":
             if not number or value < 0:
                 raise SystemExit(f"[mantic] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)
@@ -2209,11 +2251,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or not 0 <= value <= 1:
                 raise SystemExit(f"[mantic] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
-        elif cfg.get("checkpoint") == "nemochonk" and key in ("top_k", "seed"):
-            try:
-                out[key] = nemo_sampler_integer(key, value)
-            except ValueError as exc:
-                raise SystemExit(f"[mantic] config sampling.{exc}") from exc
         elif key == "top_k":
             if not number or value != int(value) or not 0 <= value <= 64:
                 raise SystemExit(f"[mantic] config sampling.top_k={value!r}: the sampled path takes 0 (no top-k: the "

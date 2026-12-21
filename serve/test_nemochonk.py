@@ -1,4 +1,5 @@
 """NemoChonk's dispatch, API and safety boundaries. No GPU is needed."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -13,7 +14,7 @@ import mantic_config as config
 from serve.engine import ManticEngine
 from serve.frontend import anthropic_to_messages, openai_to_messages
 from serve.nemochonk import NemoParser, NemoTemplate, Tekken, ordered_results
-from serve.server import (MockEngine, Service, anthropic_collect, anthropic_events, clean_shared_defaults,
+from serve.server import (CTX_SLACK, MockEngine, Service, anthropic_collect, anthropic_events, clean_shared_defaults,
                           openai_chunks, openai_collect, sampling_defaults_from_config, serve)
 from tools import nemochonk, prepare_assets, setup_model
 
@@ -118,6 +119,19 @@ class Configuration(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     sampling_defaults_from_config(dict(checkpoint="nemochonk", sampling={key: value}))
 
+    def test_floating_sampler_defaults(self):
+        for key in ("temperature", "top_p", "min_p"):
+            for value in (True, "0", -1, float("inf"), float("nan"), 1e-42, 10**400,
+                          0 if key == "top_p" else 1e40):
+                bad = {key: value}
+                with self.assertRaises(ValueError):
+                    clean_shared_defaults(bad, nemo=True)
+                with self.assertRaises(SystemExit):
+                    sampling_defaults_from_config(dict(checkpoint="nemochonk", sampling=bad))
+        valid = dict(temperature=0, top_p=1, min_p=1)
+        self.assertEqual(clean_shared_defaults(valid, nemo=True), valid)
+        self.assertEqual(sampling_defaults_from_config(dict(checkpoint="nemochonk", sampling=valid)), valid)
+
     def test_result_order(self):
         calls = dict(role="assistant", tool_calls=[dict(id="A"), dict(id="B")])
         a = dict(role="tool", tool_call_id="A", content="rain")
@@ -157,6 +171,14 @@ class Streaming(unittest.TestCase):
         p.feed('{"x":')
         self.assertFalse(p.finish())
 
+    def test_invalid_json_numbers_and_unicode(self):
+        for bad in ("NaN", "Infinity", "-Infinity", "1e999", r'"\ud800"'):
+            parser = NemoParser([{"name": "clock"}])
+            parser.feed("[TOOL_CALLS]clock[ARGS]")
+            parser.feed('{"nested":[' + bad + ']}')
+            self.assertFalse(parser.finish())
+            self.assertTrue(parser.invalid_call)
+
     def test_disabled_or_unavailable_tool_emits_no_structured_delta(self):
         for tools in (None, [{"name": "clock"}]):
             p = NemoParser(tools)
@@ -181,6 +203,45 @@ class LocalTokenizer(unittest.TestCase):
             raise unittest.SkipTest("local Tekken v15 vocabulary absent")
         cls.tok = Tekken(folder / "tekken.json")
         cls.tpl = NemoTemplate(folder / "chat_template.jinja")
+
+    def test_segment_cache(self):
+        from copy import copy
+        from collections import OrderedDict
+        tok = copy(self.tok)
+        tok._segments = OrderedDict()
+        tok._segment_bytes = 0
+        tok.segment_budget = 32768
+        text = " café🧠" * 250
+        expected = tok.encode_plain(text)
+        rendered = "[THINK]" + text + "[/THINK]"
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda _: tok.encode(rendered, True), range(12)))
+        self.assertEqual(results, [[34, *expected, 35]] * 12)
+        self.assertEqual(len(tok._segments), 1)
+        results[0].clear()
+        self.assertEqual(tok.encode(rendered, True), results[1])
+        for i in range(10):
+            suffix = text + str(i)
+            self.assertEqual(tok.encode(suffix, True), tok.encode_plain(suffix))
+        self.assertNotIn(text, tok._segments)
+        self.assertLessEqual(tok._segment_bytes, tok.segment_budget)
+        self.assertEqual(tok._segment_bytes, sum(size for _, size in tok._segments.values()))
+
+    def test_stops_at_channel_boundaries(self):
+        for script, stop, expected in (("[THINK]why[/THINK]ok", "[", "ok"),
+                                       ("helloX[TOOL_CALLS]clock[ARGS]{}", "XYZ", "helloX"),
+                                       ("🧠X[THINK]why[/THINK]YZ", "XYZ", "🧠XYZ"),
+                                       ("hello[ordinary]", "[", "hello"),
+                                       ("helloX", "XYZ", "helloX")):
+            svc = Service(MockEngine(self.tok, [script + "</s>"]), self.tok, self.tpl)
+            tools = [dict(name="clock")]
+            ids, thinking, _ = svc.prepare([dict(role="user", content="test")], tools, {}, 64)
+            for stream in (False, True):
+                args = svc, dict(stop=[stop], stream=stream), ids, thinking, tools, 64, threading.Event()
+                msg = openai_collect(openai_chunks(*args))["choices"][0]["message"]
+                self.assertEqual(msg["content"], expected)
+                content = anthropic_collect(anthropic_events(*args))["content"]
+                self.assertEqual("".join(c.get("text", "") for c in content), expected)
 
     def test_followup_with_forced_tool(self):
         svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl)
@@ -209,10 +270,13 @@ class LocalTokenizer(unittest.TestCase):
         tools = [dict(name="clock")]
         ids, thinking, _ = svc.prepare([dict(role="user", content="time")], tools, {}, 64)
         args = svc, {}, ids, thinking, tools, 64, threading.Event()
-        calls = openai_collect(openai_chunks(*args))["choices"][0]["message"]["tool_calls"]
+        choice = openai_collect(openai_chunks(*args))["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        calls = choice["message"]["tool_calls"]
         self.assertEqual([x["function"]["arguments"] for x in calls], ["{}"])
         msg = anthropic_collect(anthropic_events(*args))
         self.assertEqual([x["input"] for x in msg["content"]], [{}])
+        self.assertEqual(msg["stop_reason"], "end_turn")
 
     def test_budget_and_fitting(self):
         svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl, fit_max_tokens=True)
@@ -226,6 +290,23 @@ class LocalTokenizer(unittest.TestCase):
         self.assertTrue(thinking)
         svc.engine.max_context = len(ids) + 8 + 4
         self.assertFalse(svc.prepare(messages, None, {}, 64)[1])
+
+    def test_short_prompt_reuse_and_context_edge(self):
+        svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl, fit_max_tokens=True)
+        messages = [dict(role="user", content="long prompt " * 512)]
+        for effort in ("high", "low", "max"):
+            kwargs = dict(reasoning_effort=effort)
+            short = svc.prepare(messages, None, kwargs, 5)[0]
+            normal = svc.prepare(messages, None, kwargs, 6)[0]
+            self.assertEqual(short, normal + [34, 35])
+        normal = svc.prepare(messages, None, {}, 6)[0]
+        svc.engine.max_context = len(normal) + CTX_SLACK + 1
+        for limit in (1, 5, 64, None):
+            ids, thinking, fitted = svc.prepare(messages, None, {}, limit)
+            self.assertFalse(thinking)
+            self.assertEqual(ids[-2:], [34, 35])
+            self.assertLessEqual(len(ids) + CTX_SLACK + fitted, svc.engine.max_context)
+            self.assertGreaterEqual(fitted, limit if limit in (1, 5) else 1)
 
     def test_parallel_results_in_both_dialects(self):
         svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl)
@@ -328,6 +409,11 @@ class LocalTokenizer(unittest.TestCase):
                             if line.startswith(b"data:") and b"[DONE]" not in line]
                 return json.load(response)
 
+        for key, bad in (("temperature", "0"), ("temperature", -1), ("top_p", True), ("top_p", 0), ("min_p", 2)):
+            for path in ("chat/completions", "messages"):
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    post(path, stream=True, **{key: bad})
+                self.assertEqual(err.exception.code, 400)
         choice = post("chat/completions")["choices"][0]
         self.assertEqual(choice["message"]["content"], "54")
         self.assertEqual(choice["message"]["reasoning_content"], "check")

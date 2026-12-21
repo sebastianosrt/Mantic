@@ -1,10 +1,13 @@
 """Tekken v15 and the NemoChonk chat and streaming formats."""
 import base64
+from collections import OrderedDict
 import functools
 import heapq
 import json
 from pathlib import Path
 import re
+import sys
+import threading
 
 import regex
 
@@ -12,6 +15,8 @@ from serve.frontend import ChatTemplate, Event, ToolCall
 
 
 class Tekken:
+    segment_budget = 32 << 20
+
     def __init__(self, path):
         data = json.loads(Path(path).read_bytes())
         cfg = data["config"]
@@ -31,6 +36,9 @@ class Tekken:
             self.rank[b] = len(special) + v["rank"]
             self.raw.append(b)
         self._cached = functools.lru_cache(maxsize=32768)(self._bpe)
+        self._segments = OrderedDict()
+        self._segment_bytes = 0
+        self._segment_lock = threading.Lock()
 
     def _bpe(self, b):
         if b in self.rank:
@@ -63,9 +71,31 @@ class Tekken:
 
     def encode_plain(self, text):
         ids = []
-        for m in self.pattern.finditer(text):
+        for m in self.pattern.finditer(text, concurrent=False):
             word = m[0].encode()
             ids.extend(self._cached(word) if len(word) <= 256 else self._bpe(word))
+        return ids
+
+    def _segment(self, text):
+        # Cache only whole plain spans between template controls. A different
+        # suffix can change regex boundaries and merges within the last word.
+        if not 1024 <= len(text) <= 1 << 20:
+            return self.encode_plain(text)
+        with self._segment_lock:
+            hit = self._segments.get(text)
+            if hit is not None:
+                self._segments.move_to_end(text)
+                return hit[0]
+        ids = tuple(self.encode_plain(text))
+        # IDs reference the tokenizer's existing rank values.
+        size = sys.getsizeof(text) + sys.getsizeof(ids)
+        with self._segment_lock:
+            if size <= self.segment_budget and text not in self._segments:
+                while len(self._segments) >= 64 or self._segment_bytes + size > self.segment_budget:
+                    _, (_, old_size) = self._segments.popitem(last=False)
+                    self._segment_bytes -= old_size
+                self._segments[text] = ids, size
+                self._segment_bytes += size
         return ids
 
     def encode(self, text, parse_special=False):
@@ -73,10 +103,10 @@ class Tekken:
             return self.encode_plain(text)
         ids, start = [], 0
         for match in self.special_re.finditer(text):
-            ids.extend(self.encode_plain(text[start:match.start()]))
+            ids.extend(self._segment(text[start:match.start()]))
             ids.append(self.special[match[0]])
             start = match.end()
-        ids.extend(self.encode_plain(text[start:]))
+        ids.extend(self._segment(text[start:]))
         return ids
 
     def token_bytes(self, i):
@@ -154,6 +184,13 @@ class NemoParser:
         self.state = "content"
         self.call = None
         self.buf = []
+        self.invalid_call = False
+
+    def is_control(self, token):
+        return ((token == 34 and self.state == "content") or
+                (token == 35 and self.state == "reasoning") or
+                (token == 9 and self.state != "reasoning") or
+                (token == 32 and self.state == "name"))
 
     def feed(self, text, *, token=None, think_end=False):
         if token is None and text.startswith("[TOOL_CALLS]") and not self.buf:
@@ -196,12 +233,18 @@ class NemoParser:
         call, raw = self.call, "".join(self.buf)
         self.call, self.buf = None, []
         if not call:
+            if self.state in ("name", "discard"):
+                self.invalid_call = True
             return []
         try:
             args = json.loads(raw)
-        except ValueError:
-            return []
-        if not isinstance(args, dict) or not call.name:
+            # Reject nonfinite constants, exponent overflow and lone surrogates
+            # even in nested values before acknowledging a streamed call.
+            json.dumps(args, allow_nan=False, ensure_ascii=False).encode()
+            if not isinstance(args, dict) or not call.name:
+                raise ValueError("invalid tool call")
+        except (ValueError, RecursionError):
+            self.invalid_call = True
             return []
         call.arguments = args
         return [Event("tool_call", call=call)]
