@@ -139,6 +139,10 @@ void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         int T, int C, cudaStream_t stream,
                         __nv_bfloat16* conv_hist = nullptr);
 
+void nc_gdp_prompt(const __nv_bfloat16* fused, __nv_bfloat16* out,
+                   __nv_bfloat16* state, const __nv_bfloat16* weights,
+                   __nv_bfloat16* gate, int rows, const SequenceSpan* span, cudaStream_t stream);
+
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,

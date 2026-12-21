@@ -189,6 +189,25 @@ struct Cadence {
     double block_ms[11][40]{};
     double decode_ms[5]={0,32,55,72,90};
     int cursor=0;
+    bool expedited=false;
+    // At most one short continuation may jump ahead before the next
+    // normal round-robin turn. Keep the displaced prompt at the cursor.
+    int next(std::span<const int> remaining, std::span<const double> finish_ms,
+             double allowance) {
+        int first=-1, quick=-1, n=remaining.size();
+        for (int i=0;i<n;++i) {
+            int j=(cursor+i)%n;
+            if (!remaining[j]) continue;
+            if (first<0) first=j;
+            if (finish_ms[j]>=0 && finish_ms[j]<=allowance &&
+                (quick<0 || finish_ms[j]<finish_ms[quick])) quick=j;
+        }
+        expedited=!expedited && quick>=0 && quick!=first;
+        if (expedited) return quick;
+        if (first>=0) cursor=(first+1)%n;
+        return first;
+    }
+
     int budget(int n,int mean_context,bool reading) const {
         // Keep short contexts and most pairs in a single eight-row GEMV.
         // When another slot is reading, leave room for a ~60 ms MoE layer.
@@ -205,11 +224,14 @@ struct Cadence {
         double cost=block_ms[group][layer];
         return cost ? cost*rows/(1<<group) : 4+.1*rows;
     }
+    double allowance(int decoders,double slice) const {
+        return decoders ? std::min(slice,135-decode_ms[decoders]) : slice;
+    }
     bool yield(int decoders,int next,int rows,double elapsed,double slice) const {
         if (!decoders) return false;
         // Preserve the measured cadence of a single bulk MoE block
         // while allowing adjacent cheap layers to share its slice.
-        double budget=std::min(slice,135-decode_ms[decoders]);
+        double budget=allowance(decoders,slice);
         if (rows>=256) budget=std::min(budget,45.);
         return elapsed+estimate(next,rows)>budget;
     }

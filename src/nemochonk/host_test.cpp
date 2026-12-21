@@ -178,6 +178,18 @@ void check_grouping() {
     }
     assert(index==10);
     assert(group_by_width(nullptr,0,nullptr)==Widths{});
+
+    int mask[80], ids[80]{};
+    for (int i=0;i<80;++i) mask[i]=2*i+1;
+    std::vector<Group> remote;
+    uint8_t mapped[1]{};
+    assert(lend_groups(jobs,10,remote,mapped,ids,mask)==9);
+    assert(remote.size()==1 && remote[0].w==mapped && remote[0].count==8);
+    for (int j=0;j<8;++j) assert(remote[0].slots[j]==10*j);
+    for (int j=0;j<80;++j) assert(mask[j]==2*j+(j%10!=0));
+    for (int j=0;j<9;++j) assert(jobs[j].output==8*(j+1));
+    assert(lend_groups(jobs,9,remote,mapped,ids,mask)==9);
+    assert(remote.size()==1);
 }
 
 void check_demand() {
@@ -201,6 +213,14 @@ void check_demand() {
     assert(demand.observe(loads,slots,1)[0].incoming==-1);
     slots.fill(-1);
     assert(demand.observe(loads,slots,1)[0].incoming==-1);
+    loads[1]=0;
+    auto fill=demand.observe(loads,slots,3,1);
+    assert(fill[0].incoming==7 && fill[0].outgoing<0 && fill[1].incoming<0);
+    assert(fill[0].victim(slots,0,1)==0 && fill[0].victim(slots,0,0)<0);
+    slots[7]=0;
+    assert(fill[0].victim(slots,1,2)<0);
+    auto next=demand.decode(loads,slots,true,true);
+    assert(next.incoming==3 && next.victim(slots,1,2)==1);
     slots.fill(0);
     assert(demand.observe(loads,slots,1)[0].incoming==-1);
 }
@@ -248,6 +268,17 @@ void check_replacements() {
     assert(demand.decode(loads,slots,true).incoming==-1);
     for (int i=0;i<256;++i) demand.decode({},slots,false);
     assert(demand.recent[8]==0);
+    auto fill=demand.decode(loads,slots,true,true);
+    assert(fill.incoming==8 && fill.victim(slots,0,1)==0);
+    assert(fill.victim(slots,1,1)==-1 && fill.victim(slots,0,0)==-1);
+    slots[8]=0;
+    assert(fill.victim(slots,1,2)==-1);
+    slots.fill(-1);
+    loads[9]=3;
+    demand.observe(loads,slots,3,2);
+    auto warm=demand.observe(loads,slots,3,2);
+    assert(warm[0].incoming==9 && warm[1].incoming==8 && warm[2].incoming==-1);
+    assert(warm[0].victim(slots,0,2)==0 && warm[1].victim(slots,1,2)==1);
 }
 
 void check_scheduler() {
@@ -300,6 +331,15 @@ void check_scheduler() {
     assert(schedule.yield(2,3,512,49,65));
     schedule.decode_ms[2]=100;
     assert(schedule.yield(2,3,64,35,65));
+    int left[]={4096,24,0,45};
+    double cost[]={-1,12,-1,50};
+    assert(schedule.next(left,cost,45)==1);
+    assert(schedule.next(left,cost,45)==0);
+    assert(schedule.next(left,cost,45)==1);
+    assert(schedule.next(left,cost,10)==3);
+    assert(schedule.next(left,cost,45)==1);
+    assert(schedule.next(left,cost,45)==0);
+    assert(schedule.next({}, {},45)==-1);
     assert(schedule.bucket(1)==0 && schedule.bucket(1024)==10);
 }
 
@@ -355,6 +395,15 @@ void check_sampling() {
     std::vector<float> logits(262144, -100.f);
     logits[65536] = logits[262143] = 4;
     logits[0] = 3;
+    NcSamplingParams sample{1,1,.005f,0};
+    float edge=nc_min_cutoff(4,sample);
+    for (int k:{0,64,65,262144}) {
+        sample.top_k=k;
+        assert(nc_shortlist_complete(sample,4,std::nextafter(edge,-INFINITY)));
+        assert(nc_shortlist_complete(sample,4,edge)==(k==64));
+        assert(nc_shortlist_complete(sample,4,4)==(k==64));
+    }
+    assert(!nc_shortlist_complete({1,1,0,0},4,-100));
     NcSamplingDist dist;
     nc_sampling_dist(logits.data(), logits.size(), {1, 1, .01f, 0}, dist);
     assert(dist.ids == std::vector<int>({65536, 262143, 0}));

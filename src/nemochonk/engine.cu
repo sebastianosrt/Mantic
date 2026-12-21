@@ -52,11 +52,13 @@ struct Block {
     BF *pre{}, *gate{}, *latent_down{}, *latent_up{}, *routed_norm{};
     uint8_t* host{};
     const uint8_t* mapped{};
-    int moe=-1;
+    int moe=-1, loaded=0;
     std::array<int,E> slot{}, order{};
     Demand demand;
-    cudaGraphExec_t graphs[2*(W+1)]{};
+    cudaGraphExec_t graphs[2*(W+1)+max_sessions]{};
+    cudaGraphExec_t merges[W+1]{};
     ~Block() {
+        for (auto g:merges) if (g) cudaGraphExecDestroy(g);
         for (auto g:graphs) if (g) cudaGraphExecDestroy(g);
         if (host) munmap(host,layer_bytes);
     }
@@ -149,7 +151,12 @@ struct Model final : Engine {
     cublasHandle_t blas{};
     cudaEvent_t routed{}, promoted{};
     cudaEvent_t marks[41]{};
+    // Separate prompt uploads from the critical path returning remote routes.
+    // Two pinned banks are sufficient even when alternating between slots.
     uint8_t* promotion=nullptr;
+    int promote_bank=0;
+    cudaEvent_t reusable[2]{};
+    cudaStream_t returns{};
     // Queue copies in layer order. Only the first consumer of each new
     // expert waits on its event. Alternate banks until the round fence.
     static constexpr int pace=4, max_pending=(28+pace-1)/pace;
@@ -207,18 +214,45 @@ struct Model final : Engine {
     bool verify=false;
     std::string error;
 
+    // Diagnostic only. Collect the last layer's CUDA intervals after
+    // the next routing fence, so timing adds no per-layer device waits.
+    struct Timing {
+        long layers=0, full=0, jobs=0;
+        double route=0, start=0, hip=0, upload=0, local=0, join=0;
+    } profile[2];
+    cudaEvent_t ticks[3]{};
+    Timing* pending_timing=nullptr;
+    void collect() {
+        if (!pending_timing) return;
+        float ms;
+        check(cudaEventElapsedTime(&ms,ticks[0],ticks[1]));
+        pending_timing->local+=ms;
+        check(cudaEventElapsedTime(&ms,ticks[1],ticks[2]));
+        pending_timing->join+=ms;
+        pending_timing=nullptr;
+    }
+
     explicit Model(const Options& o):opts(o) {}
     ~Model() override {
         cudaStreamSynchronize(s);
         if (opts.benchmark)
             fprintf(stderr,"[nemo] bulk CUDA routes %lu/%lu, promotions %lu (%lu bytes)\n",
                     bulk_hits,bulk_routes,swaps,swaps*expert_bytes);
+        if (opts.profile) {
+            for (auto& t:profile)
+                fprintf(stderr,"[nemo] %s layers=%ld full_groups=%ld/%ld host_ms route=%.2f start=%.2f hip_wait=%.2f upload_wait=%.2f cuda_ms local=%.2f join=%.2f\n",
+                        &t==profile ? "prefill" : "verify",t.layers,t.full,t.jobs,
+                        t.route,t.start,t.hip,t.upload,t.local,t.join);
+            for (auto e:ticks) if (e) cudaEventDestroy(e);
+        }
         for (auto event:marks) if (event) cudaEventDestroy(event);
         if (copies) {
             cudaStreamSynchronize(copies);
             cudaStreamDestroy(copies);
             if (opts.benchmark) fprintf(stderr,"[nemo] decode updates %lu\n",updates);
         }
+        if (returns) cudaStreamDestroy(returns);
+        for (auto event:reusable) if (event) cudaEventDestroy(event);
         for (auto event:uploaded) if (event) cudaEventDestroy(event);
         if (promoted) cudaEventDestroy(promoted);
         helper.reset();
@@ -399,14 +433,16 @@ struct Model final : Engine {
     }
 
     static constexpr size_t rank_bytes=28*expert_bytes;
-    void refill(int limit) {
+    void refill(int limit,bool warming=false) {
         while (int(hot.size())<target_slots && limit-->0) {
             uint8_t* dest=nullptr;
             check(cudaMalloc(&dest,rank_bytes));
-            for (auto& b:blocks) if (b.host) {
+            // Warm at startup. During serving, fill new space from actual
+            // demand through the normal, bounded asynchronous upload path.
+            if (!copies || warming) for (auto& b:blocks) if (b.host) {
                 int id=b.order[hot.size()];
                 check(cudaMemcpy(dest+b.moe*expert_bytes,b.host+id*expert_bytes,expert_bytes,cudaMemcpyHostToDevice));
-                b.slot[id]=hot.size();
+                b.slot[id]=b.loaded++;
             }
             hot.push_back(dest);
         }
@@ -448,7 +484,7 @@ struct Model final : Engine {
         require(free>size_t(2)<<30,"insufficient VRAM for expert cache");
         capacity=free-(size_t(1)<<30);
         resize(sessions[0],1);
-        refill(E);
+        refill(E,true);
     }
 
     // Benchmark-only pressure injection for exercising spills on short prompts.
@@ -460,7 +496,8 @@ struct Model final : Engine {
         size_t budget=std::min(capacity,cache_limit());
         target_slots=std::min<size_t>(E,(std::max(budget,kv_bytes)-kv_bytes)/rank_bytes);
         while (int(hot.size())>target_slots) {
-            for (auto& b:blocks) if (b.host) b.slot[b.order[hot.size()-1]]=-1;
+            for (auto& b:blocks) if (b.host && b.loaded==int(hot.size()))
+                b.slot[b.order[--b.loaded]]=-1;
             check(cudaFree(hot.back()));
             hot.pop_back();
         }
@@ -488,7 +525,7 @@ struct Model final : Engine {
         if (need==c.mapped) return;
         check(cudaStreamSynchronize(s));
         // A resize may release the destination rank before its layer runs.
-        if (copies && verify) check(cudaStreamSynchronize(copies));
+        if (copies) check(cudaStreamSynchronize(copies));
         c.mapped=need;
         auto extent=[&](NcVmmRange& kv,int pages,int j) {
             size_t bytes=size_t(pages)*4096*(j==2 ? 256 : 512);
@@ -595,11 +632,14 @@ struct Model final : Engine {
             require(arch && arch->str=="nemochonk","expected NemoChonk");
         }
         check(cudaEventCreateWithFlags(&routed,cudaEventDisableTiming));
+        if (opts.profile) for (auto& e:ticks) check(cudaEventCreate(&e));
         for (auto& event:marks) check(cudaEventCreate(&event));
         require(cublasCreate(&blas)==CUBLAS_STATUS_SUCCESS,"cuBLAS initialization failed");
         require(cublasSetStream(blas,s)==CUBLAS_STATUS_SUCCESS,"cuBLAS stream failed");
         if (opts.prefill=="ordered") {
-            promotion=arena.host<uint8_t>(Demand::limit*expert_bytes);
+            promotion=arena.host<uint8_t>(2*Demand::limit*expert_bytes);
+            check(cudaStreamCreateWithFlags(&returns,cudaStreamNonBlocking));
+            for (auto& event:reusable) check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
             decode_staging=arena.host<uint8_t>(2*max_pending*expert_bytes);
             for (auto& event:uploaded) check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
             check(cudaStreamCreateWithFlags(&copies,cudaStreamNonBlocking));
@@ -714,16 +754,20 @@ struct Model final : Engine {
         linear(normed,b.input,fused,18528,H);
         auto q=proj, k=q+rows*3072, v=k+rows*9216, gate=v+rows*4608;
         auto decay=gate+rows*1536, beta=decay+rows*24;
-        nc_split_6_bf16(fused,q,3072,k,9216,v,4608,gate,1536,decay,24,beta,72,rows,s);
         auto parents=verify ? proposal->parent : nullptr;
         auto cq=conv_out, ck=cq+rows*3072, cv=ck+rows*9216;
         int count=sequences>1 ? max_sessions : 1;
-        nc_gdp_conv1d_silu_qkv(q,cq,b.cstate,b.conv,3072,
-                              k,ck,b.cstate+3072*3,b.conv+3072*4,9216,
-                              v,cv,b.cstate+12288*3,b.conv+12288*4,4608,
-                              rows,s,verify ? b.chist : nullptr,
-                              verify ? b.chist+3072*3*W : nullptr,
-                              verify ? b.chist+12288*3*W : nullptr,parents,layout,count);
+        if (!verify && rows>=32) {
+            nc_gdp_prompt(fused,conv_out,b.cstate,b.conv,gate,rows,layout,s);
+        } else {
+            nc_split_6_bf16(fused,q,3072,k,9216,v,4608,gate,1536,decay,24,beta,72,rows,s);
+            nc_gdp_conv1d_silu_qkv(q,cq,b.cstate,b.conv,3072,
+                                  k,ck,b.cstate+3072*3,b.conv+3072*4,9216,
+                                  v,cv,b.cstate+12288*3,b.conv+12288*4,4608,
+                                  rows,s,verify ? b.chist : nullptr,
+                                  verify ? b.chist+3072*3*W : nullptr,
+                                  verify ? b.chist+12288*3*W : nullptr,parents,layout,count);
+        }
         nc_gdp_recurrence(cq,ck,cv,decay,beta,b.decay,b.bias,b.state,recur,
                           rows,24,128,64,3,-1e30f,s,verify ? b.history : nullptr,true,true,parents,layout,count);
         nc_gdp_o_norm_gated(recur,gate,b.gated,gated,rows,24,64,eps,s);
@@ -754,10 +798,15 @@ struct Model final : Engine {
             nc_idx_k_cache_append(idx_kn+base*128,history,pos,n,128,s);
             auto paths=verify ? proposal->paths+base : nullptr;
             if (pos+n>sparse) {
-                for (int t=0;t<n;t+=tile)
+                for (int t=0;t<n;t+=tile) {
+                    int m=std::min(tile,n-t);
+                    int pitch=verify ? stride : pos+t+m;
                     nc_dsa_indexer_topk(idx_q+(base+t)*512,iw+(base+t)*4,history,
                                         scores+base*stride,idx+(base+t)*sparse,
-                                        pos+t,std::min(tile,n-t),4,128,sparse,s,nullptr,!verify,paths,stride);
+                                        pos+t,m,4,128,sparse,s,nullptr,!verify,paths,pitch);
+                    if (!verify)
+                        index::prompt_select<<<m,256,0,s>>>(scores,pitch,pos+t,idx+(base+t)*sparse);
+                }
             } else if (verify && !joint) {
                 short_paths<<<dim3(1,n),256,0,s>>>(paths,pos,idx+base*sparse);
             }
@@ -811,10 +860,11 @@ struct Model final : Engine {
     }
 
     void publish(Block& b,Demand::Swap change,int victim) {
-        auto old=std::find(b.order.begin()+hot.size(),b.order.end(),change.incoming);
+        auto old=std::find(b.order.begin()+b.loaded,b.order.end(),change.incoming);
         require(old!=b.order.end(),"invalid expert permutation");
         std::swap(*old,b.order[victim]);
-        b.slot[change.outgoing]=-1;
+        if (change.outgoing>=0) b.slot[change.outgoing]=-1;
+        else ++b.loaded;
         b.slot[change.incoming]=victim;
     }
 
@@ -822,7 +872,7 @@ struct Model final : Engine {
     // Draft and expert buffers are disjoint. The previous round is
     // complete before decode starts, including any interrupted prompt.
     void stage_decode(Block& b,const Demand::Counts& demand) {
-        auto change=b.demand.decode(demand,b.slot,b.moe%pace==phase);
+        auto change=b.demand.decode(demand,b.slot,b.moe%pace==phase,b.loaded<int(hot.size()));
         if (change.incoming<0) return;
         require(pending_count<max_pending,"too many pending expert swaps");
         auto data=decode_staging+(bank*max_pending+pending_count)*expert_bytes;
@@ -836,7 +886,7 @@ struct Model final : Engine {
         for (int i=0;i<pending_count;++i) {
             auto job=pending[i];
             auto& b=*job.block;
-            int victim=job.change.victim(b.slot);
+            int victim=job.change.victim(b.slot,b.loaded,hot.size());
             if (victim<0) continue;
             check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,job.data,expert_bytes,
                                   cudaMemcpyHostToDevice,copies));
@@ -850,7 +900,15 @@ struct Model final : Engine {
     }
 
     void finish(Block& b) {
+        auto& t=profile[verify];
+        auto stamp=opts.profile ? Clock::now() : Clock::time_point{};
         check(cudaEventSynchronize(routed));
+        if (opts.profile) {
+            ++t.layers;
+            t.route+=elapsed(stamp);
+            collect();
+            stamp=Clock::now();
+        }
         cpu.clear();
         hip.clear();
         cpu.reserve(rows*K);
@@ -882,6 +940,7 @@ struct Model final : Engine {
                     g->w=b.mapped+id*expert_bytes;
                 }
                 g->count=0;
+                g->output=0;
             }
             g->slots[g->count++]=r;
             g->single=verify || g->count==1;
@@ -900,6 +959,11 @@ struct Model final : Engine {
         int transferred=rows*K;
         offsets.resize(rows*K);
         if (ordered) {
+            if (!verify && rows>=128 && !remote_only) {
+                int kept=lend_groups(jobs,count,hip,b.mapped,host.ids,mask);
+                if (learn) bulk_hits-=(count-kept)*group_size;
+                count=kept;
+            }
             transferred=0;
             for (auto& g:hip) {
                 g.output=transferred;
@@ -907,6 +971,12 @@ struct Model final : Engine {
             }
         }
         if (!hip.empty()) helper->start(hip.data(),hip.size(),host.latent,rows,ordered,verify);
+        if (opts.profile) {
+            t.start+=elapsed(stamp);
+            t.jobs+=count;
+            for (int j=0;j<count;++j) t.full+=jobs[j].count==group_size;
+            check(cudaEventRecord(ticks[0],s));
+        }
         if (awaiting[b.moe]) {
             check(cudaStreamWaitEvent(s,uploaded[b.moe],0));
             awaiting[b.moe]=false;
@@ -922,6 +992,7 @@ struct Model final : Engine {
             else if (bulk) launch_grouped(resident,counts.data(),device.latent,sum,rows,inter,local,s);
             else launch_experts(resident,count,width,device.latent,inter,local,s,ordered);
         }
+        if (opts.profile) check(cudaEventRecord(ticks[1],s));
         // Sort the merge mask while both GPUs are working. Sorting the
         // route/group list would change which operations use isolated math.
         if (!verify && rows>1) for (int r=0;r<rows*K;++r) {
@@ -937,19 +1008,23 @@ struct Model final : Engine {
             int index=ordered && !(mask[i]&1) ? offsets[route] : route;
             mask[i]|=index<<16;
         }
-        if (verify && copies && !opts.compare_placement && hot.size()>=8) stage_decode(b,demand);
+        if (verify && copies && !opts.compare_placement && (hot.size()>=8 || b.loaded<int(hot.size()))) stage_decode(b,demand);
         // A victim with no routes can be replaced while local experts
         // run. Otherwise wait for the last local reader on the compute
         // stream. Publish all changes before any resize or staging reuse.
         const int budget=Demand::budget(transferred,rows*K);
-        auto changes=learn ? b.demand.observe(demand,b.slot,budget) : Demand::Changes{};
+        auto changes=learn ? b.demand.observe(demand,b.slot,budget,int(hot.size())-b.loaded) : Demand::Changes{};
         int uploads=0;
+        if (opts.profile) stamp=Clock::now();
+        if (changes[0].incoming>=0) check(cudaEventSynchronize(reusable[promote_bank]));
+        if (opts.profile) t.upload+=elapsed(stamp);
         for (auto change:changes) {
             if (change.incoming<0) break;
-            int victim=b.slot[change.outgoing];
-            auto data=promotion+uploads++*expert_bytes;
+            int victim=change.victim(b.slot,b.loaded+uploads,hot.size());
+            require(victim>=0,"invalid prompt upload slot");
+            auto data=promotion+(promote_bank*Demand::limit+uploads++)*expert_bytes;
             std::memcpy(data,b.host+change.incoming*expert_bytes,expert_bytes);
-            if (demand[change.outgoing]) {
+            if (change.outgoing>=0 && demand[change.outgoing]) {
                 check(cudaEventRecord(promoted,s));
                 check(cudaStreamWaitEvent(copies,promoted,0));
             }
@@ -958,24 +1033,43 @@ struct Model final : Engine {
         }
         check(cudaMemcpyAsync(local_mask,mask,rows*K*4,cudaMemcpyHostToDevice,s));
         cpu_experts(cpu.data(),cpu.size(),host.latent,cpu_inter.data(),cpu_out,opts.threads);
+        if (opts.profile) stamp=Clock::now();
         if (!hip.empty()) helper->finish(cpu_out);
-        if (uploads) check(cudaStreamSynchronize(copies));
+        if (opts.profile) t.hip+=elapsed(stamp);
+        if (uploads) {
+            // Publish the slot now. The next reader in this layer waits for
+            // uploaded, and resize fences copies before freeing any rank.
+            check(cudaEventRecord(uploaded[b.moe],copies));
+            check(cudaEventRecord(reusable[promote_bank],copies));
+            awaiting[b.moe]=true;
+            promote_bank^=1;
+        }
         for (int i=0;i<uploads;++i) {
             auto change=changes[i];
-            int victim=b.slot[change.outgoing];
+            int victim=change.victim(b.slot,b.loaded,hot.size());
             publish(b,change,victim);
             ++swaps;
         }
         if (!hip.empty() || !cpu.empty()) {
             // The next layer's routed event is downstream of this wait,
             // so both the remote buffer and its host staging can be reused.
-            auto transfer=ordered && rows>=64 ? copies : s;
+            auto transfer=ordered && rows>=64 ? returns : s;
             check(cudaMemcpyAsync(remote,cpu_out,transferred*L*4,cudaMemcpyHostToDevice,transfer));
             if (transfer!=s) {
                 check(cudaEventRecord(promoted,transfer));
                 check(cudaStreamWaitEvent(s,promoted,0));
             }
         }
+        if (opts.profile) {
+            check(cudaEventRecord(ticks[2],s));
+            pending_timing=&t;
+        }
+        if (verify && opts.graphs)
+            replay(b.merges[rows],[&]{ merge(b); });
+        else merge(b);
+    }
+
+    void merge(Block& b) {
         sum_routes<<<dim3(3,rows),256,0,s>>>(local,remote,local_mask,device.weight,sum);
         nc_rmsnorm_f32_to_bf16(sum,b.routed_norm,latent,rows,L,eps,s);
         linear(latent,b.latent_up,extra,H,L);
@@ -987,21 +1081,26 @@ struct Model final : Engine {
         gather_embeddings<<<dim3(3,rows),128,0,s>>>(emb,token_ids,input);
         nc_embed_to_wide_streams(input,wide,rows,H,3,s);
     }
+    template<class F>
+    void replay(cudaGraphExec_t& exec,F capture) {
+        if (!exec) {
+            cudaGraph_t graph;
+            check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+            capture();
+            check(cudaStreamEndCapture(s,&graph));
+            check(cudaGraphInstantiate(&exec,graph,0));
+            check(cudaGraphDestroy(graph));
+        }
+        check(cudaGraphLaunch(exec,s));
+    }
+
     void block(int i) {
         auto& b=blocks[i];
-        if (verify && opts.graphs && b.state) {
-            // Graphs refer to a stable device descriptor, never to the
-            // particular slots or parents in the first captured batch.
-            auto& exec=b.graphs[rows+(sequences>1 ? W+1 : 0)];
-            if (!exec) {
-                cudaGraph_t graph;
-                check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
-                begin(b,i,true);
-                check(cudaStreamEndCapture(s,&graph));
-                check(cudaGraphInstantiate(&exec,graph,0));
-                check(cudaGraphDestroy(graph));
-            }
-            check(cudaGraphLaunch(exec,s));
+        // Verification uses stable packed scratch. Each prompt slot owns
+        // its residual, and DMTP never needs the optional DFlash tap copies.
+        if (opts.graphs && b.state && (verify || (dmtp && rows==opts.chunk))) {
+            int id=verify ? rows+(sequences>1 ? W+1 : 0) : 2*(W+1)+batch[0]->id;
+            replay(b.graphs[id],[&]{ begin(b,i,true); });
         } else begin(b,i,false);
         if (b.host) finish(b);
     }
@@ -1040,8 +1139,8 @@ struct Model final : Engine {
     }
     int best[W];
     bool shortlist(const Session& c) const {
-        int k=c.job->request.sampling.top_k;
-        return c.sampling && k>0 && k<=64;
+        auto& sp=c.job->request.sampling;
+        return c.sampling && ((sp.top_k>0 && sp.top_k<=64) || sp.min_p>0);
     }
     void prepare(int count,bool greedy,bool compact) {
         if (greedy) {
@@ -1055,9 +1154,10 @@ struct Model final : Engine {
         auto list=top.host+row*64;
         require(list->id>=0,"nonfinite target logits");
         auto& sp=c.req().sampling;
-        float cut=sp.min_p>0 ? list->value+sp.temp*std::log(sp.min_p) : -1e30f;
+        float cut=nc_min_cutoff(list->value,sp);
+        int limit=sp.top_k ? std::min(sp.top_k,64) : 64;
         std::vector<std::pair<float,int>> items;
-        for (int j=0;j<sp.top_k && list[j].value>=cut;++j)
+        for (int j=0;j<limit && list[j].value>=cut;++j)
             items.emplace_back(list[j].value,list[j].id);
         if (items.empty()) return list->id;
         NcSamplingDist d;
@@ -1066,7 +1166,9 @@ struct Model final : Engine {
     }
     void draw(Session& c,int row) {
         auto& req=c.req();
-        if (opts.check_rows || (c.sampling && !shortlist(c))) {
+        const auto* list=top.host+row*64;
+        bool compact=shortlist(c) && nc_shortlist_complete(req.sampling,list[0].value,list[63].value);
+        if (opts.check_rows || (c.sampling && !compact)) {
             logit_row.resize(V);
             check(cudaMemcpyAsync(logit_row.data(),logits+row*V,V*4,cudaMemcpyDeviceToHost,s));
             check(cudaStreamSynchronize(s));
@@ -1085,7 +1187,7 @@ struct Model final : Engine {
         if (!req.forced.empty()) c.pending=req.forced[c.stats.generated];
         else if (c.thinking && req.budget>0 && c.thought>=req.budget) c.pending=35;
         else if (!c.sampling) c.pending=best[row];
-        else if (shortlist(c)) {
+        else if (compact) {
             if (opts.check_rows) {
                 auto rng=c.rng;
                 int ref=nc_sample_logits(logit_row.data(),V,req.sampling,rng);
@@ -1307,6 +1409,7 @@ struct Model final : Engine {
         check(cudaGetLastError());
         check(cudaStreamSynchronize(s));
         if (timing) observe();
+        if (opts.profile) collect();
         c.pos+=rows;
         c.layer=0;
         double ms=elapsed(c.start);
@@ -1377,10 +1480,8 @@ struct Model final : Engine {
             Proposal proposed[max_sessions]{};
             upload_decode();
             if (dmtp) {
-                for (int i=0;i<drafts;++i) {
-                    dmtp->propose(inputs[i],proposed[i]);
-                    anchored[map[i]]=inputs[i].count>0;
-                }
+                dmtp->propose(inputs,drafts,proposed);
+                for (int i=0;i<drafts;++i) anchored[map[i]]=inputs[i].count>0;
             } else draft.propose(inputs,drafts,emb,draft_head,proposed);
             for (int j=0;j<drafts;++j) plans[map[j]]=proposed[j];
         } else {
@@ -1445,6 +1546,7 @@ struct Model final : Engine {
             }
         } else draft.absorb(commits,n);
         check(cudaStreamSynchronize(s));
+        if (opts.profile) collect();
         double total=elapsed(before), verify_ms=elapsed(verify_start);
         schedule.decode_ms[n]=.8*schedule.decode_ms[n]+.2*total;
         for (int j=0;j<n;++j) {
@@ -1478,14 +1580,27 @@ struct Model final : Engine {
             if (!c.more()) complete(c);
             else if (c.decoding) ++active;
         }
-        for (int i=0;i<opts.parallel;++i) {
-            int j=(schedule.cursor+i)%opts.parallel;
+        int remaining[max_sessions]{};
+        double finish_ms[max_sessions]{};
+        for (int j=0;j<opts.parallel;++j) {
             auto& c=sessions[j];
             if (!c.job || c.decoding) continue;
-            schedule.cursor=(j+1)%opts.parallel;
+            remaining[j]=int(c.req().prompt.size())-c.pos;
+            finish_ms[j]=-1;
+            // Only expedite a cached extension with a single block left.
+            if (!c.stats.reused || remaining[j]>opts.chunk) continue;
+            int m=c.layer ? c.chunk :
+                prompt_block(std::span<const int>(c.req().prompt).subspan(c.pos),opts.chunk).rows;
+            if (m!=remaining[j]) continue;
+            double ms=0;
+            for (int l=c.layer;l<40;++l) ms+=schedule.estimate(l,m);
+            finish_ms[j]=ms;
+        }
+        int j=schedule.next({remaining,size_t(opts.parallel)},finish_ms,schedule.allowance(active,opts.slice));
+        if (j>=0) {
+            auto& c=sessions[j];
             prefill(c,active,incoming);
             if (!c.more()) complete(c);
-            break;
         }
         // At this dispatch boundary no slot is being admitted. resize()
         // fences outstanding work before unmapping KV or moving a spill.
@@ -1494,7 +1609,7 @@ struct Model final : Engine {
             if (keep<c.mapped) resize(c,keep*4096);
         }
         // Repopulate one rank per dispatch after a long sequence is replaced.
-        if (int(hot.size())<target_slots) refill(1);
+        if (int(hot.size())<target_slots) refill(1,opts.compare_placement);
     }
 };
 }

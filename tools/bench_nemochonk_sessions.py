@@ -76,8 +76,10 @@ class Bench:
         ids = [1, 3] + (body * (pad // len(body) + 1))[:pad] + list(suffix)
         self.serial += 1
         if self.sampling != "mixed":
-            sampled = self.sampling == "sampled"
+            sampled = self.sampling in ("sampled", "default")
         sampler = f"temperature=0.8 top_p=0.96 top_k=40 min_p=0.005 seed={42+agent}" if sampled else "temperature=0"
+        if self.sampling == "default":
+            sampler = f"temperature=1 top_p=1 top_k=0 min_p=0.005 seed={42+agent}"
         return dict(rid=str(self.serial), agent=agent, length=length, sampled=sampled, times=[], tokens=[],
                     limit=tokens, sampler=sampler, options=options,
                     ids_sha256=hashlib.sha256(np.asarray(ids, dtype="<i4")).hexdigest(),
@@ -485,8 +487,9 @@ def main():
     build.add_argument("--staged", action="store_true")
     build.add_argument("--binary-dir", type=Path, help="frozen engine and HIP helper under the checkout")
     parser.add_argument("--arrivals", action="store_true", help="submit a new prompt while other sessions decode")
-    parser.add_argument("--sampling", choices=("mixed", "greedy", "sampled"), default="mixed",
-                        help="sampler mix for throughput, sustained or capacity")
+    parser.add_argument("--sampling", choices=("mixed", "greedy", "sampled", "default"), default="mixed",
+                        help="sampler for throughput, sustained, capacity or parity (default uses unbounded top_k)")
+    parser.add_argument("--profile", action="store_true", help="log native MoE timings to engine.log")
     parser.add_argument("--document", type=Path, help="use a plain UTF-8 prompt body for throughput, sustained or parity")
     parser.add_argument("--compare-placement", action="store_true", help="run plain controls entirely on Radeon for MoE")
     parser.add_argument("--cache-mib", type=int, help="cap the dynamic RTX budget to test host spill")
@@ -500,8 +503,8 @@ def main():
         args.lengths = args.lengths or DEFAULT_LENGTHS[args.suite]
         if len(set(args.lengths)) != len(args.lengths):
             parser.error("Use --repeats for repeated lengths")
-    elif args.sampling != "mixed":
-        parser.error("--sampling requires throughput, sustained or capacity")
+    elif args.sampling != "mixed" and args.suite != "parity":
+        parser.error("--sampling requires throughput, sustained, capacity or parity")
     if args.document and args.suite not in ("throughput", "parity", "sustained"):
         parser.error("--document requires --suite throughput, sustained or parity")
     if args.export_controls and args.suite not in ("parity", "anchor"):
@@ -523,6 +526,8 @@ def main():
     if args.suite not in ("solo", "anchor", "spill", "throughput") and sessions != 4:
         parser.error("The concurrency benchmark requires four configured sessions")
     native = cfg["args"].copy()
+    if args.profile:
+        native.append("--profile")
     native[native.index("--parallel") + 1] = str(sessions)
     if args.compare_placement and args.suite != "parity":
         parser.error("--compare-placement requires --suite parity")

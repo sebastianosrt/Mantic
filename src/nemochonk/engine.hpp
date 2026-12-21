@@ -18,7 +18,7 @@ struct Options {
     bool compare_placement=false;
     bool quantize=false;
     bool use_dmtp() const { return drafter.ends_with(".strata"); }
-    bool graphs=true, benchmark=false, check_rows=false;
+    bool profile=false, graphs=true, benchmark=false, check_rows=false;
 };
 struct Request {
     std::vector<int> prompt, forced;

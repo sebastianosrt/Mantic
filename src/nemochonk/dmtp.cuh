@@ -15,7 +15,7 @@ struct Dmtp {
     virtual ~Dmtp()=default;
     virtual MtpState* state(int slot)=0;
     virtual void absorb(int slot,int start,const int* ids,const BF* hidden,int rows,bool anchored=false)=0;
-    virtual void propose(const DraftInput& input,Proposal& result)=0;
+    virtual void propose(const DraftInput* inputs,int count,Proposal* results)=0;
 };
 std::unique_ptr<Dmtp> load_dmtp(Arena&,const std::string&,cudaStream_t,cublasHandle_t,
                                 const BF*,Matrix,int,int,bool);

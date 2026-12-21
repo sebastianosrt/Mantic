@@ -51,14 +51,14 @@ __device__ inline float ordered_clamp(float v) {
 // Transpose each 32-value activation block once into the lane order
 // already used for intermediate values. No arithmetic or rounding.
 template<class T>
-__global__ void tile_latent(const T* input, float4* tiled) {
+__global__ void tile_latent(const T* input, ushort4* tiled) {
     int t=blockIdx.x*blockDim.x+threadIdx.x;
     const auto* x=input+(t/8)*32+t%8;
     auto read=[&](int i) {
-        if constexpr (sizeof(T)==2) return __uint_as_float(unsigned(x[i])<<16);
-        else return x[i];
+        if constexpr (sizeof(T)==2) return x[i];
+        else return uint16_t(__float_as_uint(x[i])>>16);
     };
-    tiled[t]=make_float4(read(0),read(8),read(16),read(24));
+    tiled[t]=make_ushort4(read(0),read(8),read(16),read(24));
 }
 
 template<bool down,int batch,bool exact=false,bool checking=false>
@@ -104,12 +104,20 @@ __global__ void mx_rows(const Group* __restrict__ jobs, const float* __restrict_
             for (int j=0; j<batch; ++j) {
                 if (!exact && j>=job.count) break;
                 int slot=job.slots[j];
-                auto in=input+(down ? slot : slot/10)*width+(i+u)*32;
+                int offset=(down ? slot : slot/10)*width+(i+u)*32;
                 // The up kernel writes four partials for the same lane
                 // together. The down kernel reads them in one transaction.
                 float4 x;
-                if constexpr (down || exact) x=reinterpret_cast<const float4*>(in)[lane];
-                else x=make_float4(in[lane],in[lane+8],in[lane+16],in[lane+24]);
+                if constexpr (exact) {
+                    const auto* compact=reinterpret_cast<const uint16_t*>(input)+offset;
+                    auto a=reinterpret_cast<const uint2*>(compact)[lane];
+                    x=make_float4(__uint_as_float(a.x<<16),__uint_as_float(a.x&0xffff0000u),
+                                  __uint_as_float(a.y<<16),__uint_as_float(a.y&0xffff0000u));
+                } else {
+                    auto in=input+offset;
+                    if constexpr (down) x=reinterpret_cast<const float4*>(in)[lane];
+                    else x=make_float4(in[lane],in[lane+8],in[lane+16],in[lane+24]);
+                }
                 if (single) {
                     float dot=fmaf(w1,x.y,w0*x.x);
                     dot=fmaf(w2,x.z,dot);
@@ -145,7 +153,11 @@ __global__ void mx_rows(const Group* __restrict__ jobs, const float* __restrict_
 #ifdef __HIPCC__
             if constexpr (down && exact) dst=job.output+j;
 #endif
-            output[dst*(down ? 768 : 4096)+col]=v;
+            // The up result was rounded above. Preserve its high bits
+            // exactly while halving bulk intermediate traffic.
+            if constexpr (!down && exact)
+                reinterpret_cast<uint16_t*>(output)[dst*4096+col]=__float_as_uint(v)>>16;
+            else output[dst*(down ? 768 : 4096)+col]=v;
         }
     }
 }
@@ -210,7 +222,7 @@ __global__ void vector_rows(const Group* jobs, const float* input, float* output
 template<bool checking=false,class T,class Stream>
 void launch_grouped(const Group* jobs, const int* counts, const T* x, float* tiled,
                     int rows, float* hidden, float* y, Stream stream) {
-    tile_latent<<<rows,192,0,stream>>>(x,reinterpret_cast<float4*>(tiled));
+    tile_latent<<<rows,192,0,stream>>>(x,reinterpret_cast<ushort4*>(tiled));
     auto launch = [&]<int B>() {
         int n=counts[B];
         if (!n) return;

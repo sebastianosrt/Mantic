@@ -10,10 +10,6 @@ namespace strata::nemochonk {
 namespace {
 using Candidates = std::vector<std::pair<float, int>>;
 
-float cutoff(float peak, const NcSamplingParams& sp) {
-    return sp.min_p > 0 ? peak + sp.temp * std::log(sp.min_p) : -1e30f;
-}
-
 // Runtime dispatch keeps the sampler usable by host tests on older CPUs.
 // Visit qualifying lanes in token-ID order, including ties.
 __attribute__((target("avx2")))
@@ -32,7 +28,7 @@ float filter_avx2(const float* logits, int V, const NcSamplingParams& sp, Candid
     float lanes[8];
     _mm256_storeu_ps(lanes, best);
     float peak = *std::max_element(lanes, lanes + 8);
-    const auto cut = _mm256_set1_ps(cutoff(peak, sp));
+    const auto cut = _mm256_set1_ps(nc_min_cutoff(peak, sp));
     for (int i = 0; i < V; i += 8) {
         auto row = _mm256_loadu_ps(logits + i);
         unsigned mask = _mm256_movemask_ps(_mm256_cmp_ps(row, cut, _CMP_GE_OQ));
@@ -80,7 +76,7 @@ float nc_sample_candidates(const float* logits, int V, const NcSamplingParams& s
             if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite target logits");
             peak = std::max(peak, logits[i]);
         }
-        const float cut = cutoff(peak, sp);
+        const float cut = nc_min_cutoff(peak, sp);
         for (int i = 0; i < V; ++i)
             if (logits[i] >= cut) out.emplace_back(logits[i], i);
     }

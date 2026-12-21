@@ -27,6 +27,14 @@ class Replay(Bench):
 
 
 class TestSessionRates(unittest.TestCase):
+    def test_default_sampler_applies_to_controls_and_joint_requests(self):
+        bench = Replay(None, [])
+        bench.sampling = "default"
+        for sampled in (False, True):
+            req = bench.request(2, 128, 16, sampled=sampled)
+            self.assertTrue(req["sampled"])
+            self.assertIn("temperature=1 top_p=1 top_k=0 min_p=0.005 seed=44", req["line"])
+
     def test_arrival_counts_through_last_completion(self):
         events = [(i / 4, "@1 T 42") for i in range(1, 9)]
         events.extend([(2.5, "@2 BLOCK 0 1"), (3, "@1 T 42"),

@@ -20,6 +20,7 @@ Options parse(int argc,char** argv) {
         if (k=="--serve") continue;
         if (k=="--check-rows") { o.check_rows=true; continue; }
         if (k=="--compare-placement") { o.compare_placement=true; continue; }
+        if (k=="--profile") { o.profile=true; continue; }
         if (k=="--benchmark") { o.benchmark=true; continue; }
         if (k=="--no-graphs") { o.graphs=false; continue; }
         require(++i<argc,"expected value for "+k);
@@ -42,6 +43,7 @@ Options parse(int argc,char** argv) {
         else if (k=="--dump") o.dump=v;
         else require(false,"unknown option "+k);
     }
+    require(!o.profile || o.benchmark,"profiling requires --benchmark");
     require(!o.check_rows || o.benchmark,"row comparisons require --benchmark");
     require(o.export_controls.empty() || o.check_rows,"control export requires --check-rows");
     require(!o.compare_placement || (o.check_rows && o.decode=="ordered"),

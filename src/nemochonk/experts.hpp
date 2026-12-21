@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace mantic::nemo {
 constexpr size_t matrix_bytes = 768*4096 / 32 * 17;
@@ -31,6 +32,35 @@ inline Widths group_by_width(const Group* jobs,int n,Group* sorted) {
     return counts;
 }
 
+// A full group reuses its weight loads. A partial group still has to
+// read an entire expert. Leave space on the Radeon for compulsory misses
+// and the transfer back to CUDA, then move only whole local groups.
+inline int lend_groups(Group* local,int count,std::vector<Group>& remote,
+                       const uint8_t* mapped,const int* ids,int* mask) {
+    int cost=0, busy=0;
+    for (int i=0;i<count;++i) cost+=local[i].count+2;
+    for (auto& g:remote) busy+=g.count+2;
+    // On the 3090 and 8060S a route costs about 3x as much remotely.
+    // Moving one group closes the gap by its cost on both devices.
+    constexpr int ratio=3;
+    int spare=(cost-ratio*busy)/((1+ratio)*(group_size+2));
+    if (spare<=0) return count;
+    int kept=0;
+    for (int i=0;i<count;++i) {
+        auto& g=local[i];
+        if (spare && g.count==group_size) {
+            remote.push_back(g);
+            remote.back().w=mapped+ids[g.slots[0]]*expert_bytes;
+            for (int r:g.slots) mask[r]&=~1;
+            --spare;
+        } else {
+            if (i!=kept) std::memcpy(local+kept,&g,sizeof(g));
+            ++kept;
+        }
+    }
+    return kept;
+}
+
 // Use separate popularity estimates for bulk prompts and verification.
 // Lower expert IDs break ties in both estimates.
 struct Demand {
@@ -38,15 +68,17 @@ struct Demand {
     Counts previous{}, recent{};
     struct Swap {
         int incoming=-1, outgoing=-1;
-        int victim(const Counts& slot) const {
-            return incoming>=0 && slot[incoming]<0 && outgoing>=0 ? slot[outgoing] : -1;
+        int victim(const Counts& slot,int used=0,int capacity=0) const {
+            if (incoming<0 || slot[incoming]>=0) return -1;
+            if (outgoing<0) return used<capacity ? used : -1;
+            return slot[outgoing];
         }
     };
 
     // The verification stream often visits a different set of experts.
     // Decay by 1/32 per round and cap correlated siblings at two votes.
     // A replacement needs two votes and twice the resident score.
-    Swap decode(const Counts& current,const Counts& slot,bool eligible) {
+    Swap decode(const Counts& current,const Counts& slot,bool eligible,bool room=false) {
         Swap pick;
         int high=0, low=INT32_MAX;
         for (int id=0;id<512;++id) {
@@ -55,6 +87,7 @@ struct Demand {
             if (slot[id]<0 && value>high) { high=value; pick.incoming=id; }
             if (slot[id]>=0 && value<low) { low=value; pick.outgoing=id; }
         }
+        if (room && high>=128) return {pick.incoming,-1};
         if (pick.outgoing<0 || high<256 || high<low*2) return {};
         return pick;
     }
@@ -68,7 +101,7 @@ struct Demand {
     }
     // Require high demand across two eligible prompt chunks. Pick
     // disjoint pairs, taking the strongest replacement first.
-    Changes observe(const Counts& current,const Counts& slot,int budget) {
+    Changes observe(const Counts& current,const Counts& slot,int budget,int room=0) {
         Changes changes{};
         Counts score;
         for (int id=0;id<512;++id)
@@ -81,10 +114,11 @@ struct Demand {
                 if (slot[id]<0 && score[id]>high) { high=score[id]; pick.incoming=id; }
                 if (slot[id]>=0 && score[id]<low) { low=score[id]; pick.outgoing=id; }
             }
-            if (pick.outgoing<0 || high<2*std::max(1,low)) break;
+            if (i<room && high>0) pick.outgoing=-1;
+            else if (pick.outgoing<0 || high<2*std::max(1,low)) break;
             changes[i]=pick;
             score[pick.incoming]=0;
-            score[pick.outgoing]=INT32_MAX;
+            if (pick.outgoing>=0) score[pick.outgoing]=INT32_MAX;
         }
         return changes;
     }

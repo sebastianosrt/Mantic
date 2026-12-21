@@ -2,6 +2,7 @@
 #include "runtime.cuh"
 #include "expert_kernel.cuh"
 #include "topk.cuh"
+#include "index.cuh"
 #include "s8.cuh"
 #include <numeric>
 #include <random>
@@ -22,6 +23,42 @@ void check_mx(Arena& arena) {
     compare_nibbles<<<256,256>>>(d);
     check(cudaMemcpy(&errors,d,sizeof(errors),cudaMemcpyDeviceToHost));
     require(!errors,"MXFP4 unpack differs from scalar layout");
+}
+
+void check_prompt_index(Arena& arena) {
+    constexpr int k=index::width, rows=6;
+    auto scores=arena.device<float>(rows*index::max_keys);
+    auto dst=arena.device<int>(rows*k);
+    std::mt19937 rng(1109);
+    for (int stride:{2051,4096,32769,262144}) {
+        std::vector<float> x(stride*rows);
+        for (int i=0;i<rows;++i) for (int j=0;j<stride;++j) {
+            float v=i==0 ? 1.f : i==1 ? (j%3 ? 0.f : -0.f) :
+                    i==2 ? float(rng()%5) : i==3 ? 1.f+(rng()%100)*1.e-6f :
+                    float(int(rng()%2000000)-1000000);
+            x[i*stride+j]=v;
+        }
+        check(cudaMemcpy(scores,x.data(),x.size()*4,cudaMemcpyHostToDevice));
+        index::prompt_select<<<rows,256>>>(scores,stride,stride-rows,dst);
+        int indices[rows*k];
+        check(cudaMemcpy(indices,dst,sizeof(indices),cudaMemcpyDeviceToHost));
+        for (int r=0;r<rows;++r) {
+            int n=stride-rows+r+1;
+            std::vector<int> order(n);
+            std::iota(order.begin(),order.end(),0);
+            auto key=[&](int i) {
+                unsigned v;
+                memcpy(&v,&x[stride*r+i],4);
+                return v>>31 ? ~v : v^0x80000000u;
+            };
+            std::partial_sort(order.begin(),order.begin()+std::min(n,k),order.end(),
+                              [&](int a,int b) { return key(a)==key(b) ? a<b : key(a)>key(b); });
+            order.resize(std::min(n,k));
+            std::sort(order.begin(),order.end());
+            order.resize(k,-1);
+            require(std::equal(order.begin(),order.end(),indices+r*k),"sparse prompt index differs");
+        }
+    }
 }
 
 void check_shortlist(Arena& arena) {
@@ -155,6 +192,7 @@ int main(int argc, char** argv) {
     Arena arena;
     check_mx(arena);
     check_greedy(arena);
+    check_prompt_index(arena);
     check_shortlist(arena);
     check_s8(arena);
     check_selector(arena);

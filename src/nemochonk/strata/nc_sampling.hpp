@@ -18,6 +18,17 @@ struct NcSamplingParams {
     int top_k = 0;         // 0 = off
 };
 
+inline float nc_min_cutoff(float peak, const NcSamplingParams& sp) {
+    return sp.min_p > 0 ? peak + sp.temp * std::log(sp.min_p) : -1e30f;
+}
+
+// For an uncapped or wider draw the last observed score must be strictly
+// below the inclusive min-p threshold. A tie may extend past the shortlist.
+inline bool nc_shortlist_complete(const NcSamplingParams& sp, float peak, float last) {
+    return (sp.top_k > 0 && sp.top_k <= 64) ||
+           (sp.min_p > 0 && last < nc_min_cutoff(peak, sp));
+}
+
 // The tokens the sampler can return, sorted by logit (descending), and their unnormalized weights.
 struct NcSamplingDist {
     std::vector<int> ids;

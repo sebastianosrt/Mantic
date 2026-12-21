@@ -1210,6 +1210,52 @@ void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_hist) {
     k_gdp_conv1d_silu<<<(C + 255) / 256, 256, 0, stream>>>(in, out, conv_state, conv_w, T, C, conv_hist);
 }
+// Feed the prompt convolution straight from the fused Nano projection.
+// Time tiles read their own three-row halo. Only the first tile accesses
+// persistent state, including the final three rows saved for the next chunk.
+__global__ void k_gdp_prompt(const __nv_bfloat16* fused, __nv_bfloat16* out,
+                             __nv_bfloat16* state, const __nv_bfloat16* weights,
+                             __nv_bfloat16* gate, int rows, const SequenceSpan* span) {
+    constexpr int stride=18528, channels=16896, tile=32;
+    int g=blockIdx.x*256+threadIdx.x, first=tile*blockIdx.y;
+    if (g>=channels) {
+        if (g>=stride) return;
+        int offset=g-channels;
+        int base=offset<1536 ? 0 : (offset<1560 ? 1536 : 1560);
+        int width=offset<1536 ? 1536 : (offset<1560 ? 24 : 72);
+        for (int t=first;t<min(rows,first+tile);++t)
+            gate[base*rows+t*width+offset-base]=fused[t*stride+g];
+        return;
+    }
+    int base=g<3072 ? 0 : (g<12288 ? 3072 : 12288);
+    int width=g<3072 ? 3072 : (g<12288 ? 9216 : 4608);
+    auto st=state+(span->slot*channels+g)*3;
+    auto w=weights+g*4;
+    float w0=nc_bf16_to_f32_dev(w[0]), w1=nc_bf16_to_f32_dev(w[1]);
+    float w2=nc_bf16_to_f32_dev(w[2]), w3=nc_bf16_to_f32_dev(w[3]);
+    float a[3];
+    #pragma unroll
+    for (int i=0;i<3;++i)
+        a[i]=nc_bf16_to_f32_dev(first ? fused[(first-3+i)*stride+g] : st[i]);
+    if (!first) {
+        #pragma unroll
+        for (int i=0;i<3;++i) st[i]=fused[(rows-3+i)*stride+g];
+    }
+    for (int t=first;t<min(rows,first+tile);++t) {
+        float x=nc_bf16_to_f32_dev(fused[t*stride+g]);
+        float y=fmaf(a[0],w0,fmaf(a[1],w1,fmaf(a[2],w2,x*w3)));
+        out[base*rows+t*width+g-base]=nc_f32_to_bf16_dev(d_silu(y));
+        a[0]=a[1]; a[1]=a[2]; a[2]=x;
+    }
+}
+
+void nc_gdp_prompt(const __nv_bfloat16* fused, __nv_bfloat16* out,
+                   __nv_bfloat16* state, const __nv_bfloat16* weights,
+                   __nv_bfloat16* gate, int rows, const SequenceSpan* span, cudaStream_t stream) {
+    k_gdp_prompt<<<dim3((18528+255)/256,(rows+31)/32),256,0,stream>>>(
+        fused,out,state,weights,gate,rows,span);
+}
+
 __global__ void k_gdp_conv1d_silu_qkv(
     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w, int dq,
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w, int dk,

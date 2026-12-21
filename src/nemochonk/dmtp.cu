@@ -212,7 +212,7 @@ struct DraftModel final : Dmtp {
         experts=pack.experts(a);
         slots=a.device<MtpState>(parallel);
         check(cudaMemsetAsync(slots,0,parallel*sizeof(MtpState),s));
-        hmeta=a.host<MtpRingMeta>(1);
+        hmeta=a.host<MtpRingMeta>(parallel);
         meta=a.device<MtpRingMeta>(1);
         x=a.device<BF>(2*H*chunk);
         input=a.device<BF>(2*H*chunk);
@@ -228,7 +228,7 @@ struct DraftModel final : Dmtp {
         shared=a.device<BF>(H);
         z=a.device<BF>(L);
         routed=a.device<BF>(H);
-        prev=a.device<BF>(H);
+        prev=a.device<BF>(parallel*H);
         ones=a.upload(std::vector<BF>(L,BF(1.f)).data(),L);
         router=a.device<float>(E);
         weights=a.device<float>(K);
@@ -252,7 +252,7 @@ struct DraftModel final : Dmtp {
         vals=a.device<float>(tiles*4);
         cand=a.device<int>(tiles*4);
         best=a.device<MtpProxyResult>(1);
-        host=a.host<MtpProxyResult>(1);
+        host=a.host<MtpProxyResult>(parallel);
         launch_mtp_proxy_pack_rows(head,nullptr,a.upload(list.data(),vocab),vocab,vocab_ids,codes,scale,s);
         check(cudaStreamSynchronize(s));
     }
@@ -283,8 +283,8 @@ struct DraftModel final : Dmtp {
         }
         check(cudaMemcpyAsync(c->last,hidden+(n-1)*H,H*sizeof(BF),cudaMemcpyDeviceToDevice,s));
     }
-    void step(MtpState* c) {
-        append(c,0,&meta->token,prev,nullptr,1);
+    void step(MtpState* c,BF* hidden) {
+        append(c,0,&meta->token,hidden,nullptr,1);
         s8.linear(norm,wq,q,1,I,H,s);
         launch_mtp_mqa_ring(q,c->keys,c->values,c->ks,c->vs,meta,0,0,1,ring,16,split,ml,att,s);
         s8.linear(att,wo,mix,1,H,I,s);
@@ -302,48 +302,69 @@ struct DraftModel final : Dmtp {
         sum_mtp<<<3,256,0,s>>>(routes,weights,sum);
         nc_rmsnorm_f32_to_bf16(sum,ones,z,1,L,eps,s);
         nc_bf16_linear(blas,z,up,routed,1,H,L,s);
-        launch_mtp_res3_rmsnorm(mix,shared,routed,out_norm,prev,1,H,eps,s);
-        launch_mtp_proxy_head(prev,head.code==DC_S8,head,vocab_ids,codes,scale,tiles,
+        launch_mtp_res3_rmsnorm(mix,shared,routed,out_norm,hidden,1,H,eps,s);
+        launch_mtp_proxy_head(hidden,head.code==DC_S8,head,vocab_ids,codes,scale,tiles,
                               rot,act,tm,tz,vals,cand,best,s);
     }
-    void propose(const DraftInput& in,Proposal& result) override {
-        auto c=state(in.slot);
-        check(cudaMemcpyAsync(prev,c->last,H*sizeof(BF),cudaMemcpyDeviceToDevice,s));
-        result.size=1;
-        result.ids[0]=in.token;
-        result.parent[0]=-1;
-        result.paths[0].rows[0]=0;
-        result.paths[0].size=1;
-        // Candidate probabilities affect only the proposal length. The
-        // target samples all returned tokens using its original sampler.
-        float joint=1;
-        for (int t=0;t<std::min(6,in.count);++t) {
-            int pos=in.pos+t;
-            *hmeta={pos,std::max(1,pos+1-ring+W),tiles,result.ids[t]};
-            check(cudaMemcpyAsync(meta,hmeta,sizeof(*meta),cudaMemcpyHostToDevice,s));
-            if (graphs) {
-                auto& exec=graph[in.slot];
-                if (!exec) {
-                    cudaGraph_t capture;
-                    check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
-                    step(c);
-                    check(cudaStreamEndCapture(s,&capture));
-                    check(cudaGraphInstantiate(&exec,capture,0));
-                    check(cudaGraphDestroy(capture));
-                }
-                check(cudaGraphLaunch(exec,s));
-            } else step(c);
-            check(cudaMemcpyAsync(host,best,sizeof(*best),cudaMemcpyDeviceToHost,s));
+    void launch(int slot) {
+        auto c=state(slot);
+        auto hidden=prev+slot*H;
+        if (!graphs) return step(c,hidden);
+        auto& exec=graph[slot];
+        if (!exec) {
+            cudaGraph_t capture;
+            check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+            step(c,hidden);
+            check(cudaStreamEndCapture(s,&capture));
+            check(cudaGraphInstantiate(&exec,capture,0));
+            check(cudaGraphDestroy(capture));
+        }
+        check(cudaGraphLaunch(exec,s));
+    }
+
+    // Batch the host decision across independent chains at each depth.
+    // GPU scratch is shared in stream order. Only the recurrent readout
+    // and the pinned commands/results must survive to the next depth.
+    void propose(const DraftInput* inputs,int count,Proposal* results) override {
+        float joint[4]{1,1,1,1};
+        int limit[4]{};
+        for (int i=0;i<count;++i) {
+            auto& in=inputs[i];
+            auto& root=results[i];
+            root.size=1;
+            root.ids[0]=in.token;
+            root.parent[0]=-1;
+            root.paths[0].rows[0]=0;
+            root.paths[0].size=1;
+            limit[i]=std::min(6,in.count);
+            if (limit[i]) check(cudaMemcpyAsync(prev+in.slot*H,state(in.slot)->last,H*sizeof(BF),
+                                                cudaMemcpyDeviceToDevice,s));
+        }
+        for (int t=0;;++t) {
+            bool any=false;
+            for (int i=0;i<count;++i) if (t<limit[i]) {
+                any=true;
+                int pos=inputs[i].pos+t;
+                hmeta[i]={pos,std::max(1,pos+1-ring+W),tiles,results[i].ids[t]};
+                check(cudaMemcpyAsync(meta,hmeta+i,sizeof(*meta),cudaMemcpyHostToDevice,s));
+                launch(inputs[i].slot);
+                check(cudaMemcpyAsync(host+i,best,sizeof(*best),cudaMemcpyDeviceToHost,s));
+            }
+            if (!any) break;
             check(cudaStreamSynchronize(s));
-            if (host->tok<0 || host->tok>=V || !(host->prob>=.18f)) break;
-            int r=result.size++;
-            result.ids[r]=host->tok;
-            result.parent[r]=t;
-            result.paths[r]=result.paths[t];
-            result.paths[r].rows[r]=r;
-            result.paths[r].size=r+1;
-            joint*=host->prob;
-            if (joint<.39f || host->tok==2) break;
+            for (int i=0;i<count;++i) if (t<limit[i]) {
+                auto& h=host[i];
+                auto& result=results[i];
+                if (h.tok<0 || h.tok>=V || !(h.prob>=.18f)) { limit[i]=0; continue; }
+                int r=result.size++;
+                result.ids[r]=h.tok;
+                result.parent[r]=t;
+                result.paths[r]=result.paths[t];
+                result.paths[r].rows[r]=r;
+                result.paths[r].size=r+1;
+                joint[i]*=h.prob;
+                if (joint[i]<.39f || h.tok==2) limit[i]=0;
+            }
         }
     }
 };
