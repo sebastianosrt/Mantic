@@ -47,9 +47,12 @@ The API accepts reasoning levels `none`, `low`, `high` and `max`. The default
 is high. It streams reasoning, text and structured tool calls. The client
 executes tools and sends results back. Image inputs are unsupported.
 
-Give each parallel tool call a distinct ID and include that ID on its result.
+Give each parallel tool call a distinct nonempty string ID and include
+that ID on its result. A single call and result may both omit the ID.
+Tool names must be distinct and have no surrounding whitespace.
 The API puts results in call order before rendering the positional Tekken
-format. It rejects missing, duplicate or unmatched associations. A named tool
+format. It rejects missing, duplicate or unmatched associations. Control
+spellings in tool names, schema keys and argument keys remain text. A named tool
 choice restricts the response to that tool. Disabling tools suppresses calls.
 The collected response includes only complete JSON objects. Streaming clients
 should wait for a successful tool finish before acting on argument deltas.

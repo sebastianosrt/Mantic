@@ -122,6 +122,8 @@ def ordered_results(messages):
     i = 0
     while i < len(messages):
         message = messages[i]
+        if message.get("role") not in ("assistant", "tool", "user", "system"):
+            raise ValueError("unsupported NemoChonk message role")
         if message["role"] == "tool":
             raise ValueError("tool result without a preceding call")
         ordered.append(message)
@@ -129,6 +131,8 @@ def ordered_results(messages):
         calls = message.get("tool_calls")
         if not calls:
             continue
+        if message["role"] != "assistant" or not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
+            raise ValueError("expected a list of assistant tool calls")
         start = i
         while i < len(messages) and messages[i]["role"] == "tool":
             i += 1
@@ -137,11 +141,14 @@ def ordered_results(messages):
             raise ValueError("expected one result for each tool call")
         ids = [call.get("id") for call in calls]
         # A single anonymous pair is unambiguous in the positional format.
-        if len(calls) == 1 and not ids[0] and not results[0].get("tool_call_id"):
+        result_ids = [result.get("tool_call_id") for result in results]
+        if len(calls) == 1 and ids[0] is None and result_ids[0] is None:
             ordered.extend(results)
             continue
-        by_id = {result.get("tool_call_id"): result for result in results}
-        if not all(ids) or len(set(ids)) != len(ids) or set(ids) != by_id.keys():
+        if not all(isinstance(i, str) and i.strip() for i in ids + result_ids):
+            raise ValueError("tool call IDs must be nonempty strings")
+        by_id = dict(zip(result_ids, results))
+        if len(set(ids)) != len(ids) or set(ids) != by_id.keys():
             raise ValueError("tool results must match distinct tool call IDs")
         ordered.extend(by_id[ident] for ident in ids)
     return ordered
@@ -152,8 +159,10 @@ def tool_names(tools):
     for tool in tools or ():
         fn = tool.get("function", tool) if isinstance(tool, dict) else None
         name = fn.get("name") if isinstance(fn, dict) else None
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("each tool must have a name")
+        if not isinstance(name, str) or not name or name.strip() != name:
+            raise ValueError("each tool must have a name without surrounding spaces")
+        if name in names:
+            raise ValueError("each tool must have a distinct name")
         names.add(name)
     return names
 

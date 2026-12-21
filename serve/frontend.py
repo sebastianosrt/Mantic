@@ -420,6 +420,25 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
+def _tool_id(dest, key, value, *, nemo):
+    # Dropping malformed IDs on both sides would turn a mismatched call
+    # and result into an apparently valid anonymous pair.
+    if nemo and value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ValueError("tool call IDs must be nonempty strings")
+    if isinstance(value, str) and value:
+        dest[key] = value
+
+
+def _history_call(name, arguments, *, nemo):
+    if nemo:
+        if not isinstance(name, str) or not name or name.strip() != name:
+            raise ValueError("tool calls require a nonempty name without surrounding spaces")
+        if arguments is not None and not isinstance(arguments, dict):
+            raise ValueError("tool arguments must be a JSON object")
+        json.dumps(arguments, allow_nan=False, ensure_ascii=False).encode()
+    return {"function": {"name": name, "arguments": arguments or {}}}
+
+
 def openai_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  dsv4 (ChatTemplate.dsv4):
     the request is for DeepSeek V4's template, which gets what its encoder reads (DSV4_PART_SEP above)."""
@@ -436,18 +455,22 @@ def openai_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) -> 
                                          else _text_of(content, sep))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if (dsv4 or nemo) and role == "tool" and isinstance(m.get("tool_call_id"), str) and m["tool_call_id"]:
-            out["tool_call_id"] = m["tool_call_id"]   # (the template orders parallel results by their calls)
+        if (dsv4 or nemo) and role == "tool":
+            _tool_id(out, "tool_call_id", m.get("tool_call_id"), nemo=nemo)
         if m.get("tool_calls"):
+            if nemo and (role != "assistant" or not isinstance(m["tool_calls"], list)):
+                raise ValueError("tool_calls must be a list on an assistant message")
             calls = []
             for c in m["tool_calls"]:
-                fn = c.get("function", c)
+                fn = c.get("function", c) if isinstance(c, dict) else None
+                if not isinstance(fn, dict):
+                    raise ValueError("expected a tool call object")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if (dsv4 or nemo) and isinstance(c.get("id"), str) and c["id"]:
-                    calls[-1]["id"] = c["id"]
+                calls.append(_history_call(fn.get("name"), args, nemo=nemo))
+                if dsv4 or nemo:
+                    _tool_id(calls[-1], "id", c.get("id"), nemo=nemo)
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -505,13 +528,17 @@ def anthropic_to_messages(req: dict, dsv4: bool = False, *, nemo: bool = False) 
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}}})
-                if (dsv4 or nemo) and isinstance(block.get("id"), str) and block["id"]:
-                    calls[-1]["id"] = block["id"]
+                if nemo and m["role"] != "assistant":
+                    raise ValueError("tool_use requires an assistant message")
+                calls.append(_history_call(block.get("name"), block.get("input"), nemo=nemo))
+                if dsv4 or nemo:
+                    _tool_id(calls[-1], "id", block.get("id"), nemo=nemo)
             elif kind == "tool_result":   # (its pictures too: a screenshot a tool took)
+                if nemo and m["role"] != "user":
+                    raise ValueError("tool_result requires a user message")
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"), sep)})
-                if (dsv4 or nemo) and isinstance(block.get("tool_use_id"), str) and block["tool_use_id"]:
-                    messages[-1]["tool_call_id"] = block["tool_use_id"]
+                if dsv4 or nemo:
+                    _tool_id(messages[-1], "tool_call_id", block.get("tool_use_id"), nemo=nemo)
         pictures = any(p["type"] == "image" for p in parts)
         if text or calls or reasoning or pictures:
             out = {"role": m["role"], "content": parts if pictures else sep.join(text)}

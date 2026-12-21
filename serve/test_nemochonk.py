@@ -279,6 +279,36 @@ class Configuration(unittest.TestCase):
         with self.assertRaises(ValueError):
             ordered_results([b])
 
+    def test_tool_history_validation_in_both_dialects(self):
+        def history(anthropic, ident=None, result=None, args=None, role="assistant"):
+            if anthropic:
+                use = dict(type="tool_use", id=ident, name="read", input=args)
+                reply = dict(type="tool_result", tool_use_id=result, content="ok")
+                messages = [dict(role=role, content=[use]), dict(role="user", content=[reply])]
+                convert = anthropic_to_messages
+            else:
+                call = dict(id=ident, function=dict(name="read", arguments=args))
+                messages = [dict(role=role, tool_calls=[call]), dict(role="tool", tool_call_id=result, content="ok")]
+                convert = openai_to_messages
+            return ordered_results(convert(dict(messages=messages), nemo=True)[0])
+
+        for anth in (True, False):
+            self.assertEqual(len(history(anth)), 2)
+            self.assertEqual(len(history(anth, "abc", "abc", {"x": 1})), 2)
+            for ident, result in ((1, 2), (False, None), ("a", "b"), ("", ""), ([], {})):
+                with self.assertRaises(ValueError):
+                    history(anth, ident, result)
+            for arguments in ([], 0, {"nan": float("nan")}):
+                with self.assertRaises(ValueError):
+                    history(anth, args=arguments)
+            with self.assertRaises(ValueError):
+                history(anth, role="user")
+        for tools in ([{"name": " x "}], [{"name": "x"}, {"function": {"name": "x"}}]):
+            with self.assertRaises(ValueError):
+                NemoParser(tools)
+        with self.assertRaises(ValueError):
+            ordered_results([{"role": "unsupported", "content": "text"}])
+
 
 class Streaming(unittest.TestCase):
     def test_control_tokens(self):
