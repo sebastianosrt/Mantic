@@ -162,6 +162,20 @@ void check_s8(Arena& arena) {
                     require(std::abs(dot-float(result[r*n+j]))<.12f,"S8_K dot product mismatch");
             }
         }
+
+        // Float outputs use the narrow DP4A kernels even above eight rows.
+        // Distinct inputs catch an incorrect offset in either plane or scale.
+        constexpr int rows=17;
+        for (int i=0;i<rows*k;++i) data[i]=float(int(rng()%31)-15)/64;
+        check(cudaMemcpy(x,data.data(),rows*k*sizeof(BF),cudaMemcpyHostToDevice));
+        auto out=arena.device<float>(rows*n);
+        float plain[rows*n], batch[rows*n];
+        for (int r=0;r<rows;++r) s8.linear(x+r*k,w,out+r*n,1,n,k,nullptr);
+        check(cudaMemcpy(plain,out,sizeof(plain),cudaMemcpyDeviceToHost));
+        check(cudaMemset(out,0xff,sizeof(batch)));
+        s8.linear(x,w,out,rows,n,k,nullptr);
+        check(cudaMemcpy(batch,out,sizeof(batch),cudaMemcpyDeviceToHost));
+        require(!memcmp(plain,batch,sizeof(batch)),"S8_K float batch differs from single rows");
     }
 }
 

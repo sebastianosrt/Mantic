@@ -29,6 +29,7 @@ void encode_s8(Matrix dst,const BF* data,size_t count,size_t offset) {
 }
 
 void S8::init(Arena& arena,int chunk) {
+    capacity=chunk;
     size_t size=size_t(chunk)*12288;
     hi=arena.device<int8_t>(size);
     lo=arena.device<int8_t>(size);
@@ -38,7 +39,8 @@ void S8::init(Arena& arena,int chunk) {
 template<class T>
 void S8::linear(const BF* x,Matrix w,T* y,int m,int n,int k,cudaStream_t stream) {
     using namespace s8kernels;
-    require(k%512==0 && k<=12288 && n%2==0,"unsupported S8_K shape");
+    require(m>0 && m<=capacity && k>0 && k%512==0 && k<=12288 && n>0 && n%2==0,
+            "unsupported S8_K shape");
     // Two signed activation planes for both paths. Verification always
     // uses the same DP4A reduction, even for the last row of a joint batch.
     pptrunk::k_pp_xq<true,false><<<(m*(k/128)+7)/8,256,0,stream>>>
@@ -51,17 +53,23 @@ void S8::linear(const BF* x,Matrix w,T* y,int m,int n,int k,cudaStream_t stream)
             return;
         }
     }
-    auto launch=[&]<int width>() {
-        const int grid=(n+7)/8;
-        if (k==3072)
-            sm86q::k_gemv_q8dg<3072,width,true><<<grid,256,0,stream>>>(w.codes,w.scales,hi,lo,scales,m,n,y);
-        else
-            sm86q::k_gemv_q8dg_gen<width,true><<<grid,256,0,stream>>>(w.codes,w.scales,hi,lo,scales,m,n,k,y);
-    };
-    if (m==1) launch.template operator()<1>();
-    else if (m==2) launch.template operator()<2>();
-    else if (m<=4) launch.template operator()<4>();
-    else launch.template operator()<8>();
+    // The FP32 output kernels write at most eight rows per launch.
+    for (int first=0;first<m;first+=8) {
+        int count=std::min(m-first,8), offset=first*k;
+        auto launch=[&]<int width>() {
+            const int grid=(n+7)/8;
+            if (k==3072)
+                sm86q::k_gemv_q8dg<3072,width,true><<<grid,256,0,stream>>>
+                    (w.codes,w.scales,hi+offset,lo+offset,scales+offset/128,count,n,y+first*n);
+            else
+                sm86q::k_gemv_q8dg_gen<width,true><<<grid,256,0,stream>>>
+                    (w.codes,w.scales,hi+offset,lo+offset,scales+offset/128,count,n,k,y+first*n);
+        };
+        if (count==1) launch.template operator()<1>();
+        else if (count==2) launch.template operator()<2>();
+        else if (count<=4) launch.template operator()<4>();
+        else launch.template operator()<8>();
+    }
 }
 template void S8::linear(const BF*,Matrix,BF*,int,int,int,cudaStream_t);
 template void S8::linear(const BF*,Matrix,float*,int,int,int,cudaStream_t);

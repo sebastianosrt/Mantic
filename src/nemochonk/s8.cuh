@@ -13,6 +13,7 @@ struct Matrix {
 struct S8 {
     int8_t *hi{}, *lo{};
     float *scales{};
+    int capacity{};
     void init(Arena&, int chunk);
     template<class T>
     void linear(const BF*, Matrix, T*, int m, int n, int k, cudaStream_t);
