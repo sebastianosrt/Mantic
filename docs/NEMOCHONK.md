@@ -127,6 +127,37 @@ within this model. This checks speculation against the same implementation.
 An independent GPU reference comparison and the session throughput results
 below cover only the original Preview model.
 
+## Optional S8_K weights
+
+Use `./mantic.sh --quantize` and select either NemoChonk model, or pass
+the flag directly when starting the service.
+
+```bash
+./mantic serve --model nemochonk --quantize
+./mantic serve --model nemochonk-derisked --quantize
+```
+
+Choose one command. The flag applies to the whole process. Check
+`precision` in `/health` for `bf16` or `s8_k`. To switch back, restart
+without the flag. The API model identifier and request parameters are
+unchanged. No converted pack is written. Each startup repeats the
+conversion from the pinned local files.
+
+After reconstruction of the target weights, the loader applies a
+normalized 128-point Walsh–Hadamard transform along input columns.
+Strata S8_K represents 256 weights with an FP16 scale, four unsigned
+subscales and 256 signed bytes. Mantic expands each subscale to FP32
+for the inner loop, using 1.0625 bytes per weight on the RTX. Prompt
+GEMMs use Ampere INT8 tensor cores. Verification uses DP4A with two
+signed activation planes and a fixed reduction order. Unused VRAM
+goes to the existing expert cache, which can still shrink as KV grows.
+
+The embedding lookup, router, latent projections, recurrent state,
+normalizations, MXFP4 experts, BF16 KV and DFlash2 retain their existing
+formats. The drafter keeps its BF16 output shortlist when the target
+head uses S8_K. This is a local conversion. Strata's separate Ultra pack
+and DMTP decoder are outside this mode.
+
 ## Concurrent conversations
 
 The picker and API use four sessions by default. Set `nemochonk_sessions` in
@@ -165,7 +196,7 @@ each unfinished chunk. A standalone prompt can seed layer timing estimates
 for later arrivals in the same row range. During decode, DFlash2 batches its projections across
 sessions. The target verifies their candidates together. Attention, convolution,
 recurrence, branch rollback, sampling and cancellation are isolated by request.
-The verifier reserves a root and at least one proposal per decoder, then
+The verifier reserves a root and at least one proposal per concurrent decoder, then
 allocates spare rows by observed acceptance. Its starting order rotates.
 Pairs normally share eight target rows. They can use twelve at a mean
 context of 196,608 tokens or more. Three or four decoders can use twelve
@@ -186,7 +217,7 @@ target verification shared with at least one other decoder.
 
 ## Execution
 
-* The CUDA coordinator keeps the BF16 dense weights, FP32 wide residuals and
+* By default the CUDA coordinator keeps the BF16 dense weights, FP32 wide residuals and
   recurrent state and the five-layer BF16 drafter on the RTX 3090. With
   multiple sessions, the embedding lookup uses mapped host memory to free
   1.5 GiB for inference. The target uses all 262,144 vocabulary entries.
@@ -212,7 +243,13 @@ target verification shared with at least one other decoder.
   BF16 latent rows to the Radeon and expands them to FP32 during the
   transpose. Only the computed FP32 routes come back. The final merge
   uses the original weight indices and reduction order. Keep the matching
-  engine and Radeon helper together. The interface is `nemo_helper_v4`.
+  engine and Radeon helper together. The interface is `nemo_helper_v5`.
+  The helper can return ordered routes directly into CUDA-pinned memory
+  when HIP accepts the registration. Otherwise it copies through its own
+  staging buffer. Sorting the merge mask overlaps expert execution.
+* The initial expert order uses fixed per-layer counts from a separate
+  source-code calibration. It contains no client history. The host still
+  groups resident verification routes before dispatching them to CUDA.
 * Each routed layer can replace up to five RTX experts per prompt chunk
   of at least 256 rows. A candidate's lower route count over two such
   chunks must reach twice the resident's higher count, with a minimum
@@ -250,6 +287,10 @@ target verification shared with at least one other decoder.
   the ring offset once for each contiguous 128-key partition.
   Draft prediction uses the first 65,536 head rows and a trained top-32
   pair selector. These bounds apply only to proposals.
+* Automatic decoding can copy a continuation of an exact six-token
+  suffix of the current request, or briefly probe target-only decoding
+  after costly misses. Copied candidates go through normal verification.
+  Only committed tokens enter the suffix index. A new job resets it.
 * The target checks a linear path or a best-first tree. Each row sees
   only its ancestors. After rejection, the engine restores recurrence and
   convolution state, compacts accepted KV rows and absorbs only committed
@@ -261,8 +302,10 @@ target verification shared with at least one other decoder.
   Long-context verification computes the sparse attention cutoff using
   parallel radix histograms and retains key order across partitions,
   even at tied scores.
-* Greedy verification reduces all rows with two CUDA launches. Sampling
-  filters candidates on the CPU with AVX2 when available. It uses a partial
+* Greedy verification reduces all rows with two CUDA launches. For top-k
+  from 1 through 64, CUDA returns the best 64 scores in stable token
+  order. The CPU applies the original filters, probability sums and
+  random draws. Other settings keep CPU selection with AVX2 when available. It uses a partial
   sort for small top-k lists and a stable radix sort for large sets.
   Ties follow token ID order. For sampling
   the target draws once from its full filtered distribution, then follows
@@ -340,6 +383,27 @@ speed counts only tokens between the last first token and the first last
 token of the active streams. Turns per minute include prompt work. The
 timings include native transport and exclude HTTP and tokenization.
 
+### Compare original and quantized scores
+
+The native benchmarks accept `--quantize`. Use `--check-rows` for exact
+speculative checks within a mode. Compare modes separately with the
+teacher-forced runner, using the staged executable by default. Allow
+about 16 GiB of temporary disk space under the checkout.
+
+```bash
+.venv/bin/python -m tools.score_nemochonk --quantize --out artifacts/preview-scores
+.venv/bin/python -m tools.score_nemochonk --quantize --model nemochonk-derisked --out artifacts/derisked-scores
+```
+
+The runner records at least 5,760 plain target draws per model, including
+EOS, on cold greedy and cached sampled tasks. It forces the same tokens
+through the converted model, checks the histories and cache hits, and
+compares full-vocabulary FP32 logits before filtering. The gate for each
+model is at least 98% top-1 agreement and mean KL(original || S8_K) at
+most 0.01 nats. NLL change is measured on the committed reference tokens.
+A positive change means the converted model assigned lower probability
+on average. Free-running answers can diverge after a single changed draw.
+
 ## Comparing staged NemoChonk builds
 
 Keep the executable and matching HIP library for each build in a separate
@@ -413,6 +477,97 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Optimized Preview build
+
+Engine `4024d355b9a0` and HIP helper `073573f43670` passed the host
+and device checks. On Preview, the default reproduced the earlier
+`116db8608d60` engine's 576 parity and 304 anchor rows byte for byte
+over the full vocabulary. Both modes passed their own speculative row
+checks, including concurrent sessions, cancellation, spill and recovery.
+The tests also compared the GPU shortlist sampler with the original CPU
+sampler and checked that the random streams stayed synchronized.
+
+The teacher-forced run measured 98.84% top-1 agreement, mean KL
+0.001587 nats and mean NLL change +0.001083 nats for S8_K relative to
+the default. Agreement was 98.85% across 3,735 fresh positions and
+98.83% across 3,661 cached positions. The four-session worker initially
+held 116 experts per routed layer in default mode and 151 in S8_K mode.
+The conversion covers the fused attention and GDP input matrices,
+their output projections, the dense and shared FFN matrices and the
+target vocabulary head. The Derisked loader supports the same flag.
+Its new GPU path has not been qualified.
+
+For the [4K agent comparison](../README.md#optimized-build-and-opt-in-s8_k),
+use the benchmark recipe below with `--length 4096` once per mode,
+adding `--quantize` for the S8_K run. Use `--staged` to test before
+installation. Keep each mode's outputs in a separate directory.
+
+### Mixed and long-context tests
+
+The solo test used a 131,072-token context and one session. It prefills
+each of the four 4K agent prompts once, then alternates target-only and
+automatic decoding for three passes at temperature zero with a 192-token
+limit. Rates count tokens after the first token, weighted by duration
+across the four prompts and then summarized by the median pass.
+
+| Build | Target-only tok/s | Automatic tok/s |
+| --- | ---: | ---: |
+| Previous | 64.65 | 70.53 |
+| Default | 64.73 | 76.46 |
+| S8_K | 84.89 | 87.90 |
+
+The `throughput` suite used periodic text, cold prompts, exact repeats,
+rendered follow-ups and a fresh prompt arriving after eight tokens from
+each of one to three decoders. It used 96-token limits, three repeats
+and mixed greedy and sampled sessions. The default matched the previous
+build on request identity, reuse, finish reasons and output tokens across
+all 93 groups. Each table entry below is the change in median follow-up
+turns/min compared with the previous build, in a single process per mode.
+S8_K can generate different answers and subsequent inputs.
+
+| Length | Mode | 1 session | 2 sessions | 3 sessions | 4 sessions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4K | Default | +2.2% | +0.6% | +1.5% | +2.4% |
+| 4K | S8_K | +14.0% | +10.9% | +8.7% | +2.6% |
+| 16K | Default | +0.9% | +12.4% | +9.8% | +0.3% |
+| 16K | S8_K | +13.9% | −0.2% | +7.8% | +14.2% |
+| 32K | Default | −1.5% | +13.0% | +6.5% | +12.0% |
+| 32K | S8_K | +8.8% | +38.1% | +22.0% | +7.3% |
+
+Default cached decode changed by −0.9% to +8.1% across the 12 cases.
+When a new prompt arrived, default turns/min changed by −0.7% to +2.9%.
+The largest gap observed on the existing streams rose from 98.5 to
+102.3 ms. For 16K–32K arrivals S8_K turns/min fell by 4.9–6.4%.
+The default and S8_K workers handled 84.2% and 88.7% of bulk routes on
+the RTX, respectively. More resident experts did not guarantee faster
+prompt processing. These single runs cannot resolve small differences
+from benchmark noise.
+
+The `capacity` suite grows four independent histories in a single pass,
+then reuses the full prompt for each measured generation. Each length
+gets one 64-token round with 1–4 simultaneous decoders. The following
+rates are aggregate tok/s while every active stream is generating.
+These runs measure cached decode under four-history memory pressure.
+The earlier fresh-prompt agent benchmark used different histories and
+a different sampling protocol.
+
+| Context per history | Mode | 1 session | 2 sessions | 3 sessions | 4 sessions |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 60K | Default | 63.11 | 88.61 | 110.37 | 127.59 |
+| 128K | Default | 61.84 | 88.84 | 95.39 | 109.90 |
+| 240K | Default | 55.59 | 67.49 | 79.09 | 92.24 |
+| 60K | S8_K | 67.83 | 91.01 | 120.28 | 128.64 |
+| 128K | S8_K | 74.43 | 92.02 | 103.38 | 108.23 |
+| 240K | S8_K | 64.52 | 78.74 | 92.45 | 106.74 |
+
+To repeat either suite, append `--quantize` for S8_K. Use distinct output
+directories for each invocation.
+
+```bash
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite throughput --lengths 4096 16384 32768 --arrivals --tokens 96 --repeats 3
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite capacity --lengths 60000 131072 245760 --tokens 64 --repeats 1
+```
 
 ## Installed build checks on 21 December 2026
 

@@ -82,6 +82,17 @@ use `nemochonk-derisked` in all three commands. The loader reads the four
 shards directly and uses the same DFlash2 files. Stop a detached server
 with `podman stop mantic` before switching models.
 
+Both variants accept [`--quantize`](docs/NEMOCHONK.md#optional-s8_k-weights).
+This converts selected BF16 target weights to Strata S8_K in memory at
+startup, keeping the MXFP4 experts and BF16 DFlash2. It changes scores
+and can change answers. The original weights remain the default on
+every launch.
+
+```bash
+./mantic check --model nemochonk --quantize
+./mantic serve --model nemochonk --quantize
+```
+
 The engine supports **four active sessions by default**, each with up to
 262,144 tokens including the reply. Set `nemochonk_sessions` to 1–4 to
 limit concurrency. Send the full history on each turn for prefix reuse.
@@ -232,7 +243,56 @@ See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ### NemoChonk Nano Preview session throughput
 
-Measured on 21 December 2026 with the installed Preview MXFP4_MOE GGUF,
+#### Optimized build and opt-in S8_K
+
+The Preview GGUF with DFlash2 ran on the RTX 3090 at 250 W and the
+Radeon 8060S. The new build used engine `4024d355b9a0` and helper
+`073573f43670`. Both modes used the same four coding prompts (4,083–4,147
+tokens), ten cached follow-ups with tool results and three synchronized
+decode rounds. Neither mode recorded a follow-up cache miss or a wait
+for a session.
+
+| Active sessions | Original turns/min | Default turns/min | S8_K turns/min | Original decode tok/s | Default decode tok/s | S8_K decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16.00 | 17.01 | 17.16 | 56.01 | 75.77 | 85.56 |
+| 2 | 20.29 | 21.16 | 21.25 | 96.33 | 113.44 | 123.58 |
+| 3 | 21.06 | 21.97 | 22.05 | 115.08 | 135.66 | 144.70 |
+| 4 | 22.22 | 23.17 | 23.99 | 119.23 | 135.42 | 146.51 |
+
+| Active sessions | Default first token, all sessions | S8_K first token, all sessions | Default prefill tok/s | S8_K prefill tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.47 s | 3.52 s | 1177.1 | 1160.7 |
+| 2 | 7.18 s | 6.86 s | 1139.5 | 1192.8 |
+| 3 | 10.83 s | 10.62 s | 1132.7 | 1154.9 |
+| 4 | 14.41 s | 14.12 s | 1138.8 | 1162.5 |
+
+The original column uses the three-run median below. Each new column
+is one run, so small differences can reflect run-to-run variation.
+Decode rates count tokens while every session is generating. Turns/min
+includes prompt processing and the actual answers. For example, the
+solo agent generated 1,751 tokens with the default weights and 2,102
+with S8_K. Generation length affects the number of turns completed.
+
+On 7,396 [teacher-forced positions](docs/NEMOCHONK.md#compare-original-and-quantized-scores),
+S8_K matched the original top token 98.84% of the time. Mean KL was
+0.00159 nats. The new default matched all 880 saved full-vocabulary
+score vectors exactly. These results cover Preview only.
+
+For solo greedy generation, the median across three passes over the
+four cached prompts was **76.46 tok/s by default** and **87.90 tok/s
+with S8_K**, up from 70.53 tok/s. This test configured a 128K window
+and one active session.
+
+On a separate repeated-text workload, S8_K improved cached decode
+by 2.9–24.6% over the previous build across 1–4 sessions. Fresh
+16K–32K prefill slowed by 5.7–6.3%. The default stayed within 0.5%
+of the previous prefill rates at those lengths. See the [mixed and
+long-context tests](docs/NEMOCHONK.md#mixed-and-long-context-tests)
+for timings and limits.
+
+#### Previous build across prompt lengths
+
+Measured on 21 December 2026 with the previous Preview MXFP4_MOE GGUF build,
 DFlash2 in automatic mode, engine `116db8608d60` and HIP library
 `e98b95e5b718`. The RTX 3090 ran with a **250 W power limit** alongside
 the Radeon 8060S.

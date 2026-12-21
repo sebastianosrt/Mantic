@@ -13,7 +13,9 @@ Derisked safetensors shards. It has its own target kernels, draft weights,
 Tekken tokenizer and scheduler for up to four sessions. The
 [session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
 use the original Preview GGUF. See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)
-for the scope of the score comparisons.
+for the earlier build. [S8_K validation](NEMOCHONK.md#optimized-preview-build)
+covers the original Preview GGUF. The flag is also available for Derisked,
+whose conversion and performance on the new binary have not been tested on GPU.
 
 ## Unsloth and Maya Flash 1214
 
