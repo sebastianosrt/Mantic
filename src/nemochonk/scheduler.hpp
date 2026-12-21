@@ -190,8 +190,8 @@ struct Cadence {
     double decode_ms[5]={0,32,55,72,90};
     int cursor=0;
     bool expedited=false;
-    // At most one short continuation may jump ahead before the next
-    // normal round-robin turn. Keep the displaced prompt at the cursor.
+    // Preserve joint decode for peers with short extensions. Jump ahead
+    // of bulk prompts only, once before the next round-robin turn.
     int next(std::span<const int> remaining, std::span<const double> finish_ms,
              double allowance) {
         int first=-1, quick=-1, n=remaining.size();
@@ -202,7 +202,7 @@ struct Cadence {
             if (finish_ms[j]>=0 && finish_ms[j]<=allowance &&
                 (quick<0 || finish_ms[j]<finish_ms[quick])) quick=j;
         }
-        expedited=!expedited && quick>=0 && quick!=first;
+        expedited=!expedited && quick>=0 && quick!=first && remaining[first]>=256;
         if (expedited) return quick;
         if (first>=0) cursor=(first+1)%n;
         return first;

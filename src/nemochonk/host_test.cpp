@@ -340,6 +340,12 @@ void check_scheduler() {
     assert(schedule.next(left,cost,45)==1);
     assert(schedule.next(left,cost,45)==0);
     assert(schedule.next({}, {},45)==-1);
+    // Expediting a final small block can finish a short answer before
+    // another cached continuation reaches its first decode round.
+    schedule.cursor=0;
+    left[0]=110;
+    assert(schedule.next(left,cost,45)==0);
+    assert(schedule.next(left,cost,45)==1);
     assert(schedule.bucket(1)==0 && schedule.bucket(1024)==10);
 }
 
