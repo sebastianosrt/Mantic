@@ -178,10 +178,10 @@ def longest_gap(times):
     return max((b - a for a, b in zip(times, times[1:])), default=0.0)
 
 
-def next_prompt(case_ids, prompt, answer, round_index):
+def next_prompt(case_ids, prompt, answer, round_index, eos=EOS):
     """The conversation so far and the artificial next message: a stretch of the case's own tokens, another one
     every round."""
-    body = answer[:-1] if answer and answer[-1] == EOS else answer
+    body = answer[:-1] if answer and answer[-1] == eos else answer
     at = (1024 + 97 * round_index) % max(1, len(case_ids) - SUFFIX_TOKENS)
     return prompt + body + case_ids[at:at + SUFFIX_TOKENS]
 
@@ -199,11 +199,11 @@ def run_level(engine, cases, sessions, rounds, max_new, options, say=print, ask=
     return synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, options, say, ask)
 
 
-def synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, options, say, ask=0):
+def synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, options, say, ask=0, *, eos=EOS):
     sessions = len(chosen)
     turns = []
     for r in range(rounds):
-        prompts = [next_prompt(c["ids"], p, a, r) for c, p, a in zip(chosen, prompts, answers)]
+        prompts = [next_prompt(c["ids"], p, a, r, eos) for c, p, a in zip(chosen, prompts, answers)]
         results = [None] * sessions
         errors = []
 
@@ -238,7 +238,8 @@ def synchronized_rounds(engine, chosen, prompts, answers, rounds, max_new, optio
     return {"sessions": sessions, "cases": [c["name"] for c in chosen], "turns": turns, "summary": summary(turns)}
 
 
-def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode_rounds=0):
+def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode_rounds=0, *,
+                    eos=EOS, fresh_first=False):
     """Each worker immediately submits its own next turn. No barrier between replies.
 
     Frozen tool outputs isolate inference work from external tools. A request
@@ -254,8 +255,9 @@ def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode
         raise ValueError("closed loop requires ten nonempty tool results per conversation")
     if any(key.split("=")[0] in ("fresh", "force", "rid") for key in options.split()):
         raise ValueError("closed loop owns cache and request identity and requires sampled answers")
-    # Discard previous conversations before starting the timer. fresh=1 on
-    # a timed turn would also suppress saving the state for the next turn.
+    # Warm up before timing. DeepSeek clears all histories here and would
+    # suppress saving a fresh turn. NemoChonk bypasses only one slot's lookup
+    # and still saves the result, so each first turn needs its own fresh flag.
     engine.generate([2 if chosen[0]["ids"][0] != 2 else 3] * 64, 1, options + " fresh=1")
     start = threading.Barrier(sessions)
 
@@ -264,7 +266,7 @@ def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode
         answers = []
         start.wait(timeout=30)
         for turn in range(11):
-            a = engine.generate(ids, max_new, options)
+            a = engine.generate(ids, max_new, options + " fresh=1" if fresh_first and turn == 0 else options)
             if (not a["ids"] or a["finish"] not in ("stop", "length") or a["prompt_tokens"] != len(ids)
                     or len(a["ids"]) > max_new or (a["finish"] == "length" and len(a["ids"]) != max_new)
                     or len(a["ids"]) != len(a["times"]) or a["cached"] < 0 or a["cached"] > len(ids)):
@@ -275,8 +277,8 @@ def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode
             answers.append(a)
             if turn < 10:
                 ids.extend(a["ids"])
-                if ids[-1] != EOS:
-                    ids.append(EOS)
+                if ids[-1] != eos:
+                    ids.append(eos)
                 ids.extend(case["tool_results"][turn])
         return ids, answers
 
@@ -320,7 +322,7 @@ def run_closed_loop(engine, cases, sessions, max_new, options, say=print, decode
     level = dict(sessions=sessions, cases=[c["name"] for c in chosen], requests=rows, summary=result)
     if decode_rounds:
         sync = synchronized_rounds(engine, chosen, prompts, [s[-1]["ids"] for s in streams],
-                                   decode_rounds, max_new, options, say)
+                                   decode_rounds, max_new, options, say, eos=eos)
         level["decode_rounds"] = sync["turns"]
         common = [t["together"] for t in sync["turns"]]
         if all(common):
