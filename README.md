@@ -5,8 +5,10 @@ Up to four conversations share an RTX 3090, a Radeon 8060S, host RAM and NVMe. T
 messages, including streaming and optional image inputs.
 
 The second engine serves [NemoChonk Nano with DFlash2](docs/NEMOCHONK.md)
-for up to four concurrent text conversations. Select `nemochonk` in
-`./mantic.sh` or run `./mantic serve --model nemochonk`.
+for up to four concurrent text conversations. Select `nemochonk` for the
+Preview GGUF or [`nemochonk-derisked`](docs/NEMOCHONK.md#derisked-safetensors)
+for the four Derisked safetensors shards. Both appear in `./mantic.sh`
+and work with `./mantic serve --model NAME` and the same DFlash2 companion.
 
 [Download a model](#download-a-model) · [Memory allocation](#dynamic-kv-and-pool-allocation) ·
 [Session benchmarks](#benchmarks) · [Validation limits](docs/IMPLEMENTATION.md)

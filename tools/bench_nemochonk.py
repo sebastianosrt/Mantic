@@ -55,9 +55,9 @@ def reference(exe, model, directory, index, ids):
     return np.fromfile(path / "last_logits.bin", "<f4")
 
 
-def requests(folder, contexts, limit, boundary=None):
+def requests(folder, contexts, limit, boundary=None, template=None):
     tok = Tekken(folder / "tekken.json")
-    tpl = NemoTemplate(folder / "chat_template.jinja")
+    tpl = NemoTemplate(Path(template) if template else folder / "chat_template.jinja")
     ids = [tok.encode(tpl.render([dict(role="user", content=p)], enable_thinking=False), True)
            for p in PROMPTS]
     if contexts or boundary:
@@ -80,12 +80,15 @@ def requests(folder, contexts, limit, boundary=None):
 
 
 def run(cfg, args, folder):
-    cases = list(requests(Path(cfg["model_dir"]), args.contexts, args.tokens, args.boundary))
+    cases = list(requests(Path(cfg["model_dir"]), args.contexts, args.tokens, args.boundary, cfg["nemo_template"]))
     refs = []
     if args.reference:
+        source = Path(cfg["model_dir"])
+        if not cfg.get("nemochonk_derisked"):
+            source = source.parent / TARGET
         for i, mode, sampled, ids, _ in cases:
             if not sampled and mode == "off":
-                refs.append(reference(args.reference, Path(cfg["model_dir"]).parent / TARGET, folder, i, ids))
+                refs.append(reference(args.reference, source, folder, i, ids))
     inputs = "".join(f"{line} {','.join(map(str, ids))}\n" for _, _, _, ids, line in cases)
     dump = folder / "prompt.bin"
     cmd = launch.tool_command(cfg, "mantic-validation", [

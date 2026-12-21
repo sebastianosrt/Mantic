@@ -333,7 +333,10 @@ void check_sampling() {
 }
 }
 
+void check_shards();
+
 int main() {
+    check_shards();
     check_clamp_edges();
     check_prompt_cache();
     check_admission();

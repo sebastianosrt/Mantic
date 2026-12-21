@@ -334,6 +334,13 @@ def launch(cfg, *, mock=False, detach=False, dry_run=False, wait=True):
         if dry_run:
             print(json.dumps(cmd))
             return 0
+        if cfg.get("checkpoint") == "nemochonk":
+            # Use the selected Tekken model without touching a running
+            # worker's effective configuration or allocating a GPU.
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as config:
+                json.dump(cfg, config)
+                config.flush()
+                return run_foreground([*cmd, "--config", config.name], cwd=ROOT)
         return run_foreground(cmd, cwd=ROOT)
     if dry_run:
         shown = dict(cfg, api_key="[set]" if cfg.get("api_key") else "")

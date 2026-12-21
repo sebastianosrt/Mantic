@@ -169,7 +169,7 @@ def model_files(cfg):
     """Weight shards and Engram files in pack manifest order."""
     folder = Path(cfg["model_dir"])
     if cfg.get("checkpoint") == "nemochonk":
-        return [folder / nemochonk.GGUF], []
+        return nemochonk.targets(folder), []
     chosen = None
     if cfg.get("engram", OWN_ENGRAM) != OWN_ENGRAM:   # another table than the checkpoint's own: an `engrams:` entry
         where = cfg["engrams"][cfg["engram"]]
@@ -276,10 +276,12 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
                           ("overlay_file", "models/overlay/attention.gguf")):
         cfg[name] = resolve(cfg.get(name, default))
     added = added_models(cfg, resolve)
-    local = Path(cfg["model_dir"]).parent / (nemochonk.TARGET + "-GGUF")
-    if (local / nemochonk.GGUF).is_file() and str(local) not in added.values():
-        added.setdefault("nemochonk", str(local))
-        cfg["models"] = added
+    for name, subdir, marker in (("nemochonk", nemochonk.TARGET + "-GGUF", nemochonk.GGUF),
+                                 (nemochonk.DERISKED_ID, nemochonk.DERISKED, nemochonk.INDEX)):
+        local = Path(cfg["model_dir"]).parent / subdir
+        if (local / marker).is_file() and str(local) not in added.values():
+            added.setdefault(name, str(local))
+            cfg["models"] = added
     if model is None:
         model = "base" if ablate else cfg.get("default_model", "base")
     if not isinstance(model, str):
@@ -301,7 +303,7 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
         cfg["model_dir"] = cfg[MODELS[model]["key"]] if model in MODELS else added[model]
     cfg["model"] = model
     folder = Path(cfg["model_dir"])
-    nemo = model in added and (folder / nemochonk.GGUF).is_file()
+    nemo = model in added and ((folder / nemochonk.GGUF).is_file() or nemochonk.is_derisked(folder))
     cfg["layout_1214"] = flash1214.identify(folder, model) if model in added and not nemo else None
     cfg["checkpoint"] = "1214" if cfg["layout_1214"] else "1017"
     if cfg["layout_1214"]:

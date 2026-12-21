@@ -121,7 +121,7 @@ def service_info(cfg: dict) -> dict:
     engram = cfg.get("engram")
     try:
         shards, tables = model_files(cfg)
-        quant = (mantic_config.nemochonk.LABEL if cfg.get("checkpoint") == "nemochonk" else
+        quant = (mantic_config.nemochonk.label(cfg) if cfg.get("checkpoint") == "nemochonk" else
                  setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"]))
         engram = setup_model.engram_label(tables) or engram
     except (OSError, ValueError, KeyError, TypeError):
@@ -156,7 +156,7 @@ def model_rows(config) -> list:
                 row["blocked"] = "its folder is missing"
             else:
                 shards, _ = model_files(cfg)
-                row["quant"] = (mantic_config.nemochonk.LABEL if cfg.get("checkpoint") == "nemochonk" else
+                row["quant"] = (mantic_config.nemochonk.label(cfg) if cfg.get("checkpoint") == "nemochonk" else
                                 setup_model.quant_label(SHARD.fullmatch(shards[0].name)["prefix"]))
                 row["bytes"] = sum(p.stat().st_size for p in shards if p.is_file())
                 row["steps"], row["blocked"] = setup_model.pending(cfg)
@@ -295,7 +295,7 @@ def add_model(ui, config):
             return "lowercase letters, digits, '.', '_' and '-' (at most 40), and not a built-in model's name"
         return f"{value} is a model already" if value in known else None
     folder = ui.text("Add a model folder",
-                     "Choose a NemoChonk MXFP4_MOE folder or a DeepSeek V4.1 Flash shard folder. "
+                     "Choose NemoChonk GGUF, Derisked safetensors or DeepSeek V4.1 Flash shards. "
                      "1214 needs all shards and its own companions. A 1017 model can use the installed Engram table.",
                      str(Path(base["model_dir"]).parent) + "/", folder_problem, folders=True)
     if folder is None:

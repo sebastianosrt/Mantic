@@ -37,7 +37,7 @@ def prepare(cfg):
     shards, engrams = model_files(cfg)
     if cfg.get("checkpoint") == "nemochonk":
         validate_assets(cfg, binary=False)
-        return shards[0]
+        return Path(cfg["model_dir"]) if cfg.get("nemochonk_derisked") else shards[0]
     if cfg.get("checkpoint") == "1214":
         sources = [*shards, *engrams, *flash1214.companions(cfg)]
         verify_1214(cfg, sources, prepare=True, progress=hashing(sources))

@@ -60,6 +60,88 @@ class Configuration(unittest.TestCase):
         self.assertEqual(cfg["draft_dir"], str(self.root / "dflash"))
         self.assertNotIn("nemochonk", cfg["models"])
 
+    def test_derisked_beside_original(self):
+        raw = self.root / nemochonk.DERISKED
+        raw.mkdir()
+        (raw / nemochonk.INDEX).touch()
+        cfg = config.load(self.config, model=nemochonk.DERISKED_ID)
+        self.assertEqual(cfg["model_name"], "nemochonk-derisked")
+        self.assertEqual(cfg["args"][:4], ["--model", str(raw), "--drafter", str(self.root / nemochonk.DRAFT)])
+        self.assertEqual(Path(cfg["nemo_template"]), nemochonk.TEMPLATE)
+        self.assertEqual(cfg["context_pool"], 4 * 262144)
+        self.assertEqual(config.model_files(cfg), ([raw / f for f in nemochonk.SHARDS], []))
+        self.assertIn(nemochonk.SHARDS[0], setup_model.pending(cfg)[1])
+        with self.assertRaisesRegex(ValueError, "consolidated-00001"):
+            setup_model.inspect_folder(raw, self.root)
+        for name in (*nemochonk.SHARDS, "params.json", "tekken.json"):
+            (raw / name).write_bytes(b"test")
+        added = setup_model.inspect_folder(raw, self.root)
+        self.assertEqual(added["quant"], nemochonk.DERISKED_LABEL)
+        self.assertEqual(added["bytes"], 16)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            config.validate_assets(cfg, binary=False)
+        with mock.patch.object(prepare_assets, "validate_assets"):
+            self.assertEqual(prepare_assets.prepare(cfg), raw)
+        rows = {r["name"]: r for r in tui.model_rows(self.config)}
+        self.assertEqual(rows["nemochonk-derisked"]["quant"], nemochonk.DERISKED_LABEL)
+        self.assertEqual(rows["nemochonk"]["quant"], nemochonk.LABEL)
+        self.assertNotEqual(config.load(self.config, model="nemochonk")["log"], cfg["log"])
+        self.assertEqual(config.load(self.config)["model"], "base")
+
+    @mock.patch.object(nemochonk, "FIRST_SHARD_BYTES", 4)
+    def test_derisked_alias_and_pins(self):
+        raw = self.root / "custom-folder"
+        raw.mkdir()
+        (raw / nemochonk.INDEX).touch()
+        (raw / nemochonk.SHARDS[0]).write_bytes(b"test")
+        self.config.write_text("model_dir: ds41\nmodels:\n  custom: custom-folder\n"
+                               "nemochonk_sessions: 2\nnemochonk_draft_dir: my-draft\n")
+        cfg = config.load(self.config, model="custom")
+        self.assertEqual(cfg["model_name"], nemochonk.DERISKED_ID)
+        self.assertEqual(cfg["args"][-2:], ["--parallel", "2"])
+        self.assertEqual(cfg["draft_dir"], str(self.root / "my-draft"))
+        self.assertEqual(nemochonk.pins(cfg), nemochonk.DERISKED_PINS)
+        self.assertNotIn(nemochonk.GGUF, nemochonk.pins(cfg))
+        self.assertNotIn(nemochonk.DERISKED_ID, cfg["models"])
+        self.assertNotIn("mmproj_file", cfg)
+        with mock.patch("tools.nemochonk.stamped_hash",
+                        side_effect=lambda path: nemochonk.DERISKED_PINS[path.name]):
+            with self.assertRaisesRegex(ValueError, "consolidated-00002"):
+                config.validate_assets(cfg, binary=False)
+            (self.root / "my-draft").mkdir()
+            for name in set(nemochonk.DERISKED_PINS)-{"chat_template.jinja"}:
+                folder = self.root / "my-draft" if name in ("config.json", "model.safetensors") else raw
+                (folder / name).touch()
+            files = config.validate_assets(cfg, binary=False)
+        self.assertIn(nemochonk.TEMPLATE, files)
+        self.assertEqual(len(files), 10)
+
+    def test_staged_nemo_only(self):
+        import hashlib
+        self.config.write_text("model_dir: ds41\nnemochonk_staged: true\n")
+        with mock.patch.object(config, "ROOT", self.root):
+            cfg = config.load(self.config, model="nemochonk")
+            self.assertNotIn("build-dev", config.load(self.config)["exe"])
+        build = self.root / "build-dev/src/nemochonk"
+        self.assertEqual(cfg["exe"], str(build / "mantic-nemochonk"))
+        build.mkdir(parents=True)
+        for folder, files in ((self.target, ["chat_template.jinja", "tekken.json"]),
+                              (self.root / nemochonk.DRAFT, ["config.json", "model.safetensors"]),
+                              (build, nemochonk.BINARIES)):
+            folder.mkdir(exist_ok=True)
+            for name in files:
+                (folder / name).touch()
+        hashes = {name: hashlib.sha256(b"").hexdigest() for name in nemochonk.BINARIES}
+        (build / "BUILD.json").write_text(json.dumps({"files": hashes}))
+        with mock.patch("tools.nemochonk.stamped_hash", side_effect=lambda path: nemochonk.PINS[path.name]):
+            config.validate_assets(cfg)
+            (build / "libmantic_nemo_hip.so").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                config.validate_assets(cfg)
+        self.config.write_text("model_dir: ds41\nnemochonk_staged: 'false'\n")
+        with self.assertRaisesRegex(ValueError, "nemochonk_staged"):
+            config.load(self.config, model="nemochonk")
+
     def test_bad_session_count(self):
         for value in ("0", "5", "true", "'3'", "2.5"):
             self.config.write_text(f"model_dir: ds41\nnemochonk_sessions: {value}\n")

@@ -135,7 +135,7 @@ def pack_command(cfg, config):
     """The pack's build, as a command (tools/prepare_assets.py; no GPU). A pack that is there is one `pending` found
     stale: it is moved aside first, never deleted (<pack>.stale-<time> beside it)."""
     if cfg.get("checkpoint") == "nemochonk":
-        raise ValueError("NemoChonk loads the GGUF directly and has no pack")
+        raise ValueError("NemoChonk loads its weights directly and has no pack")
     pack = Path(cfg["args"][1])
     if pack.exists():
         pack.rename(pack.with_name(f"{pack.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}"))
@@ -257,9 +257,15 @@ def inspect_folder(folder, base_dir):
     from tools.gguf_reader import GGUFFile
     folder = Path(folder).expanduser().resolve()
     nemo = mantic_config.nemochonk
-    if (folder / nemo.GGUF).is_file():
-        model = folder / nemo.GGUF
-        return dict(folder=folder, shards=[model], engrams=[], bytes=model.stat().st_size, quant=nemo.LABEL)
+    if (folder / nemo.GGUF).is_file() or nemo.is_derisked(folder):
+        shards = nemo.targets(folder)
+        raw = nemo.is_derisked(folder)
+        needed = [*shards, folder / nemo.INDEX, folder / "params.json", folder / "tekken.json"] if raw else shards
+        missing = [p.name for p in needed if not p.is_file()]
+        if missing:
+            raise ValueError(f"Missing NemoChonk files in {folder}: {', '.join(missing)}")
+        return dict(folder=folder, shards=shards, engrams=[], bytes=sum(p.stat().st_size for p in shards),
+                    quant=nemo.DERISKED_LABEL if raw else nemo.LABEL)
     if folder.is_dir() and not any(folder.glob("*-00001-of-*.gguf")):
         choices = sorted({p.parent for p in folder.glob("*/*-00001-of-*.gguf") if SHARD.fullmatch(p.name)})
         if len(choices) > 1:

@@ -1,6 +1,7 @@
 // Mantic's continuous batching NemoChonk backend. Model geometry is fixed to
 // the local 95B-A7B MXFP4_MOE conversion, with 40 blocks and no NextN.
 #include "engine.hpp"
+#include "shards.hpp"
 #include "runtime.cuh"
 #include "index.cuh"
 #include "expert_kernel.cuh"
@@ -138,6 +139,7 @@ struct Model final : Engine {
     Options opts;
     Arena arena;
     NcGgufDir gguf;
+    std::unique_ptr<ShardWeights> shards;
     cudaStream_t s{};
     cublasHandle_t blas{};
     cudaEvent_t routed{}, promoted{};
@@ -215,36 +217,47 @@ struct Model final : Engine {
         if (s) cudaStreamDestroy(s);
     }
 
+    bool has(const std::string& name) const {
+        return shards ? shards->has(name) : gguf.has(name);
+    }
     void tensor(const std::string& name, void* dest, size_t bytes, unsigned type) {
         auto t=gguf.find(name);
         require(t && t->gguf_type==type && t->nbytes==bytes,"missing or incompatible tensor "+name);
         if (!gguf.read_tensor(name,dest,bytes,error)) throw std::runtime_error(error);
     }
-    BF* matrix(const std::string& name, int n, int k, BF* dest=nullptr) {
+    void read_matrix(const std::string& name, BF* out, int n, int k) {
+        if (shards) return shards->matrix(name,out,n,k);
         auto t=gguf.find(name);
         require(t && t->dims==std::vector<int64_t>({k,n}),"bad matrix shape "+name);
+        tensor(name,out,size_t(n)*k*2,30);
+    }
+    BF* matrix(const std::string& name, int n, int k, BF* dest=nullptr) {
         size_t size=size_t(n)*k;
         std::vector<BF> tmp(size);
-        tensor(name,tmp.data(),size*2,30);
+        read_matrix(name,tmp.data(),n,k);
         if (!dest) dest=arena.device<BF>(size);
         check(cudaMemcpy(dest,tmp.data(),size*2,cudaMemcpyHostToDevice));
         return dest;
     }
+    void read_vector(const std::string& name,float* out,int n) {
+        if (shards) return shards->vector(name,out,n);
+        tensor(name,out,n*4,0);
+    }
     BF* norm(const std::string& name,int n) {
         std::vector<float> tmp(n);
-        tensor(name,tmp.data(),n*4,0);
+        read_vector(name,tmp.data(),n);
         std::vector<BF> b(tmp.begin(),tmp.end());
         return arena.upload(b.data(),n);
     }
     float* floats(const std::string& name, int n) {
         std::vector<float> tmp(n);
-        tensor(name,tmp.data(),n*4,0);
+        read_vector(name,tmp.data(),n);
         return arena.upload(tmp.data(),n);
     }
     Connection connection(const std::string& p, std::string kind) {
         const auto key=p+"hc_"+kind;
         float m[9];
-        tensor(key+"_mix.weight",m,sizeof(m),0);
+        read_vector(key+"_mix.weight",m,9);
         float diag[]={m[0],m[4],m[8]};
         return {floats(key+"_read.weight",3),floats(key+"_write.weight",3),arena.upload(diag,3),
                 norm(p+kind+"_norm.weight",H)};
@@ -257,7 +270,7 @@ struct Model final : Engine {
         auto& b=blocks[i];
         std::string p="blk."+std::to_string(i)+".";
         b.attn=connection(p,"attn");
-        bool gdp=gguf.has(p+"ssm_a.weight");
+        bool gdp=has(p+"ssm_a.weight");
         int off=0;
         b.input=arena.device<BF>(H*(gdp ? 18528 : 4740));
         auto add=[&](std::string name,int n) {
@@ -291,9 +304,9 @@ struct Model final : Engine {
             for (int slot=0;slot<opts.parallel;++slot) for (int j=0;j<3;++j)
                 require(b.kv[slot][j].reserve(0,size_t(opts.context)*(j==2 ? 256 : 512)),"CUDA VMM reservation failed");
         }
-        if (!gguf.has(p+"ffn_norm.weight")) return;
+        if (!has(p+"ffn_norm.weight")) return;
         b.ffn=connection(p,"ffn");
-        if (gguf.has(p+"ffn_up.weight")) {
+        if (has(p+"ffn_up.weight")) {
             b.up=matrix(p+"ffn_up.weight",12288,H);
             b.down=matrix(p+"ffn_down.weight",H,12288);
             return;
@@ -316,11 +329,15 @@ struct Model final : Engine {
         std::vector<uint8_t> buf(8*matrix_bytes);
         for (int side=0;side<2;++side) {
             std::string name=p+(side ? "ffn_down_exps.weight" : "ffn_up_exps.weight");
-            auto t=gguf.find(name);
-            require(t && t->gguf_type==39 && t->dims==std::vector<int64_t>({side ? I:L,side ? L:I,E}),
-                    "invalid MXFP4 expert layout "+name);
+            if (!shards) {
+                auto t=gguf.find(name);
+                require(t && t->gguf_type==39 && t->dims==std::vector<int64_t>({side ? I:L,side ? L:I,E}),
+                        "invalid MXFP4 expert layout "+name);
+            }
             for (int e=0;e<E;e+=8) {
-                if (!gguf.read_slice(name,e*matrix_bytes,buf.data(),buf.size(),error)) throw std::runtime_error(error);
+                if (shards) shards->experts(name,buf.data(),e,8);
+                else if (!gguf.read_slice(name,e*matrix_bytes,buf.data(),buf.size(),error))
+                    throw std::runtime_error(error);
                 #pragma omp parallel for num_threads(8) schedule(static)
                 for (int j=0;j<8;++j) {
                     auto w=b.host+(e+j)*expert_bytes+side*matrix_bytes;
@@ -517,10 +534,21 @@ struct Model final : Engine {
     }
 
     void init() {
-        if (!gguf.open(opts.model,error)) throw std::runtime_error(error);
-        const auto* arch=gguf.get_meta("general.architecture");
-        require(arch && arch->str=="nemochonk","expected NemoChonk");
         check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+        if (std::filesystem::is_directory(opts.model) &&
+            std::filesystem::is_regular_file(std::filesystem::path(opts.model)/"consolidated.safetensors.index.json")) {
+            Arena staging;
+            auto lut=staging.device<float>(ShardWeights::factors);
+            nc_shard_factors(lut,s);
+            std::vector<float> factors(ShardWeights::factors);
+            check(cudaMemcpyAsync(factors.data(),lut,factors.size()*sizeof(float),cudaMemcpyDeviceToHost,s));
+            check(cudaStreamSynchronize(s));
+            shards=std::make_unique<ShardWeights>(opts.model,factors);
+        } else {
+            if (!gguf.open(opts.model,error)) throw std::runtime_error(error);
+            const auto* arch=gguf.get_meta("general.architecture");
+            require(arch && arch->str=="nemochonk","expected NemoChonk");
+        }
         check(cudaEventCreateWithFlags(&routed,cudaEventDisableTiming));
         for (auto& event:marks) check(cudaEventCreate(&event));
         require(cublasCreate(&blas)==CUBLAS_STATUS_SUCCESS,"cuBLAS initialization failed");
@@ -547,7 +575,7 @@ struct Model final : Engine {
         // head. Its mapped host copy saves 1.5 GiB at high occupancy.
         if (opts.parallel>1) {
             auto table=arena.host<BF>(size_t(V)*H);
-            tensor("token_embd.weight",table,size_t(V)*H*2,30);
+            read_matrix("token_embd.weight",table,V,H);
             check(cudaHostGetDevicePointer(&emb,table,0));
         } else emb=matrix("token_embd.weight",V,H);
         head=matrix("output.weight",V,H);
@@ -560,6 +588,7 @@ struct Model final : Engine {
             if (i%5==4) fprintf(stderr,"[nemo] loaded %d/40 blocks\n",i+1);
         }
         require(experts==28,"unexpected block layout");
+        shards.reset();
         layout=arena.device<SequenceSpan>(max_sessions);
         input=arena.device<BF>(n*H);
         normed=arena.device<BF>(n*H);

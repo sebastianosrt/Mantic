@@ -19,7 +19,7 @@ def main():
         which.add_argument("--coder", dest="model", action="store_const", const="coder",
                            help="serve the Coder build (coder_dir): 192 of 384 experts a layer, kept for code")
         which.add_argument("--model", dest="model", metavar="NAME",
-                           help="serve base, small, coder, a detected nemochonk installation "
+                           help="serve base, small, coder, nemochonk, nemochonk-derisked "
                                 "or a model added with ./mantic.sh")
         q.add_argument("--engram", metavar="NAME",
                        help="read these Engram tables: iq4_nl (the checkpoint's own) or one of mantic.yaml's "

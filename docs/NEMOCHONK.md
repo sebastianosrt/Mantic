@@ -7,7 +7,7 @@ by default unless you change `default_model`.
 ## Start
 
 Follow the [build instructions](../README.md#setup) to install the
-engine and HIP library. Keep these two directories beside your configured
+engine and HIP library. For the Preview GGUF, keep these two directories beside your configured
 `model_dir`, or specify the target under `models` and set
 `nemochonk_draft_dir` as shown in [mantic.example.yaml](../mantic.example.yaml).
 
@@ -65,6 +65,64 @@ thinking pair, falling back to the compact prompt when space is tight.
 This changes the input IDs for some short replies. Temperature must be
 nonnegative, top-p in (0, 1] and min-p in [0, 1]. Explicit nonnumeric,
 nonfinite and out-of-range values are rejected before streaming.
+
+## Derisked safetensors
+
+Select `nemochonk-derisked` in the picker or use the commands below.
+The model is discovered beside `model_dir`. The two Preview variants can
+coexist. For a different location, add a `models:` entry as shown in
+[mantic.example.yaml](../mantic.example.yaml). The API model ID is
+`nemochonk-derisked` even when you use a custom picker name.
+
+```text
+NemoChonk-Nano-95B-A7B-Preview-Derisked/
+    consolidated-00001-of-00004.safetensors
+    consolidated-00002-of-00004.safetensors
+    consolidated-00003-of-00004.safetensors
+    consolidated-00004-of-00004.safetensors
+    consolidated.safetensors.index.json
+    params.json
+    tekken.json
+NemoChonk-Nano-95B-A7B-DFlash2/
+    config.json
+    model.safetensors
+```
+
+```bash
+./mantic check --model nemochonk-derisked
+./mantic serve --model nemochonk-derisked
+```
+
+The [reader](../src/nemochonk/shards.cpp) loads the four original shards
+directly. It needs no Preview GGUF, extra model copy, pack or calibration.
+It checks each tensor against the shard index, folds the 72 sublayers into
+40 text blocks, applies the block FP8 scales, and rearranges the recurrent
+weights and MXFP4 experts in memory. The API uses the shard tokenizer and
+the bundled [Tekken template](../serve/nemochonk-chat_template.jinja).
+This path uses DFlash2 for speculation and supports text only.
+
+To use the staged build without an installation, build the
+`mantic-nemochonk` target and set `nemochonk_staged: true` in the local
+`mantic.yaml`. The picker and CLI then check both file hashes against
+`build-dev/src/nemochonk/BUILD.json`. This setting applies to both
+NemoChonk models. DeepSeek and vision keep their installed paths.
+
+### Derisked host checks on 21 December 2026
+
+All four published shard digests, the index, params, tokenizer, template
+and DFlash2 files passed their pinned checks. A host comparison linked
+the staged reader and used the saved CUDA table from the Preview GGUF
+conversion for residual and decay factors. Across 1,048 text tensors
+(57,917,205,052 bytes), all 28,672 routed expert matrices matched the
+original GGUF. The 68 changed matrices comprised 26 attention outputs,
+21 routed latent up projections and 21 shared expert down projections.
+All 68 matched a separate conversion from the Derisked shards byte for
+byte, including all 27 scaled matrices.
+
+The real tokenizer and template passed OpenAI and Anthropic requests
+with a mock engine. GPU startup, regenerated CUDA factors, target scores,
+speculative acceptance and throughput remain unverified for Derisked.
+The earlier GPU measurements below cover the original Preview model.
 
 ## Concurrent conversations
 
@@ -234,7 +292,9 @@ from timing.
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite solo --sessions 1
 ```
 
-The reference option needs the original
+Both benchmark programs accept `--model nemochonk-derisked` and `--config`.
+For Derisked the reference program receives the selected shard directory
+directly. For the GGUF it needs the original
 `NemoChonk-Nano-95B-A7B-Preview` folder beside the GGUF directory. It compares
 the last prompt logits on the same arithmetic, Python and Italian prompts.
 The checks require equal top tokens, KL at most 0.001 nats and absolute

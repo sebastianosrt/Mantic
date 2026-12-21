@@ -2411,11 +2411,13 @@ def main() -> int:
             warn_tight_ram(engine.info.get("arena_mib"))
         else:
             # (as many requests at once as the real engine keeps sessions)
-            engine, sampling_defaults = MockEngine(tok, a.script or [
-                "Thinking about it.</think>\n\nHello from the mock engine."],
+            greeting = ("[THINK]Thinking about it.[/THINK]Hello from the mock engine.</s>" if nemo else
+                        "Thinking about it.</think>\n\nHello from the mock engine.")
+            engine, sampling_defaults = MockEngine(tok, a.script or [greeting],
+                max_context=cfg.get("max_context", 32768) if nemo else 32768,
                 parallel=cfg.get("nemochonk_sessions", 4) if nemo else 4), {}
         # the model's own chat template (exported with its tokenizer), else the original model's
-        tpl = tpath / "chat_template.jinja"
+        tpl = Path(cfg["nemo_template"]) if nemo and cfg.get("nemo_template") else tpath / "chat_template.jinja"
         bos_id = (getattr(tok, "special_ids", None) or {}).get("tokenizer.ggml.bos_token_id")
         bos = tok.tokens[bos_id] if isinstance(bos_id, int) and 0 <= bos_id < len(tok.tokens) else ""
         # a V4.1 pack (iq_pack.py writes engram.txt for deepseek41 only), relative to the engine's working directory
@@ -2475,7 +2477,9 @@ def main() -> int:
         if nemo:
             svc.model_dir = tpath
             svc.trained_context = 1048576
-            name, quant = "NemoChonk Nano 95B-A7B", "MXFP4_MOE + DFlash2"
+            from tools.nemochonk import label
+            name = "NemoChonk Nano 95B-A7B" + (" Derisked" if cfg.get("nemochonk_derisked") else "")
+            quant = label(cfg)
         else:
             name, quant = model_label(svc.model_dir)
         # the quant: the GGUF name's, else the installer's pick (its model list's name: "Maya-S-v2-IQ2_XXS", "EXL3-3.05bpw")

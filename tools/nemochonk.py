@@ -1,4 +1,4 @@
-"""NemoChonk's direct GGUF loader and the matching DFlash2 companions."""
+"""NemoChonk's direct GGUF and consolidated shard loaders and the matching DFlash2 companions."""
 import hashlib
 import json
 import os
@@ -8,6 +8,13 @@ from tools.source_integrity import file_hash, stamped_hash
 
 TARGET = "NemoChonk-Nano-95B-A7B-Preview"
 GGUF = TARGET + "-MXFP4_MOE.gguf"
+DERISKED = TARGET + "-Derisked"
+DERISKED_ID = "nemochonk-derisked"
+DERISKED_LABEL = "Derisked MXFP4 + DFlash2"
+INDEX = "consolidated.safetensors.index.json"
+SHARDS = tuple(f"consolidated-{i:05d}-of-00004.safetensors" for i in range(1, 5))
+FIRST_SHARD_BYTES = 19_998_636_866
+TEMPLATE = Path(__file__).resolve().parents[1] / "serve/nemochonk-chat_template.jinja"
 DRAFT = "NemoChonk-Nano-95B-A7B-DFlash2"
 LABEL = "MXFP4_MOE + DFlash2"
 PINS = {
@@ -17,7 +24,37 @@ PINS = {
     "config.json": "2e7da728c699d63ec70df78eb96647f78b66127209450f143bbd6351e3669045",
     "model.safetensors": "7c0a4ac72bc969c3dcef2f78ad68e23997580f71423c361c5f7cb50af8c071e1",
 }
+DERISKED_PINS = {
+    SHARDS[0]: "2cdd02a14459a1b427e886fc635aec8c9e69fcd55b5ee6d911cd4db37ec35c06",
+    SHARDS[1]: "188702b2526cc519b4fde186a3670981a93ac819475f285de4adf925faf52cc4",
+    SHARDS[2]: "e5730c437df733ee15e025b5a0f4edfa4c066044b5dcb37469dc212f9aa38c34",
+    SHARDS[3]: "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+    INDEX: "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
+    "params.json": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+    **{key: pin for key, pin in PINS.items() if key != GGUF},
+}
 BINARIES = ("mantic-nemochonk", "libmantic_nemo_hip.so")
+
+
+def is_derisked(folder):
+    # The unmodified upstream release shares the index, params and tokenizer.
+    # A renamed folder needs the Derisked shard layout. Startup pins all bytes.
+    if folder.name == DERISKED:
+        return True
+    first = folder / SHARDS[0]
+    return (folder / INDEX).is_file() and first.is_file() and first.stat().st_size == FIRST_SHARD_BYTES
+
+
+def targets(folder):
+    return [folder / name for name in (SHARDS if is_derisked(folder) else (GGUF,))]
+
+
+def pins(cfg):
+    return DERISKED_PINS if cfg.get("nemochonk_derisked") else PINS
+
+
+def label(cfg):
+    return DERISKED_LABEL if cfg.get("nemochonk_derisked") else LABEL
 
 
 def configure(cfg, root, resolve):
@@ -27,12 +64,19 @@ def configure(cfg, root, resolve):
     sessions = cfg.get("nemochonk_sessions", 4)
     if type(sessions) is not int or not 1 <= sessions <= 4:
         raise ValueError("nemochonk_sessions must be an integer from 1 to 4")
+    staged = cfg.get("nemochonk_staged", False)
+    if type(staged) is not bool:
+        raise ValueError("nemochonk_staged must be true or false")
+    build = root / ("build-dev/src/nemochonk" if staged else "build")
     cfg.pop("mmproj_file", None)
-    cfg.update(checkpoint="nemochonk", model_name="nemochonk", draft_dir=draft, tokenizer=str(folder),
+    raw = is_derisked(folder)
+    name = DERISKED_ID if raw else "nemochonk"
+    cfg.update(checkpoint="nemochonk", model_name=name, draft_dir=draft, tokenizer=str(folder),
+               nemochonk_derisked=raw, nemo_template=str(TEMPLATE if raw else folder / "chat_template.jinja"),
                max_context=context, nemochonk_sessions=sessions,
                dynamic_kv=True, dynamic_pool=True, context_pool=context * sessions,
-               exe=str(root / "build" / BINARIES[0]), log=str(root / "logs/nemochonk.log"),
-               args=["--model", str(folder / GGUF), "--drafter", draft, "--max-context", str(context),
+               exe=str(build / BINARIES[0]), log=str(root / "logs" / f"{name}.log"),
+               args=["--model", str(folder if raw else folder / GGUF), "--drafter", draft, "--max-context", str(context),
                      "--parallel", str(sessions)],
                env=dict(CUDA_VISIBLE_DEVICES="0", HIP_VISIBLE_DEVICES="0", OMP_PROC_BIND="close",
                         OMP_PLACES="cores", OMP_WAIT_POLICY="PASSIVE"),
@@ -45,12 +89,16 @@ def configure(cfg, root, resolve):
 
 def assets(cfg, *, binary=True, verify=True):
     paths = []
-    for name, pin in PINS.items():
+    for name, pin in pins(cfg).items():
         key = "draft_dir" if name in ("config.json", "model.safetensors") else "model_dir"
-        path = Path(cfg[key]) / name
+        bundled = name == "chat_template.jinja" and cfg.get("nemochonk_derisked")
+        path = TEMPLATE if bundled else Path(cfg[key]) / name
         if not path.is_file():
             raise ValueError(f"Missing NemoChonk asset {path}")
-        if verify and stamped_hash(path) != pin:
+        if verify and bundled:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != pin:
+                raise ValueError(f"Unexpected NemoChonk template SHA-256 for {path}")
+        elif verify and stamped_hash(path) != pin:
             file_hash(path, expected=pin)
         paths.append(path)
     if binary:
@@ -58,11 +106,13 @@ def assets(cfg, *, binary=True, verify=True):
         for name in BINARIES:
             path = folder / name
             if not path.is_file():
+                if cfg.get("nemochonk_staged"):
+                    raise ValueError(f"Missing staged {name}. Build the mantic-nemochonk target first")
                 raise ValueError(f"Build and install {name} first")
             if verify:
                 manifest = json.loads((folder / "BUILD.json").read_text())
                 with path.open("rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != manifest.get("files", {}).get(name):
-                        raise ValueError(f"Installed build identity differs for {name}")
+                        raise ValueError(f"NemoChonk build identity differs for {name}")
             paths.append(path)
     return paths

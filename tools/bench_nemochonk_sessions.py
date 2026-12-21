@@ -20,7 +20,7 @@ from serve.frontend import ShieldedPrompt
 from serve.nemochonk import NemoTemplate, Tekken
 from tools import launch
 from tools.assess_nemochonk import DEFAULT_LENGTHS, run_manifest
-from tools.nemochonk import PINS
+from tools.nemochonk import pins
 from tools.bench_ds41_sessions import together
 from tools.bench_nemochonk import PROMPTS, VOCAB, score
 from tools.setup_model import gpu
@@ -471,6 +471,8 @@ class Bench:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "sustained", "agents", "throughput"], required=True)
+    parser.add_argument("--config")
+    parser.add_argument("--model", default="nemochonk")
     parser.add_argument("--lengths", nargs="+", type=int)
     parser.add_argument("--widths", nargs="+", type=int, default=[8, 12, 16])
     parser.add_argument("--slices", nargs="+", type=int, default=[65])
@@ -502,7 +504,9 @@ def main():
         parser.error("--document requires --suite throughput, sustained or parity")
     if args.export_controls and args.suite not in ("parity", "anchor"):
         parser.error("--export-controls requires parity or anchor")
-    cfg = load(model="nemochonk")
+    cfg = load(args.config, model=args.model)
+    if cfg["checkpoint"] != "nemochonk":
+        parser.error("Select a NemoChonk model")
     validate_assets(cfg, binary=not (args.staged or args.binary_dir))
     if args.sessions and args.suite not in ("solo", "throughput"):
         parser.error("--sessions applies to the solo and throughput suites")
@@ -526,7 +530,7 @@ def main():
     if args.suite == "anchor" and any(n < 5 for n in args.lengths or ()):
         parser.error("The turn boundary check needs at least five tokens")
     folder = Path(cfg["model_dir"])
-    tok, tpl = Tekken(folder / "tekken.json"), NemoTemplate(folder / "chat_template.jinja")
+    tok, tpl = Tekken(folder / "tekken.json"), NemoTemplate(Path(cfg["nemo_template"]))
     ids = tok.encode(tpl.render([dict(role="user", content=PROMPTS[1])], enable_thinking=False), True)
     body = ids[2:-3]
     if args.document:
@@ -596,7 +600,7 @@ def main():
     if args.suite in DEFAULT_LENGTHS:
         plan = dict(suite=args.suite, lengths=args.lengths, tokens=args.tokens, repeats=args.repeats,
                     sessions=sessions, arrivals=args.arrivals, sampling=args.sampling, native=native,
-                    cache_mib=args.cache_mib, assets=PINS, env=cfg["env"],
+                    cache_mib=args.cache_mib, assets=pins(cfg), env=cfg["env"],
                     body_sha256=hashlib.sha256(np.asarray(body, dtype="<i4")).hexdigest())
         # Last write only after successful native exit and the entire matrix.
         manifest = run_manifest(directory, plan)

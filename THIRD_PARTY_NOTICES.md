@@ -74,6 +74,9 @@ The [Strata subset](src/nemochonk/strata) includes its
 CUDA kernels, cache allocation code and sampler for a single RTX 3090.
 Changes include branch-specific recurrent history and sparse attention,
 stable top-k selection and deterministic sampling tie breaks.
+The [NemoChonk template](serve/nemochonk-chat_template.jinja) comes from
+Strata's `terminal/data/nemochonk-chat_template.jinja` at the same revision
+under the same MIT license.
 
 The [TensorFold subset](src/nemochonk/tensorfold) is distributed under the
 [Apache License 2.0](src/nemochonk/tensorfold/LICENSE). Mantic extracted the

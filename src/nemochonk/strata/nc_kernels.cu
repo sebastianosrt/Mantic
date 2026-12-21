@@ -16,6 +16,22 @@
 
 namespace strata::nemochonk {
 
+// Match the fast-math calculation used to bake the GGUF's FP32 factors.
+__global__ void k_shard_factors(float* table, float max_forget) {
+    unsigned i=blockDim.x*blockIdx.x+threadIdx.x;
+    float x=__uint_as_float(i<<16);
+    float gate=1.f/(1.f+expf(-x));
+    table[i]=gate;
+    table[65536+i]=2.f*gate;
+    table[2*65536+i]=1.f-max_forget+max_forget*gate;
+    table[3*65536+i]=-expf(x);
+}
+
+void nc_shard_factors(float* table, cudaStream_t stream) {
+    k_shard_factors<<<256,256,0,stream>>>(table,.1f);
+}
+
+
 // ---- Runtime per-device SM capability cache ----
 static int g_dev_sm_cache[32] = {};
 

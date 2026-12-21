@@ -17,6 +17,9 @@
 
 namespace strata::nemochonk {
 
+// BF16-indexed read, write, retention and decay factors for raw shards.
+void nc_shard_factors(float* table, cudaStream_t stream);
+
 // For tree verification each row addresses only its ancestors plus itself.
 struct SequenceSpan {
     int first, count, slot;
