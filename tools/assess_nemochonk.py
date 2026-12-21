@@ -146,15 +146,38 @@ def metrics(item):
     return values
 
 
-def compare(pairs, *, legacy=False):
+def target_plan(plan):
+    """Allow only the choice of a pinned Preview drafter to differ between builds."""
+    from tools.nemochonk import DMTP, PINS, pins
+    if not plan:
+        raise ValueError("A completed benchmark manifest is required for drafter comparisons")
+    native = list(plan["native"])
+    if native.count("--drafter") != 1 or native[-1] == "--drafter":
+        raise ValueError("Missing or repeated drafter path")
+    index = native.index("--drafter") + 1
+    dmtp = Path(native[index]).name == DMTP
+    if (str(native[index]).endswith(".strata") != dmtp or
+            plan["assets"] != pins({"nemo_drafter": "dmtp5" if dmtp else "dflash2"})):
+        raise ValueError("Expected pinned Preview assets")
+    del native[index-1:index+1]
+    return dict(plan, native=native, assets={k: v for k, v in PINS.items()
+                                           if k not in ("config.json", "model.safetensors")})
+
+
+def compare(pairs, *, legacy=False, compare_drafters=False):
     """Collapse repeats within a process before taking medians across process pairs."""
     samples = defaultdict(list)
     identities = {}
     builds = [None, None]
     plans = []
+    settings = {}
     for pair in pairs:
         for i, folder in enumerate(pair):
             plan = check_manifest(folder, legacy)
+            if compare_drafters:
+                if settings.setdefault(i, plan) != plan:
+                    raise ValueError(f"Drafter settings changed within a build in {folder}")
+                plan = target_plan(plan)
             if plans and plan != plans[0]:
                 raise ValueError(f"Benchmark settings mismatch in {folder}")
             plans.append(plan)
@@ -191,8 +214,9 @@ def main():
     parser.add_argument("--pair", nargs=2, type=Path, action="append", required=True,
                         metavar=("BASELINE", "CANDIDATE"))
     parser.add_argument("--legacy", action="store_true", help="allow historical runs without completion checks")
+    parser.add_argument("--compare-drafters", action="store_true", help="allow different pinned Preview drafters")
     args = parser.parse_args()
-    for row in compare(args.pair, legacy=args.legacy):
+    for row in compare(args.pair, legacy=args.legacy, compare_drafters=args.compare_drafters):
         print(json.dumps(row))
 
 

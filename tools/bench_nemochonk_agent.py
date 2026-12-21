@@ -154,6 +154,7 @@ def measure(cfg, cases, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dmtp", action="store_true", help="benchmark the pinned Preview DMTP-5 drafter")
     parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--config", type=Path)
@@ -163,6 +164,9 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     cfg = load(args.config, quantize=args.quantize, model="nemochonk")
+    if args.dmtp:
+        from tools.nemo_calibration import select
+        cfg = select(cfg, "dmtp5")
     if args.staged:
         cfg["exe"] = str(ROOT / "build-dev/src/nemochonk/mantic-nemochonk")
         cfg["nemochonk_staged"] = True

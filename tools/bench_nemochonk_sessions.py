@@ -470,6 +470,7 @@ class Bench:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dmtp", action="store_true", help="benchmark the pinned Preview DMTP-5 drafter")
     parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "sustained", "agents", "throughput"], required=True)
     parser.add_argument("--config")
@@ -506,6 +507,9 @@ def main():
     if args.export_controls and args.suite not in ("parity", "anchor"):
         parser.error("--export-controls requires parity or anchor")
     cfg = load(args.config, quantize=args.quantize, model=args.model)
+    if args.dmtp:
+        from tools.nemo_calibration import select
+        cfg = select(cfg, "dmtp5")
     if cfg["checkpoint"] != "nemochonk":
         parser.error("Select a NemoChonk model")
     validate_assets(cfg, binary=not (args.staged or args.binary_dir))

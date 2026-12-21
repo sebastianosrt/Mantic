@@ -156,6 +156,20 @@ class TestSessionRates(unittest.TestCase):
         plan.update(suite="capacity", lengths=[65536, 131072, 261120])
         self.assertEqual(len(list(case_matrix(plan))), 29)
 
+    def test_drafter_comparison_keeps_precision_and_asset_checks(self):
+        from tools.assess_nemochonk import target_plan
+        from tools.nemochonk import DMTP, pins
+        base = dict(native=["--drafter", "DFlash2"], assets=pins({}))
+        mtp = dict(native=["--drafter", DMTP], assets=pins({"nemo_drafter": "dmtp5"}))
+        self.assertEqual(target_plan(base), target_plan(mtp))
+        mtp["native"].append("--quantize")
+        self.assertNotEqual(target_plan(base), target_plan(mtp))
+        mtp["assets"][DMTP] = "corrupt"
+        with self.assertRaises(ValueError):
+            target_plan(mtp)
+        with self.assertRaises(ValueError):
+            target_plan(None)
+
     def test_manifest(self):
         from tools.assess_nemochonk import case_matrix, compare, run_manifest
         plan = dict(suite="throughput", lengths=[512], tokens=16, sessions=1, repeats=1, arrivals=False)

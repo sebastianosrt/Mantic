@@ -1,4 +1,4 @@
-"""NemoChonk's direct GGUF and consolidated shard loaders and the matching DFlash2 companions."""
+"""NemoChonk's direct GGUF and consolidated shard loaders and the matching draft companions."""
 import hashlib
 import json
 import os
@@ -16,6 +16,8 @@ SHARDS = tuple(f"consolidated-{i:05d}-of-00004.safetensors" for i in range(1, 5)
 FIRST_SHARD_BYTES = 19_998_636_866
 TEMPLATE = Path(__file__).resolve().parents[1] / "serve/nemochonk-chat_template.jinja"
 DRAFT = "NemoChonk-Nano-95B-A7B-DFlash2"
+DMTP = "NemoChonk-Nano-95B-A7B-DMTP5.strata"
+DMTP_HASH = "af6e03223b72cf7533fee38bd378751f35c94bb081b6051ea75d68ab227aa86a"
 LABEL = "MXFP4_MOE + DFlash2"
 PINS = {
     GGUF: "1bd2b0e999e25293e6b724345244d6582c5276fdc8893984203432349475ef2e",
@@ -50,11 +52,19 @@ def targets(folder):
 
 
 def pins(cfg):
+    if cfg.get("nemo_drafter") == "dmtp5":
+        return {**{k: v for k, v in PINS.items() if k not in ("config.json", "model.safetensors")}, DMTP: DMTP_HASH}
     return DERISKED_PINS if cfg.get("nemochonk_derisked") else PINS
 
 
 def label(cfg):
-    return DERISKED_LABEL if cfg.get("nemochonk_derisked") else LABEL
+    if cfg.get("nemochonk_derisked"):
+        return DERISKED_LABEL
+    if cfg.get("nemo_drafter") == "dmtp5":
+        return "MXFP4_MOE + DMTP-5"
+    if cfg.get("model_dir") and (Path(cfg["model_dir"]).parent / (TARGET + "-Strata") / DMTP).is_file():
+        return "MXFP4_MOE + auto draft"
+    return LABEL
 
 
 def configure(cfg, root, resolve, *, quantize=False):
@@ -93,7 +103,7 @@ def configure(cfg, root, resolve, *, quantize=False):
 def assets(cfg, *, binary=True, verify=True):
     paths = []
     for name, pin in pins(cfg).items():
-        key = "draft_dir" if name in ("config.json", "model.safetensors") else "model_dir"
+        key = "draft_dir" if name in ("config.json", "model.safetensors", DMTP) else "model_dir"
         bundled = name == "chat_template.jinja" and cfg.get("nemochonk_derisked")
         path = TEMPLATE if bundled else Path(cfg[key]) / name
         if not path.is_file():
