@@ -17,6 +17,11 @@
     "commit": "1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2",
     "used_by": "src/nemochonk/strata and serve/nemochonk-chat_template.jinja"
   },
+  "strata-dmtp": {
+    "url": "https://github.com/Niko1221/Strata.git",
+    "commit": "5e99cab09deed62e2628d2b5a710dfe99cee9ab8",
+    "used_by": "src/nemochonk/strata/mtp.cuh"
+  },
   "strata-s8": {
     "url": "https://github.com/Niko1221/Strata.git",
     "commit": "498e83443241ed51e7054ce5c89dcd90406aa10f",

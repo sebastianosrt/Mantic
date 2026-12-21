@@ -1,4 +1,4 @@
-add_executable(mantic-nemochonk main.cpp engine.cu s8.cu dflash.cu shards.cpp sampling.cpp experts.cpp strata/nc_kernels.cu)
+add_executable(mantic-nemochonk main.cpp engine.cu dmtp.cu s8.cu dflash.cu shards.cpp sampling.cpp experts.cpp strata/nc_kernels.cu)
 set_target_properties(mantic-nemochonk PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
 target_link_libraries(mantic-nemochonk PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
 target_include_directories(mantic-nemochonk PRIVATE ${PROJECT_SOURCE_DIR}/third_party)

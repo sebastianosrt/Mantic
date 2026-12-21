@@ -12,6 +12,14 @@ static void hip_check(hipError_t e) {
 class Radeon final : public Helper {
     hipStream_t stream{};
     Group* groups{};
+    // Small dispatches can consume the command and latent rows directly
+    // from coherent system memory. finish() fences the next CPU overwrite.
+    struct Dispatch {
+        Group groups[160];
+        uint16_t latent[16*768];
+    };
+    Dispatch *command{}, *mapped{};
+    float* mapped_result{};
     float *tiled{}, *latent{}, *inter{}, *result{}, *staging{};
     std::vector<void*> registered;
     std::vector<int> slots;
@@ -24,6 +32,8 @@ public:
         hip_check(hipGetDeviceProperties(&prop,0));
         if (strncmp(prop.gcnArchName,"gfx1151",7)) throw std::runtime_error("expected gfx1151");
         hip_check(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+        hip_check(hipHostMalloc(&command,sizeof(Dispatch),hipHostMallocMapped));
+        hip_check(hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped),command,0));
         hip_check(hipMalloc(&groups,chunk*10*sizeof(Group)));
         hip_check(hipMalloc(&tiled,chunk*768*4));
         hip_check(hipMalloc(&latent,chunk*768*4));
@@ -34,6 +44,7 @@ public:
     ~Radeon() override {
         if (stream) (void)hipStreamSynchronize(stream);
         for (auto p : registered) (void)hipHostUnregister(p);
+        if (command) (void)hipHostFree(command);
         (void)hipFree(groups);
         (void)hipFree(tiled);
         (void)hipFree(latent);
@@ -53,6 +64,10 @@ public:
         if (hipHostRegister(output,bytes,hipHostRegisterDefault)==hipSuccess) {
             registered.push_back(output);
             direct=output;
+            if (hipHostGetDevicePointer(reinterpret_cast<void**>(&mapped_result),output,0)!=hipSuccess) {
+                mapped_result=nullptr;
+                (void)hipGetLastError();
+            }
         } else {
             // Some drivers cannot register another runtime's pinned pages.
             (void)hipGetLastError();
@@ -84,6 +99,16 @@ public:
                 width=std::max(width,jobs[i].count);
                 slots.insert(slots.end(),jobs[i].slots,jobs[i].slots+jobs[i].count);
             }
+        }
+        if (verify && ordered && rows<=16) {
+            memcpy(command->groups,jobs,n*sizeof(Group));
+            memcpy(command->latent,x,rows*768*sizeof(uint16_t));
+            launch_grouped<true>(mapped->groups,counts.data(),mapped->latent,tiled,rows,inter,
+                                 mapped_result ? mapped_result : result,stream);
+            hip_check(hipGetLastError());
+            if (!mapped_result)
+                hip_check(hipMemcpyAsync(direct ? direct : staging,result,packed*768*4,hipMemcpyDeviceToHost,stream));
+            return;
         }
         upload(groups,jobs,n);
         auto input=reinterpret_cast<uint16_t*>(latent);

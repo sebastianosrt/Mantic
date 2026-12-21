@@ -139,7 +139,7 @@ int main(int argc,char** argv) try {
         if (!id.empty()) std::cout<<"@"<<id<<" ";
         std::cout<<line<<std::endl;
     };
-    std::cout<<"INFO family=nemochonk draft=dflash2 kv=bf16 prefill="<<o.prefill<<" decode="<<o.decode
+    std::cout<<"INFO family=nemochonk draft="<<(o.use_dmtp() ? "dmtp5" : "dflash2")<<" kv=bf16 prefill="<<o.prefill<<" decode="<<o.decode
              <<" precision="<<(o.quantize ? "s8_k" : "bf16")<<" sessions="<<o.parallel<<std::endl;
     std::cout<<"READY "<<o.context<<" stop mux="<<o.parallel<<std::endl;
     // Register the cancellation flag before reading the next command. Only

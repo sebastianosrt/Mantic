@@ -1,5 +1,6 @@
 // Explicit GPU qualification only. Run with serving stopped under the shared lock.
 #include "runtime.cuh"
+#include "expert_kernel.cuh"
 #include "topk.cuh"
 #include "s8.cuh"
 #include <numeric>
@@ -7,6 +8,22 @@
 #include <limits>
 
 namespace mantic::nemo {
+__global__ void compare_nibbles(int* errors) {
+    unsigned w=blockIdx.x*256+threadIdx.x;
+    float4 v=unpack_mx(w);
+    if (__float_as_uint(v.x)!=__float_as_uint(elem(w)) ||
+        __float_as_uint(v.y)!=__float_as_uint(elem(w>>8)) ||
+        __float_as_uint(v.z)!=__float_as_uint(elem(w>>4)) ||
+        __float_as_uint(v.w)!=__float_as_uint(elem(w>>12))) atomicAdd(errors,1);
+}
+void check_mx(Arena& arena) {
+    int errors=0;
+    auto d=arena.upload(&errors,1);
+    compare_nibbles<<<256,256>>>(d);
+    check(cudaMemcpy(&errors,d,sizeof(errors),cudaMemcpyDeviceToHost));
+    require(!errors,"MXFP4 unpack differs from scalar layout");
+}
+
 void check_shortlist(Arena& arena) {
     std::vector<float> logits(W*V);
     std::mt19937 rng(44);
@@ -136,6 +153,7 @@ int main(int argc, char** argv) {
     if (argc==2 && std::string(argv[1])=="--host-only") return 0;
     require(argc==1,"unexpected arguments");
     Arena arena;
+    check_mx(arena);
     check_greedy(arena);
     check_shortlist(arena);
     check_s8(arena);

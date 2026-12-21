@@ -1,6 +1,7 @@
 // Mantic's continuous batching NemoChonk backend. Model geometry is fixed to
 // the local 95B-A7B MXFP4_MOE conversion, with 40 blocks and no NextN.
 #include "engine.hpp"
+#include "dmtp.cuh"
 #include "shards.hpp"
 #include "runtime.cuh"
 #include "index.cuh"
@@ -91,8 +92,8 @@ struct Session {
         return !job->cancel && stats.finish!="stop" && stats.generated<req().limit;
     }
     void snapshot(bool save,bool rewind,cudaStream_t stream) {
-        // Draft rings cover the unfinished block too. Only recurrence
-        // needs a separate copy at the start of that block.
+        // DFlash rings cover the unfinished block too. Recurrent state
+        // and DMTP's previous readout need the exact boundary snapshot.
         size_t offset=0;
         for (auto& a:backup) {
             if (rewind && save && offset>=recurrent_bytes) break;
@@ -149,8 +150,8 @@ struct Model final : Engine {
     cudaEvent_t routed{}, promoted{};
     cudaEvent_t marks[41]{};
     uint8_t* promotion=nullptr;
-    // Rotate through the 28 routed layers. Seven uploads fit within
-    // a typical solo draft round on the PCIe 4 x4 link.
+    // Queue copies in layer order. Only the first consumer of each new
+    // expert waits on its event. Alternate banks until the round fence.
     static constexpr int pace=4, max_pending=(28+pace-1)/pace;
     struct Pending {
         Block* block;
@@ -158,7 +159,9 @@ struct Model final : Engine {
         uint8_t* data;
     };
     Pending pending[max_pending]{};
-    int pending_count=0, phase=0;
+    int pending_count=0, phase=0, bank=0;
+    cudaEvent_t uploaded[28]{};
+    bool awaiting[28]{};
     uint8_t* decode_staging=nullptr;
     cudaStream_t copies{};
     uint64_t updates=0;
@@ -171,6 +174,7 @@ struct Model final : Engine {
     TopK top;
     float* readout{};
     Draft draft{};
+    std::unique_ptr<Dmtp> dmtp;
     std::unique_ptr<Helper> helper;
     void* lib{};
     std::vector<uint8_t*> hot;
@@ -215,6 +219,7 @@ struct Model final : Engine {
             cudaStreamDestroy(copies);
             if (opts.benchmark) fprintf(stderr,"[nemo] decode updates %lu\n",updates);
         }
+        for (auto event:uploaded) if (event) cudaEventDestroy(event);
         if (promoted) cudaEventDestroy(promoted);
         helper.reset();
         if (lib) dlclose(lib);
@@ -427,9 +432,10 @@ struct Model final : Engine {
                 }
             }
             require(descriptors.size()==128,"unexpected recurrent layout");
+            if (dmtp) saveable(c,dmtp->state(i),sizeof(MtpState));
             c.recurrent_bytes=c.bytes;
             c.rollback=arena.upload(descriptors.data(),descriptors.size());
-            for (auto& a:draft.layers) {
+            if (!dmtp) for (auto& a:draft.layers) {
                 saveable(c,a.keys+i*a.ring*1024,a.ring*2048);
                 saveable(c,a.values+i*a.ring*1024,a.ring*2048);
             }
@@ -481,6 +487,8 @@ struct Model final : Engine {
         int need=(end+4095)/4096;
         if (need==c.mapped) return;
         check(cudaStreamSynchronize(s));
+        // A resize may release the destination rank before its layer runs.
+        if (copies && verify) check(cudaStreamSynchronize(copies));
         c.mapped=need;
         auto extent=[&](NcVmmRange& kv,int pages,int j) {
             size_t bytes=size_t(pages)*4096*(j==2 ? 256 : 512);
@@ -570,6 +578,8 @@ struct Model final : Engine {
 
     void init() {
         check(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+        require(!opts.use_dmtp() || !std::filesystem::is_directory(opts.model),
+                "DMTP-5 requires the Preview GGUF");
         if (std::filesystem::is_directory(opts.model) &&
             std::filesystem::is_regular_file(std::filesystem::path(opts.model)/"consolidated.safetensors.index.json")) {
             Arena staging;
@@ -590,7 +600,8 @@ struct Model final : Engine {
         require(cublasSetStream(blas,s)==CUBLAS_STATUS_SUCCESS,"cuBLAS stream failed");
         if (opts.prefill=="ordered") {
             promotion=arena.host<uint8_t>(Demand::limit*expert_bytes);
-            decode_staging=arena.host<uint8_t>(max_pending*expert_bytes);
+            decode_staging=arena.host<uint8_t>(2*max_pending*expert_bytes);
+            for (auto& event:uploaded) check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
             check(cudaStreamCreateWithFlags(&copies,cudaStreamNonBlocking));
             check(cudaEventCreateWithFlags(&promoted,cudaEventDisableTiming));
         }
@@ -606,18 +617,19 @@ struct Model final : Engine {
             require(make,"missing Radeon helper");
             helper.reset(make(n,edges.data()));
         }
-        // The embedding table is accessed by row, unlike the dense output
-        // head. Its mapped host copy saves 1.5 GiB at high occupancy.
-        if (opts.parallel>1) {
+        // Each token reads only one embedding. A mapped table frees
+        // 1.5 GiB for experts even with just one ordered decoder.
+        if (opts.prefill=="ordered" || opts.parallel>1) {
             auto table=arena.host<BF>(size_t(V)*H);
             read_matrix("token_embd.weight",table,V,H);
             check(cudaHostGetDevicePointer(&emb,table,0));
         } else emb=matrix("token_embd.weight",V,H);
         if (opts.quantize) s8.init(arena,n);
-        head=dense("output.weight",V,H,opts.quantize,true);
+        head=dense("output.weight",V,H,opts.quantize,!opts.use_dmtp());
         final_norm=norm("output_norm.weight",H);
         readout=floats("hc_head_read.weight",3);
-        draft.load(arena,opts.drafter,s,blas,n,opts.vocab,opts.parallel);
+        if (opts.use_dmtp()) dmtp=load_dmtp(arena,opts.drafter,s,blas,emb,head,n,opts.parallel,opts.graphs);
+        else draft.load(arena,opts.drafter,s,blas,n,opts.vocab,opts.parallel);
         int experts=0;
         for (int i=0;i<40;++i) {
             load_block(i,experts);
@@ -763,7 +775,7 @@ struct Model final : Engine {
     }
 
     void tap(int slot) {
-        if (!features) return;
+        if (dmtp || !features) return;
         check(cudaMemcpy2DAsync(features+slot*H,5*H*2,normed,H*2,H*2,
                                               rows,cudaMemcpyDeviceToDevice,s));
     }
@@ -813,7 +825,7 @@ struct Model final : Engine {
         auto change=b.demand.decode(demand,b.slot,b.moe%pace==phase);
         if (change.incoming<0) return;
         require(pending_count<max_pending,"too many pending expert swaps");
-        auto data=decode_staging+pending_count*expert_bytes;
+        auto data=decode_staging+(bank*max_pending+pending_count)*expert_bytes;
         std::memcpy(data,b.host+change.incoming*expert_bytes,expert_bytes);
         pending[pending_count++]={&b,change,data};
     }
@@ -821,7 +833,6 @@ struct Model final : Engine {
     void upload_decode() {
         // Prefill, cache growth or refill can invalidate either side
         // of a staged replacement. Resolve its current slot at launch.
-        int n=0;
         for (int i=0;i<pending_count;++i) {
             auto job=pending[i];
             auto& b=*job.block;
@@ -829,19 +840,12 @@ struct Model final : Engine {
             if (victim<0) continue;
             check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,job.data,expert_bytes,
                                   cudaMemcpyHostToDevice,copies));
-            pending[n++]=job;
+            check(cudaEventRecord(uploaded[b.moe],copies));
+            awaiting[b.moe]=true;
+            publish(b,job.change,victim);
+            ++updates;
         }
-        pending_count=n;
-    }
-
-    void finish_decode() {
-        if (!pending_count) return;
-        check(cudaStreamSynchronize(copies));
-        for (int i=0;i<pending_count;++i) {
-            auto& job=pending[i];
-            publish(*job.block,job.change,job.block->slot[job.change.outgoing]);
-        }
-        updates+=pending_count;
+        bank^=1;
         pending_count=0;
     }
 
@@ -903,6 +907,10 @@ struct Model final : Engine {
             }
         }
         if (!hip.empty()) helper->start(hip.data(),hip.size(),host.latent,rows,ordered,verify);
+        if (awaiting[b.moe]) {
+            check(cudaStreamWaitEvent(s,uploaded[b.moe],0));
+            awaiting[b.moe]=false;
+        }
         if (count) {
             bool bulk=ordered && (verify || rows>W);
             Widths counts{};
@@ -1252,7 +1260,8 @@ struct Model final : Engine {
         // No proposal reads this ring until the prompt has finished.
         // Drop only whole chunks overwritten in every layer. Retained
         // projections run with their original shapes and positions.
-        features=keep_draft_chunk(remaining,draft.layers[4].ring) ? c.features : nullptr;
+        features=(dmtp ? remaining<=MtpState::ring+opts.chunk : keep_draft_chunk(remaining,draft.layers[4].ring))
+            ? c.features : nullptr;
         if (!c.layer) embed(ids.data()+c.pos);
         // Queue consecutive layers without blocking the host after each
         // one. Account for queued CUDA work even when enqueueing is fast.
@@ -1292,7 +1301,8 @@ struct Model final : Engine {
         if (features) {
             output(!remaining);
             Draft::Commit prompt{features,c.id,c.pos,rows};
-            draft.absorb(&prompt,1,remaining);
+            if (dmtp) dmtp->absorb(c.id,c.pos,ids.data()+c.pos,normed,rows);
+            else draft.absorb(&prompt,1,remaining);
         }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(s));
@@ -1339,7 +1349,8 @@ struct Model final : Engine {
             greedy|=!c.sampling;
             compact|=shortlist(c);
             bool automatic=mode(c)=="auto";
-            int depth=n>1 ? count[j] : std::min(limits[j],automatic ? c.controller.choose().depth : limits[j]);
+            int depth=n>1 ? count[j] : limits[j];
+            if (n==1 && automatic && !dmtp) depth=std::min(depth,c.controller.choose().depth);
             std::span<const int> suffix;
             if (automatic) {
                 if (c.controller.suffix_cooldown) --c.controller.suffix_cooldown;
@@ -1361,11 +1372,16 @@ struct Model final : Engine {
                 inputs[drafts++]={c.id,c.pending,c.pos,depth,automatic ? depth>2 : mode(c)=="tree"};
             }
         }
+        bool anchored[max_sessions]{};
         if (drafts) {
             Proposal proposed[max_sessions]{};
             upload_decode();
-            draft.propose(inputs,drafts,emb,draft_head,proposed);
-            finish_decode();
+            if (dmtp) {
+                for (int i=0;i<drafts;++i) {
+                    dmtp->propose(inputs[i],proposed[i]);
+                    anchored[map[i]]=inputs[i].count>0;
+                }
+            } else draft.propose(inputs,drafts,emb,draft_head,proposed);
             for (int j=0;j<drafts;++j) plans[map[j]]=proposed[j];
         } else {
             // No draft to overlap with. A synchronous upload here would
@@ -1422,7 +1438,12 @@ struct Model final : Engine {
                 c.controller.observe(p.paths[row].size-1,had_child);
             }
         }
-        draft.absorb(commits,n);
+        if (dmtp) {
+            for (int j=0;j<n;++j) {
+                auto& a=commits[j];
+                dmtp->absorb(batch[j]->id,a.start,plans[j].ids,normed+spans[j].first*H,a.rows,anchored[j]);
+            }
+        } else draft.absorb(commits,n);
         check(cudaStreamSynchronize(s));
         double total=elapsed(before), verify_ms=elapsed(verify_start);
         schedule.decode_ms[n]=.8*schedule.decode_ms[n]+.2*total;

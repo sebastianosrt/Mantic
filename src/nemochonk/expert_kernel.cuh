@@ -18,6 +18,18 @@ __device__ inline float from_byte(unsigned v) {
     unsigned short bits=v<<8;
     return float(__builtin_bit_cast(_Float16,bits));
 }
+#else
+// Magnitudes index the high bytes of the half representations. Restore
+// the sign bits and undo the split-half order of the four nibbles.
+__device__ inline float4 unpack_mx(unsigned w) {
+    unsigned v=__byte_perm(0x3e3c3800u,0x46444240u,w&0x7777);
+    unsigned sign=(__byte_perm(w,w>>4,0x5140)&0x08080808u)<<4;
+    v|=sign;
+    unsigned a=__byte_perm(v,0,0x2404), b=__byte_perm(v,0,0x3414);
+    float2 lo=__half22float2(__halves2half2(__ushort_as_half(a),__ushort_as_half(a>>16)));
+    float2 hi=__half22float2(__halves2half2(__ushort_as_half(b),__ushort_as_half(b>>16)));
+    return make_float4(lo.x,lo.y,hi.x,hi.y);
+}
 #endif
 __device__ inline float round_bf(float x) {
     unsigned u=__float_as_uint(x);
@@ -74,10 +86,15 @@ __global__ void mx_rows(const Group* __restrict__ jobs, const float* __restrict_
             float scale=__uint_as_float((e&255)<<23);
             float w0,w1,w2,w3;
 #ifdef __HIPCC__
-            if constexpr (exact && !checking) {
+            if constexpr (exact) {
                 unsigned lo=half_bytes(words[u/2])>>((u&1)*16);
                 unsigned hi=half_bytes(words[u/2]>>4)>>((u&1)*16);
                 w0=from_byte(lo); w1=from_byte(lo>>8); w2=from_byte(hi); w3=from_byte(hi>>8);
+            } else
+#else
+            if constexpr (exact) {
+                auto vals=unpack_mx(w);
+                w0=vals.x; w1=vals.y; w2=vals.z; w3=vals.w;
             } else
 #endif
             {

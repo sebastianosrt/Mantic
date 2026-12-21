@@ -17,6 +17,7 @@ struct Options {
     int cache_mib=0;
     bool compare_placement=false;
     bool quantize=false;
+    bool use_dmtp() const { return drafter.ends_with(".strata"); }
     bool graphs=true, benchmark=false, check_rows=false;
 };
 struct Request {

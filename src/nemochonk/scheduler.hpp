@@ -85,10 +85,10 @@ inline bool keep_draft_chunk(unsigned remaining, unsigned ring) {
 }
 
 // A bounded request-local index. A candidate is read only after an exact
-// six-token match. Neither hash collisions nor a slot's previous owner can
+// four-token match. Neither hash collisions nor a slot's previous owner can
 // supply tokens. Keep proposed control tokens out of copied text.
 struct Suffix {
-    static constexpr int length=6, buckets=8192;
+    static constexpr int length=4, buckets=8192;
     std::array<int,buckets> ends{};
     std::vector<int> history;
     int bucket(int end) const {
