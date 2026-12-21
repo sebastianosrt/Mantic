@@ -4,6 +4,7 @@
 #include "topk.cuh"
 #include "index.cuh"
 #include "s8.cuh"
+#include "strata/mtp.cuh"
 #include <numeric>
 #include <random>
 #include <limits>
@@ -132,6 +133,35 @@ void check_shortlist(Arena& arena) {
         for (int j=0;j<64;++j)
             require(list[j].id==ids[j] && list[j].value==x[ids[j]],"GPU top-k mismatch");
     }
+}
+
+void check_proxy(Arena& arena) {
+    using namespace mtp;
+    std::vector<BF> weights(4*H,BF(0.f));
+    std::vector<float> input(H);
+    MtpLmHeadView head{};
+    head.bf=arena.upload(weights.data(),weights.size());
+    int rows[]={0,1,2,3}, empty[]={-1,-1,-1,-1};
+    float values[]={0,0,0,0};
+    auto ids=arena.upload(rows,4);
+    auto scores=arena.upload(values,4);
+    auto out=arena.device<MtpProxyResult>(1);
+    auto run=[&](const int* candidates,float z) {
+        auto x=arena.upload(input.data(),H);
+        auto list=arena.upload(candidates,4);
+        auto sum=arena.upload(&z,1);
+        k_mtp_proxy_rescore<<<1,512>>>(x,head,ids,scores,sum,scores,list,1,out);
+        MtpProxyResult result;
+        check(cudaMemcpy(&result,out,sizeof(result),cudaMemcpyDeviceToHost));
+        return result;
+    };
+    auto valid=run(rows,4);
+    require(valid.tok==0 && valid.prob==.25f,"DMTP changed a valid zero-token proposal");
+    auto rejected=[](MtpProxyResult r) { return r.tok<0 && r.prob==0; };
+    require(rejected(run(empty,0)),"DMTP accepted an empty candidate set");
+    require(rejected(run(rows,NAN)),"DMTP accepted a nonfinite proxy sum");
+    input[0]=NAN;
+    require(rejected(run(rows,4)),"DMTP accepted nonfinite exact scores");
 }
 
 void check_s8(Arena& arena) {
@@ -265,5 +295,6 @@ int main(int argc, char** argv) {
     check_prompt_index(arena);
     check_shortlist(arena);
     check_s8(arena);
+    check_proxy(arena);
     check_selector(arena);
 }

@@ -1371,7 +1371,9 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     float z_part = 0.0f;
     for (int t = tid; t < n_tiles; t += 512) {
         const float zt = tile_z[t];
-        if (zt > 0.0f) z_part += zt * __expf(tile_m[t] - best_ex);
+        // Empty tiles contribute zero. A NaN must propagate to the final
+        // validity check instead of silently removing mass from the sum.
+        if (zt != 0.0f) z_part += zt * __expf(tile_m[t] - best_ex);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) z_part += __shfl_xor_sync(0xffffffffu, z_part, off);
@@ -1384,6 +1386,12 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
         for (int w = 0; w < 16; ++w) z_tot += s_wz[w];
         for (int c = 0; c < n_cand; ++c) {
             z_tot += __expf(s_exact[c] - best_ex) - __expf(s_cval[c] - best_ex);
+        }
+        // fmaxf(1, NaN) returns 1. Never turn a failed rescore or an
+        // empty shortlist into a confident proposal of token zero.
+        if (!n_cand || !isfinite(best_ex) || !isfinite(z_tot) || z_tot <= 0.0f) {
+            *d_out = {-1, 0.0f, 0.0f, -1};
+            return;
         }
         const float prob = 1.0f / fmaxf(1.0f, z_tot);
         d_out->tok = s_best_tok;
