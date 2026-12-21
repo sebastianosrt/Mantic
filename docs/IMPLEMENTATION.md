@@ -14,7 +14,10 @@ between DFlash2 and DMTP-5](NEMOCHONK.md#automatic-drafter-selection).
 It has its own target kernels, draft weights,
 Tekken tokenizer and scheduler for up to four sessions. The
 [session benchmarks](../README.md#nemochonk-nano-preview-session-throughput)
-use the original Preview GGUF. [Drafter and transfer measurements](NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements)
+use the original Preview GGUF. The [staged prompt and decode results](NEMOCHONK.md#preview-prompt-and-decode-measurements)
+cover 4K–32K traffic with DMTP-5, the DFlash2 comparison at 4K and
+default sampling during sustained arrivals.
+[Earlier drafter and transfer measurements](NEMOCHONK.md#preview-drafter-and-expert-transfer-measurements)
 cover exact scores, sampled turns and prompt arrivals. The four-session
 BF16 sampled test lacked simultaneous decode in one of its three rounds.
 See [the installed build checks](NEMOCHONK.md#installed-build-checks-on-21-december-2026)

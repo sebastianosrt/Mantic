@@ -248,6 +248,16 @@ See [concurrent sessions](docs/REFERENCE.md#concurrent-sessions) for details.
 
 ### NemoChonk Nano Preview session throughput
 
+#### Staged prompt and decode improvements
+
+[The staged Preview build](docs/NEMOCHONK.md#preview-prompt-and-decode-measurements)
+improved median fresh prompt throughput by **24.5% in BF16** and
+**27.0% with `--quantize`** over the DMTP-5 build below. The 4K–32K
+sweep covered one to four active sessions. Median cached decode rose
+1.7% in both modes. Rendered follow-up turns per minute rose 2.6%
+in BF16 and 3.1% with S8_K. On the separate sampled coding replay,
+four S8_K sessions completed 33.03 turns/min, up from 30.84.
+
 #### Automatic DMTP-5 selection
 
 On the RTX 3090 at 250 W and Radeon 8060S, DMTP-5 won calibration
