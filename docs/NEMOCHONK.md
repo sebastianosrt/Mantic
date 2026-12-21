@@ -469,8 +469,11 @@ directly. For the GGUF it needs the original
 the last prompt logits on the same arithmetic, Python and Italian prompts.
 The checks require equal top tokens, KL at most 0.001 nats and absolute
 NLL change at most 0.01 nats on the reference top token. The paired run
-compares target-only, linear, tree and automatic modes with identical
-placement in one process. It resets the prompt cache between cases.
+compares target-only, linear and automatic modes with identical
+placement in one process. DMTP-5 proposes a chain of up to six tokens
+and may decline to draft on a low-confidence step. Only the DFlash2
+fallback tests tree proposals. The paired run resets the prompt cache
+between cases.
 `--check-rows` additionally compares all 262,144 FP32 scores before every
 draw to the plain run, byte for byte. It also checks the terminal draw.
 A benchmark that copies scores to the host includes that overhead.

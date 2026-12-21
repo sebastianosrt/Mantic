@@ -153,15 +153,16 @@ class Bench:
               "hot", a["hot"], "host MiB", a["host"] >> 20, flush=True)
         return group
 
-    def parity(self, lengths, compare_placement):
+    def parity(self, lengths, compare_placement, drafter):
+        long_mode = "linear depth=5" if drafter == "dmtp5" else "tree depth=5"
         for length in lengths:
             refs = []
             for j in range(4):
                 refs += self.run("control", [self.request(j, length, 48, f"mode=off control={j}", bool(j % 2))])
-            for width, mode in ((8, "linear depth=3"), (12, "tree depth=5"), (16, "auto"), (8, "auto")):
+            for width, mode in ((8, "linear depth=3"), (12, long_mode), (16, "auto"), (8, "auto")):
                 batch = [self.request(j, length, 48, f"mode={mode} control={j} width={width} fresh=0", bool(j % 2))
                          for j in range(4)]
-                self.run("parity", batch, width=width, mode=mode)
+                self.run("parity", batch, width=width, mode=mode, drafter=drafter)
                 if any(a["tokens"] != b["tokens"] or not b["joint"] for a, b in zip(refs, batch)):
                     raise RuntimeError("Mismatch or missing joint verification")
             if compare_placement:
@@ -633,7 +634,7 @@ def main():
                 while not bench.receive()[1].startswith("READY "):
                     pass
                 if args.suite == "parity":
-                    bench.parity(args.lengths or [96, 2044, 4092], args.compare_placement)
+                    bench.parity(args.lengths or [96, 2044, 4092], args.compare_placement, cfg["nemo_drafter"])
                 elif args.suite == "anchor":
                     bench.anchor(args.lengths or [96, 513, 514, 1960])
                 elif args.suite == "cancel":

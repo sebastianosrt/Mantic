@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from tools.bench_nemochonk import draft_modes
 from tools.bench_nemochonk_sessions import Bench
 
 
@@ -27,6 +28,14 @@ class Replay(Bench):
 
 
 class TestSessionRates(unittest.TestCase):
+    def test_paired_modes_match_the_drafter(self):
+        for boundary in (None, 2048):
+            modes = draft_modes("dmtp5", boundary)
+            self.assertEqual((modes[0], modes[-1]), ("off", "auto"))
+            self.assertEqual(modes[-2], "linear depth=6")
+            self.assertTrue(all(mode.startswith("linear ") for mode in modes[1:-1]))
+            self.assertIn("tree depth=7", draft_modes("dflash2", boundary))
+
     def test_default_sampler_applies_to_controls_and_joint_requests(self):
         bench = Replay(None, [])
         bench.sampling = "default"

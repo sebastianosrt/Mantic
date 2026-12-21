@@ -23,9 +23,16 @@ PROMPTS = (
     "Write a Python function that computes the length of the longest increasing subsequence, explaining its complexity.",
     "Complete the sentence in Italian. Il cielo di Roma al tramonto",
 )
-SHAPES = ("off", "linear depth=1", "linear depth=2", "linear depth=3", "linear depth=5",
-          "tree depth=3", "tree depth=5", "tree depth=7", "auto")
 VOCAB = 262144
+
+
+def draft_modes(drafter, boundary):
+    """Only request paths that the selected proposal kernel implements."""
+    linear = ("linear depth=2",) if boundary else tuple(f"linear depth={d}" for d in (1, 2, 3, 5))
+    if drafter == "dmtp5":
+        return ("off", *linear, "linear depth=6", "auto")
+    tree = ("tree depth=7",) if boundary else tuple(f"tree depth={d}" for d in (3, 5, 7))
+    return ("off", *linear, *tree, "auto")
 
 
 def score(ref, actual):
@@ -55,7 +62,7 @@ def reference(exe, model, directory, index, ids):
     return np.fromfile(path / "last_logits.bin", "<f4")
 
 
-def requests(folder, contexts, limit, boundary=None, template=None):
+def requests(folder, contexts, limit, boundary=None, template=None, *, drafter):
     tok = Tekken(folder / "tekken.json")
     tpl = NemoTemplate(Path(template) if template else folder / "chat_template.jinja")
     ids = [tok.encode(tpl.render([dict(role="user", content=p)], enable_thinking=False), True)
@@ -71,7 +78,7 @@ def requests(folder, contexts, limit, boundary=None, template=None):
         # Cross either the dense/sparse attention switch or a virtual memory
         # and draft window boundary during verification, including rejected rows.
         ids = [repeated(boundary - 4)]
-    shapes = ("off", "linear depth=2", "tree depth=7", "auto") if boundary else SHAPES
+    shapes = draft_modes(drafter, boundary)
     for sampled in (False, True):
         for i, seq in enumerate(ids):
             for mode in shapes:
@@ -80,7 +87,9 @@ def requests(folder, contexts, limit, boundary=None, template=None):
 
 
 def run(cfg, args, folder):
-    cases = list(requests(Path(cfg["model_dir"]), args.contexts, args.tokens, args.boundary, cfg["nemo_template"]))
+    drafter = cfg["nemo_drafter"]
+    cases = list(requests(Path(cfg["model_dir"]), args.contexts, args.tokens, args.boundary, cfg["nemo_template"],
+                          drafter=drafter))
     refs = []
     if args.reference:
         source = Path(cfg["model_dir"])
@@ -116,12 +125,13 @@ def run(cfg, args, folder):
         key = (i, sampled)
         if mode == "off":
             baseline[key] = (tokens, values)
-        item = dict(case=i, mode=mode, sampled=sampled, tokens=len(tokens), reused=int(row[8]),
+        item = dict(case=i, mode=mode, drafter=drafter, sampled=sampled, tokens=len(tokens), reused=int(row[8]),
                     prompt_tokens=len(ids), finish=row[5], expert_hits=int(row[9]), expert_routes=int(row[10]),
                     prompt_ms=float(row[3]), decode_ms=float(row[4]), draft_ms=float(row[12]),
                     verify_ms=float(row[13]), accepted=int(row[6]), offered=int(row[7]), rounds=int(row[11]),
                     tps=max(0, len(tokens)-1) * 1000 / float(row[4]) if float(row[4]) else None)
-        if mode != "off" and len(tokens) > 1 and not item["offered"]:
+        # DMTP can decline even its first proposal below the confidence floor.
+        if drafter == "dflash2" and mode != "off" and len(tokens) > 1 and not item["offered"]:
             raise ValueError(f"The selected drafter did not draft in case {i}")
         if args.contexts and results and item["reused"] < results[-1]["prompt_tokens"]:
             raise ValueError(f"Lost the previous prefix in case {i}")
