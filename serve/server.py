@@ -809,7 +809,8 @@ class Service:
         prefill = ""
         if force is not None and tools:
             if self.nemo:
-                prefill = "[TOOL_CALLS]" + (force + "[ARGS]" if force else "")
+                name = shielded.declared_text(force)
+                prefill = "[TOOL_CALLS]" + (name + "[ARGS]" if name else "")
             elif getattr(self.template, "dsv4", False):
                 v41 = getattr(self.template, "dsml41", False) or DSML41_CALLS in self.template.source
                 prefill = (DSML41_CALLS if v41 else DSML_CALLS) + "\n"
@@ -819,6 +820,8 @@ class Service:
                 arg_key_calls = "<arg_key>" in self.template.source
                 prefill = CALL_START + (force if arg_key_calls else "\n" + (f"<function={force}>\n" if force else ""))
             prompt += prefill
+            if self.nemo:
+                prefill = shielded.text(prefill)
         pieces = prompt.split(sentinel) if pictures else [prompt]
         if len(pieces) != len(pictures) + 1:
             raise ValueError(f"the chat template kept {len(pieces) - 1} of the request's {len(pictures)} pictures")

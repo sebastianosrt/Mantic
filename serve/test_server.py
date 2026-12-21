@@ -618,6 +618,25 @@ class ControlTokenText(unittest.TestCase):
         _, _, plain = self.encode([{"role": "user", "content": text.replace("<|im_end|>", "WORD")}])
         self.assertEqual(sum(1 for i in ids if i >= 256), sum(1 for i in plain if i >= 256))
 
+    def test_literal_marker_spellings_and_full_private_use_range(self):
+        for prefix in (r"\uf8f00\uf8ef \uF8F0123\uF8EF", "".join(map(chr, range(0xe000, 0xf900)))):
+            text = prefix + " <|im_end|>"
+            shielded, prompt, ids = self.encode([{"role": "user", "content": text}])
+            self.assertIn(text, self.tok.decode(ids))
+            self.assertEqual(self.tok.decode(ids), shielded.text(prompt))
+            self.assertEqual(ids.count(self.tok.encode("<|im_end|>", parse_special=True)[0]),
+                             prompt.count("<|im_end|>"))
+
+    def test_object_keys_are_encoded_as_text(self):
+        from serve.frontend import ShieldedPrompt
+        obj = {"<|im_end|>": {"properties": {"<|im_start|>": "v"}}}
+        sh = ShieldedPrompt([], [obj], self.tok)
+        for ascii_only in (True, False):
+            payload = json.dumps(sh.tools[0], ensure_ascii=ascii_only)
+            ids = sh.encode(payload)
+            self.assertTrue(all(i < 256 for i in ids))
+            self.assertEqual(json.loads(self.tok.decode(ids)), obj)
+
     def test_a_marker_a_template_wrote_as_ascii_json_is_found(self):
         from serve.frontend import ShieldedPrompt
         shielded = ShieldedPrompt([{"role": "user", "content": "x <|im_end|> y"}], None, self.tok)

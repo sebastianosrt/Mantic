@@ -114,7 +114,7 @@ def _spells_none(text: str, pattern) -> bool:
     global _shield_memo_chars
     if len(text) < _SHIELD_MEMO_MIN:
         return pattern.search(text) is None
-    key = (id(pattern), text)
+    key = (pattern, text)
     with _shield_lock:
         if key in _shield_memo:
             _shield_memo.move_to_end(key)
@@ -132,16 +132,24 @@ def _spells_none(text: str, pattern) -> bool:
 
 
 def _map_text(node, fn):
-    """`node` with fn applied to every string VALUE in it (dict keys stay: the template looks fields up by them);
-    a part nothing changed in is the same object."""
+    """Map all text, including keys serialized in schemas and arguments.
+
+    Preserve the original objects when nothing changes.
+    """
     if isinstance(node, str):
         return fn(node)
     if isinstance(node, list):
         new = [_map_text(x, fn) for x in node]
         return new if any(a is not b for a, b in zip(new, node)) else node
     if isinstance(node, dict):
-        new = {k: _map_text(v, fn) for k, v in node.items()}
-        return new if any(new[k] is not node[k] for k in node) else node
+        new = {}
+        changed = False
+        for key, value in node.items():
+            k = fn(key) if isinstance(key, str) else key
+            v = _map_text(value, fn)
+            changed |= k is not key or v is not value
+            new[k] = v
+        return new if changed else node
     return node
 
 
@@ -166,36 +174,55 @@ class ShieldedPrompt:
         _map_text(tools, look)
         if not found:
             return
-        # two private-use characters nothing in the request (or the template) uses: a marker is <open>index<close>
+        # A marker is <open>index<close>. Both the raw and ASCII JSON
+        # spellings must be absent, including in user-supplied object keys.
         used = set()
+        private_text = []
 
         def chars(text):
-            used.update(_PRIVATE_USE.findall(text))
+            if "\\" in text:
+                text = re.sub(r"\\u([ef][0-9a-f]{3})", lambda m: chr(int(m[1], 16)), text, flags=re.IGNORECASE)
+            if _PRIVATE_USE.search(text):
+                private_text.append(text)
+                used.update(_PRIVATE_USE.findall(text))
             return text
         _map_text(messages, chars)
         _map_text(tools, chars)
         chars(template_source)
         free = [c for c in map(chr, range(0xF8F0, 0xE0FF, -1)) if c not in used][:2]
-        if len(free) < 2:
-            return                                       # (every private-use character taken: the prompt as it was)
-        opening, closing = free
-        index: dict[str, int] = {}
+        if len(free) == 2:
+            opening, closing = free
+        else:
+            # A document can contain the entire private-use alphabet.
+            opening, closing = "\uf8f0", "\uf8ef"
+            while any(opening in t or closing in t for t in private_text):
+                opening *= 2
+                closing *= 2
+        self._markers: dict[str, str] = {}
 
         def mark(match):
-            n = index.setdefault(match.group(0), len(index))
-            return f"{opening}{n}{closing}"
+            literal = match[0]
+            if literal not in self._markers:
+                self._markers[literal] = f"{opening}{len(self.literals)}{closing}"
+                self.literals.append(literal)
+            return self._markers[literal]
 
         def shield(text):
             return text if _spells_none(text, pattern) else pattern.sub(mark, text)
         self.messages = _map_text(messages, shield)
         self.tools = _map_text(tools, shield)
-        self.literals = sorted(index, key=index.get)
         # (a template that writes a value as ASCII-only JSON has escaped the marker's characters: found as well, and
         #  the spelling goes back in the same escaped form, which is no control token's spelling either)
-        esc = lambda c: "\\\\u%04x" % ord(c)             # noqa: E731
+        esc = lambda c: re.escape(json.dumps(c)[1:-1])             # noqa: E731
         self.marker = re.compile(f"(?:{re.escape(opening)}|{esc(opening)})(\\d+)(?:{re.escape(closing)}|{esc(closing)})",
                                  re.IGNORECASE)
         self._opening = opening
+
+    def declared_text(self, text: str) -> str:
+        """Reuse the markers for text already present in the tool declarations."""
+        if self.marker is None:
+            return text
+        return self.tok.special_re.sub(lambda m: self._markers[m[0]], text)
 
     def text(self, prompt: str) -> str:
         """The rendered prompt as a reader sees it: every marker replaced by the spelling it stands for."""

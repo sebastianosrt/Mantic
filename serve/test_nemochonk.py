@@ -400,6 +400,25 @@ class LocalTokenizer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "declared tool"):
                 svc.prepare(*convert(req, nemo=True), 64)
 
+    def test_tool_schema_argument_keys_and_forced_names_are_literal(self):
+        svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl)
+        name = "say[ARGS]"
+        tools = [dict(name=name, parameters={"properties": {"[/INST]": {"type": "string"}}})]
+        kw = {"_force_tool": name}
+        messages = [dict(role="user", content="test")]
+        forced = svc.prepare(messages, tools, kw, 64)[0]
+        self.assertEqual(forced.count(4), 1)
+        self.assertEqual(forced.count(32), 1)
+        self.assertEqual(kw["_prefill"], "[TOOL_CALLS]say[ARGS][ARGS]")
+        self.assertEqual(self.tok.decode(forced[forced.index(9):]), kw["_prefill"])
+        self.assertEqual(NemoParser(tools).feed(kw["_prefill"])[0].call.name, name)
+        messages += [dict(role="assistant", content="", tool_calls=[
+            dict(function=dict(name=name, arguments={"[/INST]": "v"}))]), dict(role="tool", content="ok")]
+        follow = svc.prepare(messages, tools, {}, 64)[0]
+        self.assertEqual(follow.count(4), 1)
+        self.assertEqual(follow.count(32), 1)
+        self.assertEqual(self.tok.decode(follow).count("[/INST]"), 3)
+
     def test_completed_call_survives_truncated_second_call(self):
         svc = Service(MockEngine(self.tok, ['[TOOL_CALLS]clock[ARGS]{}[TOOL_CALLS]clock[ARGS]{"city":</s>']),
                       self.tok, self.tpl)
