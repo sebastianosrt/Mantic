@@ -192,6 +192,95 @@ void check_grouping() {
     assert(remote.size()==1);
 }
 
+void check_expert_layout() {
+    using namespace mantic::nemo;
+    std::array<ExpertSlots,routed_layers> layers;
+    uint8_t bytes[512][routed_layers]{};
+    for (auto& pool:layers) {
+        pool.slot.fill(-1);
+        for (int id=0;id<512;++id) pool.order[id]=511-id;
+    }
+    for (int rank=0;rank<512;++rank) {
+        for (int i=0;i<routed_layers;++i) {
+            int m=rank_owner(rank,i);
+            assert(m>=0 && m<routed_layers);
+            auto& pool=layers[m];
+            assert(pool.capacity()<512);
+            pool.address.push_back(&bytes[rank][i]);
+            int id=pool.order[pool.loaded];
+            pool.slot[id]=pool.loaded++;
+        }
+        if (rank==175) {
+            for (int m=0;m<6;++m) assert(layers[m].loaded==264);
+            assert(layers[9].loaded==132 && layers[6].loaded==176);
+        }
+    }
+    for (auto& pool:layers) assert(pool.capacity()==512);
+    for (int rank=511;rank>=0;--rank) for (int i=routed_layers-1;i>=0;--i) {
+        auto& pool=layers[rank_owner(rank,i)];
+        auto address=pool.address.back();
+        assert(address==&bytes[rank][i]);
+        int id=pool.order[pool.loaded-1];
+        pool.pop();
+        assert(pool.slot[id]==-1 && pool.capacity()==pool.loaded);
+        // A pending fill can lose its destination before the next draft.
+        Demand::Swap pending{id,-1};
+        pool.address.push_back(address);
+        assert(pending.victim(pool.slot,pool.loaded,pool.capacity())==pool.loaded);
+        pool.pop();
+        assert(pending.victim(pool.slot,pool.loaded,pool.capacity())==-1);
+    }
+    for (auto& pool:layers) assert(!pool.loaded && !pool.capacity());
+}
+
+void check_upload_rotation() {
+    using namespace mantic::nemo;
+    UploadRotation rotation;
+    int solo[routed_layers]{}, joint[routed_layers]{};
+    for (int round=0;round<40;++round) {
+        bool one=round%2;
+        rotation.advance(one);
+        int active=0;
+        for (int m=0;m<routed_layers;++m) if (rotation.eligible(m)) {
+            ++active;
+            ++(one ? solo[m] : joint[m]);
+        }
+        assert(active<=UploadRotation::max_pending);
+        assert(one ? active==2 || active==3 : active==7);
+    }
+    for (int i=0;i<routed_layers;++i) assert(solo[i]==2 && joint[i]==5);
+}
+
+void check_verification_split() {
+    using namespace mantic::nemo;
+    Group jobs[160]{};
+    std::vector<Group> remote;
+    uint8_t mapped[1]{};
+    int ids[160]{}, mask[160];
+    for (int i=0;i<160;++i) {
+        jobs[i]={nullptr,1,{i},true,0};
+        mask[i]=2*i+1;
+    }
+    // Saturated 16-row dispatch. The first 48 slots keep their IDs.
+    assert(lend_verification(jobs,160,remote,mapped,ids,mask)==112);
+    assert(remote.size()==48);
+    for (int i=0;i<160;++i) {
+        auto& g=i<48 ? remote[i] : jobs[i-48];
+        assert(g.slots[0]==i && g.count==1 && g.single);
+        assert(g.w==(i<48 ? mapped : nullptr));
+        assert(mask[i]==2*i+(i>=48));
+    }
+    // A compulsory remote majority leaves all resident jobs alone.
+    assert(lend_verification(jobs,10,remote,mapped,ids,mask)==10);
+    remote.resize(1);
+    for (int i=0;i<9;++i) jobs[i].count=2;
+    jobs[3].count=1;
+    assert(lend_verification(jobs,9,remote,mapped,ids,mask)==8);
+    assert(remote.size()==2 && remote[1].slots[0]==51 && mask[51]==102);
+    for (int i=0;i<8;++i) assert(jobs[i].count==2 && jobs[i].slots[0]==48+i+(i>=3));
+    assert(lend_verification(jobs,8,remote,mapped,ids,mask)==8);
+}
+
 void check_demand() {
     using namespace mantic::nemo;
     Demand demand;
@@ -441,6 +530,9 @@ int main() {
     check_candidates();
     check_scheduler();
     check_grouping();
+    check_expert_layout();
+    check_upload_rotation();
+    check_verification_split();
     check_demand();
     check_replacements();
     check_repack();

@@ -31,9 +31,9 @@ if(MANTIC_BUILD_TESTS)
   add_test(NAME nemochonk_host_test COMMAND nemochonk_host_test)
 
   # Explicit target only. The normal host suite may run during serving.
-  add_executable(nemochonk_device_test EXCLUDE_FROM_ALL device_test.cu s8.cu dflash.cu strata/nc_kernels.cu)
+  add_executable(nemochonk_device_test EXCLUDE_FROM_ALL device_test.cu experts.cpp s8.cu dflash.cu strata/nc_kernels.cu)
   set_target_properties(nemochonk_device_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES)
   target_include_directories(nemochonk_device_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
-  target_compile_options(nemochonk_device_test PRIVATE --expt-relaxed-constexpr)
-  target_link_libraries(nemochonk_device_test PRIVATE CUDA::cudart CUDA::cublas)
+  target_compile_options(nemochonk_device_test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+  target_link_libraries(nemochonk_device_test PRIVATE CUDA::cudart CUDA::cublas OpenMP::OpenMP_CXX)
 endif()

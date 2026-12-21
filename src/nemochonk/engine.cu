@@ -52,8 +52,8 @@ struct Block {
     BF *pre{}, *gate{}, *latent_down{}, *latent_up{}, *routed_norm{};
     uint8_t* host{};
     const uint8_t* mapped{};
-    int moe=-1, loaded=0;
-    std::array<int,E> slot{}, order{};
+    int moe=-1;
+    ExpertSlots experts;
     Demand demand;
     cudaGraphExec_t graphs[2*(W+1)+max_sessions]{};
     cudaGraphExec_t merges[W+1]{};
@@ -159,22 +159,24 @@ struct Model final : Engine {
     cudaStream_t returns{};
     // Queue copies in layer order. Only the first consumer of each new
     // expert waits on its event. Alternate banks until the round fence.
-    static constexpr int pace=4, max_pending=(28+pace-1)/pace;
+    static constexpr int max_pending=UploadRotation::max_pending;
+    UploadRotation upload_rotation;
     struct Pending {
         Block* block;
         Demand::Swap change;
         uint8_t* data;
     };
     Pending pending[max_pending]{};
-    int pending_count=0, phase=0, bank=0;
-    cudaEvent_t uploaded[28]{};
-    bool awaiting[28]{};
+    int pending_count=0, bank=0;
+    cudaEvent_t uploaded[routed_layers]{};
+    bool awaiting[routed_layers]{};
     uint8_t* decode_staging=nullptr;
     cudaStream_t copies{};
     uint64_t updates=0;
     bool learn=false;
     uint64_t bulk_hits=0, bulk_routes=0, swaps=0;
     Block blocks[40];
+    Block* routed_blocks[routed_layers]{};
     BF *emb{}, *draft_head{}, *final_norm{};
     Matrix head{};
     S8 s8;
@@ -380,6 +382,8 @@ struct Model final : Engine {
             return;
         }
         b.moe=experts++;
+        require(b.moe<routed_layers,"too many routed blocks");
+        routed_blocks[b.moe]=&b;
         b.up=dense(p+"ffn_up_shexp.weight",I,H,opts.quantize);
         b.down=dense(p+"ffn_down_shexp.weight",H,I,opts.quantize);
         b.gate=matrix(p+"ffn_gate_inp.weight",E,H);
@@ -422,27 +426,37 @@ struct Model final : Engine {
             }
         }
         if (helper) b.mapped=helper->map(mem,layer_bytes);
-        b.slot.fill(-1);
+        b.experts.slot.fill(-1);
         std::array<bool,E> seeded{};
         int next=0;
         for (int id:warm_experts[b.moe]) {
-            b.order[next++]=id;
+            b.experts.order[next++]=id;
             seeded[id]=true;
         }
-        for (int id=0;id<E;++id) if (!seeded[id]) b.order[next++]=id;
+        for (int id=0;id<E;++id) if (!seeded[id]) b.experts.order[next++]=id;
     }
 
-    static constexpr size_t rank_bytes=28*expert_bytes;
+    static constexpr size_t rank_bytes=routed_layers*expert_bytes;
+    Block& rank_block(int rank,int cell) {
+        return *routed_blocks[dmtp && copies ? rank_owner(rank,cell) : cell];
+    }
+
     void refill(int limit,bool warming=false) {
         while (int(hot.size())<target_slots && limit-->0) {
             uint8_t* dest=nullptr;
             check(cudaMalloc(&dest,rank_bytes));
             // Warm at startup. During serving, fill new space from actual
             // demand through the normal, bounded asynchronous upload path.
-            if (!copies || warming) for (auto& b:blocks) if (b.host) {
-                int id=b.order[hot.size()];
-                check(cudaMemcpy(dest+b.moe*expert_bytes,b.host+id*expert_bytes,expert_bytes,cudaMemcpyHostToDevice));
-                b.slot[id]=b.loaded++;
+            for (int cell=0;cell<routed_layers;++cell) {
+                auto& b=rank_block(hot.size(),cell);
+                auto& pool=b.experts;
+                auto p=dest+cell*expert_bytes;
+                pool.address.push_back(p);
+                if (!copies || warming) {
+                    int id=pool.order[pool.loaded];
+                    check(cudaMemcpy(p,b.host+id*expert_bytes,expert_bytes,cudaMemcpyHostToDevice));
+                    pool.slot[id]=pool.loaded++;
+                }
             }
             hot.push_back(dest);
         }
@@ -496,8 +510,10 @@ struct Model final : Engine {
         size_t budget=std::min(capacity,cache_limit());
         target_slots=std::min<size_t>(E,(std::max(budget,kv_bytes)-kv_bytes)/rank_bytes);
         while (int(hot.size())>target_slots) {
-            for (auto& b:blocks) if (b.host && b.loaded==int(hot.size()))
-                b.slot[b.order[--b.loaded]]=-1;
+            // A layer can own several cells of this rank. Undo the
+            // allocation in reverse order after resize has fenced copies.
+            for (int cell=routed_layers-1;cell>=0;--cell)
+                rank_block(hot.size()-1,cell).experts.pop();
             check(cudaFree(hot.back()));
             hot.pop_back();
         }
@@ -674,7 +690,7 @@ struct Model final : Engine {
             load_block(i,experts);
             if (i%5==4) fprintf(stderr,"[nemo] loaded %d/40 blocks\n",i+1);
         }
-        require(experts==28,"unexpected block layout");
+        require(experts==routed_layers,"unexpected block layout");
         shards.reset();
         layout=arena.device<SequenceSpan>(max_sessions);
         input=arena.device<BF>(n*H);
@@ -723,7 +739,7 @@ struct Model final : Engine {
         sorted=arena.host<Group>(n*K);
         resident=arena.device<Group>(n*K);
         init_sessions(n);
-        fprintf(stderr,"[nemo] %zu/512 slots per layer, %d CPU threads, prefill=%s decode=%s\n",
+        fprintf(stderr,"[nemo] %zu/512 average slots per routed layer, %d CPU threads, prefill=%s decode=%s\n",
                 hot.size(),opts.threads,opts.prefill.c_str(),opts.decode.c_str());
     }
 
@@ -859,19 +875,21 @@ struct Model final : Engine {
     }
 
     void publish(Block& b,Demand::Swap change,int victim) {
-        auto old=std::find(b.order.begin()+b.loaded,b.order.end(),change.incoming);
-        require(old!=b.order.end(),"invalid expert permutation");
-        std::swap(*old,b.order[victim]);
-        if (change.outgoing>=0) b.slot[change.outgoing]=-1;
-        else ++b.loaded;
-        b.slot[change.incoming]=victim;
+        auto& pool=b.experts;
+        auto old=std::find(pool.order.begin()+pool.loaded,pool.order.end(),change.incoming);
+        require(old!=pool.order.end(),"invalid expert permutation");
+        std::swap(*old,pool.order[victim]);
+        if (change.outgoing>=0) pool.slot[change.outgoing]=-1;
+        else ++pool.loaded;
+        pool.slot[change.incoming]=victim;
     }
 
     // Stage under HIP work now, then transfer during the next draft.
     // Draft and expert buffers are disjoint. The previous round is
     // complete before decode starts, including any interrupted prompt.
     void stage_decode(Block& b,const Demand::Counts& demand) {
-        auto change=b.demand.decode(demand,b.slot,b.moe%pace==phase,b.loaded<int(hot.size()));
+        auto& pool=b.experts;
+        auto change=b.demand.decode(demand,pool.slot,upload_rotation.eligible(b.moe),pool.loaded<pool.capacity());
         if (change.incoming<0) return;
         require(pending_count<max_pending,"too many pending expert swaps");
         auto data=decode_staging+(bank*max_pending+pending_count)*expert_bytes;
@@ -885,9 +903,10 @@ struct Model final : Engine {
         for (int i=0;i<pending_count;++i) {
             auto job=pending[i];
             auto& b=*job.block;
-            int victim=job.change.victim(b.slot,b.loaded,hot.size());
+            auto& pool=b.experts;
+            int victim=job.change.victim(pool.slot,pool.loaded,pool.capacity());
             if (victim<0) continue;
-            check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,job.data,expert_bytes,
+            check(cudaMemcpyAsync(pool.address[victim],job.data,expert_bytes,
                                   cudaMemcpyHostToDevice,copies));
             check(cudaEventRecord(uploaded[b.moe],copies));
             awaiting[b.moe]=true;
@@ -899,6 +918,7 @@ struct Model final : Engine {
     }
 
     void finish(Block& b) {
+        auto& pool=b.experts;
         auto& t=profile[verify];
         auto stamp=opts.profile ? Clock::now() : Clock::time_point{};
         check(cudaEventSynchronize(routed));
@@ -921,7 +941,7 @@ struct Model final : Engine {
             int id=host.ids[r];
             if (unsigned(id)>=E) throw std::runtime_error("invalid expert index");
             Group*& g=last[id];
-            int slot=remote_only ? -1 : b.slot[id];
+            int slot=remote_only ? -1 : pool.slot[id];
             if (learn || verify) ++demand[id];
             if (learn) {
                 ++bulk_routes;
@@ -930,7 +950,7 @@ struct Model final : Engine {
             if (!g || g->count==group_size) {
                 if (slot>=0) {
                     g=&jobs[count++];
-                    g->w=hot[slot]+b.moe*expert_bytes;
+                    g->w=pool.address[slot];
                 } else if (policy=="cpu" || (policy=="mixed" && id%3==0)) {
                     g=&cpu.emplace_back();
                     g->w=b.host+id*expert_bytes;
@@ -962,6 +982,10 @@ struct Model final : Engine {
                 int kept=lend_groups(jobs,count,hip,b.mapped,host.ids,mask);
                 if (learn) bulk_hits-=(count-kept)*group_size;
                 count=kept;
+            } else if (verify && dmtp && rows>=2 && !remote_only) {
+                // Hits measure residency before lending. Demand follows the
+                // original router regardless of which device runs each job.
+                count=lend_verification(jobs,count,hip,b.mapped,host.ids,mask);
             }
             transferred=0;
             for (auto& g:hip) {
@@ -1007,19 +1031,20 @@ struct Model final : Engine {
             int index=ordered && !(mask[i]&1) ? offsets[route] : route;
             mask[i]|=index<<16;
         }
-        if (verify && copies && !opts.compare_placement && (hot.size()>=8 || b.loaded<int(hot.size()))) stage_decode(b,demand);
+        if (verify && copies && !opts.compare_placement && (pool.capacity()>=8 || pool.loaded<pool.capacity()))
+            stage_decode(b,demand);
         // A victim with no routes can be replaced while local experts
         // run. Otherwise wait for the last local reader on the compute
         // stream. Publish all changes before any resize or staging reuse.
         const int budget=Demand::budget(transferred,rows*K);
-        auto changes=learn ? b.demand.observe(demand,b.slot,budget,int(hot.size())-b.loaded) : Demand::Changes{};
+        auto changes=learn ? b.demand.observe(demand,pool.slot,budget,pool.capacity()-pool.loaded) : Demand::Changes{};
         int uploads=0;
         if (opts.profile) stamp=Clock::now();
         if (changes[0].incoming>=0) check(cudaEventSynchronize(reusable[promote_bank]));
         if (opts.profile) t.upload+=elapsed(stamp);
         for (auto change:changes) {
             if (change.incoming<0) break;
-            int victim=change.victim(b.slot,b.loaded+uploads,hot.size());
+            int victim=change.victim(pool.slot,pool.loaded+uploads,pool.capacity());
             require(victim>=0,"invalid prompt upload slot");
             auto data=promotion+(promote_bank*Demand::limit+uploads++)*expert_bytes;
             std::memcpy(data,b.host+change.incoming*expert_bytes,expert_bytes);
@@ -1027,7 +1052,7 @@ struct Model final : Engine {
                 check(cudaEventRecord(promoted,s));
                 check(cudaStreamWaitEvent(copies,promoted,0));
             }
-            check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,data,expert_bytes,
+            check(cudaMemcpyAsync(pool.address[victim],data,expert_bytes,
                                   cudaMemcpyHostToDevice,copies));
         }
         check(cudaMemcpyAsync(local_mask,mask,rows*K*4,cudaMemcpyHostToDevice,s));
@@ -1045,7 +1070,7 @@ struct Model final : Engine {
         }
         for (int i=0;i<uploads;++i) {
             auto change=changes[i];
-            int victim=change.victim(b.slot,b.loaded,hot.size());
+            int victim=change.victim(pool.slot,pool.loaded,pool.capacity());
             publish(b,change,victim);
             ++swaps;
         }
@@ -1488,7 +1513,7 @@ struct Model final : Engine {
             // cost more than resolving the next round's misses on HIP.
             pending_count=0;
         }
-        phase=(phase+1)%pace;
+        upload_rotation.advance(dmtp && n==1);
         double draft_ms=elapsed(before);
         auto verify_start=Clock::now();
         Proposal packed{};

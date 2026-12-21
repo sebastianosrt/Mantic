@@ -25,6 +25,51 @@ void check_mx(Arena& arena) {
     require(!errors,"MXFP4 unpack differs from scalar layout");
 }
 
+// Compare the grouped prompt dispatch with one output row per lane
+// group. Include unused routes to catch writes outside a group's slots.
+template<int width>
+void check_grouped_mx(Arena& arena) {
+    std::mt19937 rng(193);
+    std::vector<uint8_t> weights(expert_bytes);
+    for (size_t i=0;i<weights.size();++i)
+        weights[i]=i%matrix_bytes<L*I/2 ? rng()%256 : 116+rng()%10;
+    unsigned edges[clamp_bins];
+    build_clamp_edges(edges);
+    check(cudaMemcpyToSymbol(clamp_edges,edges,sizeof(edges)));
+    constexpr int routes=group_size*K;
+    Group job{arena.upload(weights.data(),weights.size()),width,{70,11,45,33,26,6,52,68},false,0};
+    auto jobs=arena.upload(&job,1);
+    std::vector<uint16_t> latent(group_size*L);
+    for (auto& x:latent) {
+        float v=float(int(rng()%2049)-1024)/512;
+        unsigned bits;
+        memcpy(&bits,&v,sizeof(bits));
+        x=bits>>16;
+    }
+    auto x=arena.upload(latent.data(),latent.size());
+    auto tile=arena.device<float>(latent.size()/2);
+    auto hidden=arena.device<float>(routes*I/2);
+    auto output=arena.device<float>(routes*L);
+    auto run=[&](bool reference) {
+        check(cudaMemset(hidden,0xff,routes*I*2));
+        check(cudaMemset(output,0xff,routes*L*4));
+        if (reference) {
+            tile_latent<<<group_size,192>>>(x,reinterpret_cast<ushort4*>(tile));
+            mx_rows<false,width,true><<<256,128>>>(jobs,tile,hidden);
+            mx_rows<true,width,true><<<48,128>>>(jobs,hidden,output);
+        } else {
+            Widths counts{};
+            counts[width]=1;
+            launch_grouped(jobs,counts.data(),x,tile,group_size,hidden,output,cudaStream_t{});
+        }
+        std::vector<uint8_t> bytes(routes*(I*2+L*4));
+        check(cudaMemcpy(bytes.data(),hidden,routes*I*2,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(bytes.data()+routes*I*2,output,routes*L*4,cudaMemcpyDeviceToHost));
+        return bytes;
+    };
+    require(run(true)==run(false),"grouped MXFP4 activation or output drift");
+}
+
 void check_prompt_index(Arena& arena) {
     constexpr int k=index::width, rows=6;
     auto scores=arena.device<float>(rows*index::max_keys);
@@ -191,6 +236,9 @@ int main(int argc, char** argv) {
     require(argc==1,"unexpected arguments");
     Arena arena;
     check_mx(arena);
+    check_grouped_mx<2>(arena);
+    check_grouped_mx<3>(arena);
+    check_grouped_mx<group_size>(arena);
     check_greedy(arena);
     check_prompt_index(arena);
     check_shortlist(arena);

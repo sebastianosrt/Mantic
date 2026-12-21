@@ -10,6 +10,52 @@ namespace mantic::nemo {
 constexpr size_t matrix_bytes = 768*4096 / 32 * 17;
 constexpr size_t expert_bytes = 2*matrix_bytes;
 constexpr int group_size = 8;
+constexpr int routed_layers=28, priority_layers=6;
+
+// Each allocation still holds 28 experts. Redirect one slot in four from
+// each of twelve late layers to the six layers with the most exposed HIP
+// work. Above half capacity, pay those slots back in reverse proportion
+// so a full 512 ranks stores exactly 512 different experts per layer.
+constexpr int rank_owner(int rank,int cell) {
+    constexpr int donors[]={9,11,13,15,17,19,20,21,22,23,24,25};
+    if (rank<256 && rank%4==3) {
+        for (int j=0;j<2*priority_layers;++j)
+            if (donors[j]==cell) return j%priority_layers;
+    }
+    if (rank>=256 && rank%2==1 && cell<priority_layers)
+        return donors[cell+priority_layers*((rank/2)%2)];
+    return cell;
+}
+
+struct ExpertSlots {
+    // The loaded prefix of order maps one-to-one to physical addresses.
+    // Reclaimed space can return empty and fill asynchronously on demand.
+    std::array<int,512> slot{}, order{};
+    std::vector<uint8_t*> address;
+    int loaded=0;
+
+    int capacity() const { return int(address.size()); }
+    void pop() {
+        if (loaded==capacity()) slot[order[--loaded]]=-1;
+        address.pop_back();
+    }
+};
+
+// The current round stages work for the next draft. Separate cursors
+// keep alternating solo and joint traffic from starving a set of layers.
+struct UploadRotation {
+    static constexpr int joint=4, solo=10, max_pending=(routed_layers+joint-1)/joint;
+    int solo_phase=0, joint_phase=0;
+    int period=joint, phase=0;
+    void advance(bool one) {
+        period=one ? solo : joint;
+        int& cursor=one ? solo_phase : joint_phase;
+        cursor=(cursor+1)%period;
+        phase=cursor;
+    }
+    bool eligible(int layer) const { return layer%period==phase; }
+};
+
 // Output indices identify (token, router rank). Never reduce across
 // experts inside a worker. Completion order must not affect rounding.
 struct Group {
@@ -52,6 +98,29 @@ inline int lend_groups(Group* local,int count,std::vector<Group>& remote,
             remote.push_back(g);
             remote.back().w=mapped+ids[g.slots[0]]*expert_bytes;
             for (int r:g.slots) mask[r]&=~1;
+            --spare;
+        } else {
+            if (i!=kept) std::memcpy(local+kept,&g,sizeof(g));
+            ++kept;
+        }
+    }
+    return kept;
+}
+
+// A resident expert may run on either device. During verification lend
+// only independent one-route jobs, up to 30% of total groups including
+// compulsory misses. Keep the original route number for the final sum.
+inline int lend_verification(Group* local,int count,std::vector<Group>& remote,
+                             const uint8_t* mapped,const int* ids,int* mask) {
+    int spare=(count+int(remote.size()))*3/10-int(remote.size());
+    if (spare<=0) return count;
+    int kept=0;
+    for (int i=0;i<count;++i) {
+        auto& g=local[i];
+        if (spare && g.count==1) {
+            int r=g.slots[0];
+            remote.push_back({mapped+ids[r]*expert_bytes,1,{r},true,0});
+            mask[r]&=~1;
             --spare;
         } else {
             if (i!=kept) std::memcpy(local+kept,&g,sizeof(g));

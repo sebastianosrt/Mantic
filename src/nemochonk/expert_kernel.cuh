@@ -61,103 +61,134 @@ __global__ void tile_latent(const T* input, ushort4* tiled) {
     tiled[t]=make_ushort4(read(0),read(8),read(16),read(24));
 }
 
-template<bool down,int batch,bool exact=false,bool checking=false>
+template<bool down,bool exact>
+__device__ inline float4 mx_input(const float* input,int slot,int block,int lane) {
+    constexpr int width=down ? 4096 : 768;
+    int offset=(down ? slot : slot/10)*width+block*32;
+    if constexpr (exact) {
+        const auto* compact=reinterpret_cast<const uint16_t*>(input)+offset;
+        auto a=reinterpret_cast<const uint2*>(compact)[lane];
+        return make_float4(__uint_as_float(a.x<<16),__uint_as_float(a.x&0xffff0000u),
+                           __uint_as_float(a.y<<16),__uint_as_float(a.y&0xffff0000u));
+    } else {
+        auto in=input+offset;
+        if constexpr (down) return reinterpret_cast<const float4*>(in)[lane];
+        else return make_float4(in[lane],in[lane+8],in[lane+16],in[lane+24]);
+    }
+}
+
+template<bool exact>
+__device__ inline float4 mx_weights(unsigned bits,int shift) {
+#ifdef __HIPCC__
+    if constexpr (exact) {
+        unsigned lo=half_bytes(bits)>>shift;
+        unsigned hi=half_bytes(bits>>4)>>shift;
+        return make_float4(from_byte(lo),from_byte(lo>>8),from_byte(hi),from_byte(hi>>8));
+    }
+#endif
+    unsigned w=bits>>shift;
+#ifndef __HIPCC__
+    if constexpr (exact) return unpack_mx(w);
+#endif
+    return make_float4(elem(w),elem(w>>8),elem(w>>4),elem(w>>12));
+}
+
+// A group of eight lanes processes one, two or four rows. The
+// multi-row specializations use smaller blocks to limit register use.
+template<int outputs>
+inline constexpr int mx_threads=outputs==1 ? 128 : 64;
+
+template<bool down,int batch,bool exact=false,bool checking=false,int outputs=1>
 __global__ void mx_rows(const Group* __restrict__ jobs, const float* __restrict__ input, float* __restrict__ output) {
+    static_assert(outputs==1 || ((outputs==2 || outputs==4) && exact && !checking && batch>1));
+    constexpr int stride=mx_threads<outputs>/8;
     constexpr int width = down ? 4096 : 768;
     constexpr int blocks = width/32;
-    int lane=threadIdx.x%8, row=blockIdx.x*16+threadIdx.x/8;
+    int lane=threadIdx.x%8, first=blockIdx.x*(stride*outputs)+threadIdx.x/8;
     const Group& job=jobs[blockIdx.y];
     const uint8_t* packed=job.w+(down ? matrix_bytes : 0);
     const uint8_t* scales=packed+768*4096/2;
-    float sum[batch]={};
-    // Match the eight FP32 partial sums of the shard reference. An
-    // isolated route scales its 32-element dot after the four FMAs.
+    float sum[outputs][batch]={};
+    // An isolated route scales its 32-element dot after the four FMAs.
     // Verification always uses that order, even when siblings share an expert.
     bool single = exact ? (checking || batch==1) : job.single;
     for (int i=0; i<blocks; i+=8) {
-        int base=row*blocks+i;
-        uint4 bytes=reinterpret_cast<const uint4*>(packed)[base+lane];
-        uint2 exponents=reinterpret_cast<const uint2*>(scales)[base/8];
-        unsigned words[4]={bytes.x,bytes.y,bytes.z,bytes.w};
+        uint4 bytes[outputs];
+        uint2 scales8[outputs];
+        #pragma unroll
+        for (int z=0;z<outputs;++z) {
+            int base=(first+z*(stride))*blocks+i;
+            bytes[z]=reinterpret_cast<const uint4*>(packed)[base+lane];
+            scales8[z]=reinterpret_cast<const uint2*>(scales)[base/8];
+        }
         #pragma unroll
         for (int u=0;u<8;++u) {
-            unsigned w=words[u/2]>>((u&1)*16);
-            unsigned e=(u<4 ? exponents.x : exponents.y)>>((u&3)*8);
-            float scale=__uint_as_float((e&255)<<23);
-            float w0,w1,w2,w3;
-#ifdef __HIPCC__
-            if constexpr (exact) {
-                unsigned lo=half_bytes(words[u/2])>>((u&1)*16);
-                unsigned hi=half_bytes(words[u/2]>>4)>>((u&1)*16);
-                w0=from_byte(lo); w1=from_byte(lo>>8); w2=from_byte(hi); w3=from_byte(hi>>8);
-            } else
-#else
-            if constexpr (exact) {
-                auto vals=unpack_mx(w);
-                w0=vals.x; w1=vals.y; w2=vals.z; w3=vals.w;
-            } else
-#endif
-            {
-                w0=elem(w); w1=elem(w>>8); w2=elem(w>>4); w3=elem(w>>12);
+            // Multiple output rows reuse the same expanded BF16 activations.
+            // Each keeps its own eight partial sums and reduction order.
+            float4 activations[batch];
+            if constexpr (outputs>1) {
+                #pragma unroll
+                for (int j=0;j<batch;++j)
+                    activations[j]=mx_input<down,true>(input,job.slots[j],i+u,lane);
             }
             #pragma unroll
-            for (int j=0; j<batch; ++j) {
-                if (!exact && j>=job.count) break;
-                int slot=job.slots[j];
-                int offset=(down ? slot : slot/10)*width+(i+u)*32;
-                // The up kernel writes four partials for the same lane
-                // together. The down kernel reads them in one transaction.
-                float4 x;
-                if constexpr (exact) {
-                    const auto* compact=reinterpret_cast<const uint16_t*>(input)+offset;
-                    auto a=reinterpret_cast<const uint2*>(compact)[lane];
-                    x=make_float4(__uint_as_float(a.x<<16),__uint_as_float(a.x&0xffff0000u),
-                                  __uint_as_float(a.y<<16),__uint_as_float(a.y&0xffff0000u));
-                } else {
-                    auto in=input+offset;
-                    if constexpr (down) x=reinterpret_cast<const float4*>(in)[lane];
-                    else x=make_float4(in[lane],in[lane+8],in[lane+16],in[lane+24]);
-                }
-                if (single) {
-                    float dot=fmaf(w1,x.y,w0*x.x);
-                    dot=fmaf(w2,x.z,dot);
-                    dot=fmaf(w3,x.w,dot);
-                    sum[j]=fmaf(dot,scale,sum[j]);
-                } else {
-                    float dot=fmaf(w0*scale,x.x,sum[j]);
-                    dot=fmaf(w1*scale,x.y,dot);
-                    dot=fmaf(w2*scale,x.z,dot);
-                    sum[j]=fmaf(w3*scale,x.w,dot);
+            for (int z=0;z<outputs;++z) {
+                uint4 v=bytes[z];
+                unsigned words[4]={v.x,v.y,v.z,v.w};
+                float4 w=mx_weights<exact>(words[u/2],(u&1)*16);
+                unsigned e=(u<4 ? scales8[z].x : scales8[z].y)>>((u&3)*8);
+                float scale=__uint_as_float((e&255)<<23);
+                #pragma unroll
+                for (int j=0;j<batch;++j) {
+                    if (!exact && j>=job.count) break;
+                    float4 x;
+                    if constexpr (outputs>1) x=activations[j];
+                    else x=mx_input<down,exact>(input,job.slots[j],i+u,lane);
+                    if (single) {
+                        float dot=fmaf(w.y,x.y,w.x*x.x);
+                        dot=fmaf(w.z,x.z,dot);
+                        dot=fmaf(w.w,x.w,dot);
+                        sum[z][j]=fmaf(dot,scale,sum[z][j]);
+                    } else {
+                        float dot=fmaf(w.x*scale,x.x,sum[z][j]);
+                        dot=fmaf(w.y*scale,x.y,dot);
+                        dot=fmaf(w.z*scale,x.z,dot);
+                        sum[z][j]=fmaf(w.w*scale,x.w,dot);
+                    }
                 }
             }
         }
     }
     #pragma unroll
-    for (int j=0; j<batch; ++j) {
-        float v=sum[j];
-        for (int step=0; step<3; ++step) {
-            int d=step==0 ? 4 : step;
+    for (int z=0;z<outputs;++z) {
+        int row=first+z*(stride);
+        #pragma unroll
+        for (int j=0; j<batch; ++j) {
+            float v=sum[z][j];
+            for (int step=0; step<3; ++step) {
+                int d=step==0 ? 4 : step;
 #ifdef __HIPCC__
-            v+=__shfl_xor(v,d,8);
+                v+=__shfl_xor(v,d,8);
 #else
-            v+=__shfl_xor_sync(0xffffffff,v,d,8);
+                v+=__shfl_xor_sync(0xffffffff,v,d,8);
 #endif
-        }
-        if (!lane && (exact || j<job.count)) {
-            if constexpr (!down) {
-                float c=ordered_clamp(v);
-                v=round_bf(c*c);
             }
-            int col=down ? row : (row & ~31)+(row%8)*4+(row%32)/8;
-            int dst=job.slots[j];
+            if (!lane && (exact || j<job.count)) {
+                if constexpr (!down) {
+                    float c=ordered_clamp(v);
+                    v=round_bf(c*c);
+                }
+                int col=down ? row : (row & ~31)+(row%8)*4+(row%32)/8;
+                int dst=job.slots[j];
 #ifdef __HIPCC__
-            if constexpr (down && exact) dst=job.output+j;
+                if constexpr (down && exact) dst=job.output+j;
 #endif
-            // The up result was rounded above. Preserve its high bits
-            // exactly while halving bulk intermediate traffic.
-            if constexpr (!down && exact)
-                reinterpret_cast<uint16_t*>(output)[dst*4096+col]=__float_as_uint(v)>>16;
-            else output[dst*(down ? 768 : 4096)+col]=v;
+                // The up result was rounded above. Preserve its high bits
+                // exactly while halving bulk intermediate traffic.
+                if constexpr (!down && exact)
+                    reinterpret_cast<uint16_t*>(output)[dst*4096+col]=__float_as_uint(v)>>16;
+                else output[dst*(down ? 768 : 4096)+col]=v;
+            }
         }
     }
 }
@@ -218,6 +249,21 @@ __global__ void vector_rows(const Group* jobs, const float* input, float* output
     }
 }
 
+template<bool down,int batch,bool checking,class Stream>
+void launch_projection(const Group* jobs,int n,const float* input,float* output,Stream stream) {
+    // At small widths the Radeon down projection is limited by weight
+    // traffic. Its longer rows benefit from pairing only at full width.
+#ifdef __HIPCC__
+    constexpr int rows=down ? (batch==group_size ? 2 : 1) : (batch>=3 ? 4 : 1);
+#else
+    constexpr int rows=batch>=3 ? 4 : batch;
+#endif
+    constexpr int outputs=checking ? 1 : rows;
+    constexpr int threads=mx_threads<outputs>;
+    constexpr int blocks=(down ? 768 : 4096)/(outputs*(threads/8));
+    mx_rows<down,batch,true,checking,outputs><<<dim3(blocks,n),threads,0,stream>>>(jobs,input,output);
+}
+
 // All verification routes use isolated arithmetic, even in a full group.
 template<bool checking=false,class T,class Stream>
 void launch_grouped(const Group* jobs, const int* counts, const T* x, float* tiled,
@@ -226,8 +272,8 @@ void launch_grouped(const Group* jobs, const int* counts, const T* x, float* til
     auto launch = [&]<int B>() {
         int n=counts[B];
         if (!n) return;
-        mx_rows<false,B,true,checking><<<dim3(256,n),128,0,stream>>>(jobs,tiled,hidden);
-        mx_rows<true,B,true,checking><<<dim3(48,n),128,0,stream>>>(jobs,hidden,y);
+        launch_projection<false,B,checking>(jobs,n,tiled,hidden,stream);
+        launch_projection<true,B,checking>(jobs,n,hidden,y,stream);
         jobs+=n;
     };
     launch.template operator()<1>();
