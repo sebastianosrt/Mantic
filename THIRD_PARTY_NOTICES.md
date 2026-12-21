@@ -78,6 +78,12 @@ The [NemoChonk template](serve/nemochonk-chat_template.jinja) comes from
 Strata's `terminal/data/nemochonk-chat_template.jinja` at the same revision
 under the same MIT license.
 
+The scalar S8_K codec and SM86 kernels in `s8_codec.hpp` and
+`s8_kernels.cuh` are adapted from Strata's `nemochonk_codecs.hpp` and
+`ncx` CUDA sources at revision `498e83443241ed51e7054ce5c89dcd90406aa10f`
+under the same MIT license. Mantic supplies the loader, scratch buffers,
+ordered launch sequence and matrix dispatch.
+
 The [TensorFold subset](src/nemochonk/tensorfold) is distributed under the
 [Apache License 2.0](src/nemochonk/tensorfold/LICENSE). Mantic extracted the
 BF16 CUDA helpers and DFlash2 kernels and adapted the forward pass in

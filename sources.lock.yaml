@@ -17,6 +17,11 @@
     "commit": "1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2",
     "used_by": "src/nemochonk/strata and serve/nemochonk-chat_template.jinja"
   },
+  "strata-s8": {
+    "url": "https://github.com/Niko1221/Strata.git",
+    "commit": "498e83443241ed51e7054ce5c89dcd90406aa10f",
+    "used_by": "src/nemochonk/strata/s8_codec.hpp and s8_kernels.cuh"
+  },
   "tensorfold-dflash2": {
     "url": "https://github.com/ashhart/TensorFold.git",
     "commit": "864dcba70cd496a07e5fbf9d033523eadcfe540b",

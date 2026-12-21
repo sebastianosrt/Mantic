@@ -147,7 +147,7 @@ def check(cfg, *, need_image=True):
         **({"engram_format": cfg["engram_format"]} if cfg.get("layout_1214") else {}),
         "model": cfg["model_name"],
         "context": cfg["max_context"],
-        **({"sessions": cfg["nemochonk_sessions"]} if cfg.get("checkpoint") == "nemochonk" else {}),
+        **({"sessions": cfg["nemochonk_sessions"], "precision": cfg.get("precision", "bf16")} if cfg.get("checkpoint") == "nemochonk" else {}),
         "context_pool": cfg.get("context_pool", cfg["max_context"]),
         "dynamic_pool": cfg.get("dynamic_pool", True),
         "dynamic_kv": cfg.get("dynamic_kv", True),

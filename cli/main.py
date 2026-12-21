@@ -9,7 +9,8 @@ def main():
     p.add_argument("--config")
     sub = p.add_subparsers(dest="command", required=True)
     for name in ("serve", "check"):
-        q = sub.add_parser(name)
+        q = sub.add_parser(name, allow_abbrev=False)
+        q.add_argument("--quantize", action="store_true", help="convert NemoChonk target projections to S8_K in RAM")
         q.add_argument("--ablate", action="store_true")
         q.add_argument("--port", type=int)
         q.add_argument("--dry-run", action="store_true")
@@ -37,7 +38,7 @@ def main():
     a = p.parse_args()
     try:
         cfg = load(a.config, ablate=getattr(a, "ablate", False), port=a.port, model=getattr(a, "model", None),
-                   engram=getattr(a, "engram", None))
+                   engram=getattr(a, "engram", None), quantize=getattr(a, "quantize", False))
         if a.command == "chat":
             from cli.chat import chat
             return chat(cfg, a.prompt)

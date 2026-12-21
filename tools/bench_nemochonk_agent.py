@@ -121,7 +121,7 @@ def measure(cfg, cases, out):
     files = {"engine": exe, "hip": exe.with_name("libmantic_nemo_hip.so")}
     identity = dict(model=cfg["model_name"], assets=pins(cfg), args=cfg["args"], env=cfg["env"],
                     reset_histories=True)
-    record = dict(mode="closed-loop", run_id=uuid.uuid4().hex, model=cfg["model_name"],
+    record = dict(mode="closed-loop", precision=cfg["precision"], run_id=uuid.uuid4().hex, model=cfg["model_name"],
                   binary_sha256={k: digest(v.read_bytes()) for k, v in files.items()},
                   config_sha256=digest(json.dumps(identity, sort_keys=True).encode()),
                   manifest_sha256=digest(json.dumps(cases, sort_keys=True).encode()),
@@ -153,14 +153,19 @@ def measure(cfg, cases, out):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--source", type=Path, default=ROOT, help="frozen checkout for the coding prompts")
     parser.add_argument("--length", type=int, required=True, choices=[4096, 60000, 131072, 245760, 250000])
+    parser.add_argument("--staged", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
-    cfg = load(args.config, model="nemochonk")
+    cfg = load(args.config, quantize=args.quantize, model="nemochonk")
+    if args.staged:
+        cfg["exe"] = str(ROOT / "build-dev/src/nemochonk/mantic-nemochonk")
+        cfg["nemochonk_staged"] = True
     validate_assets(cfg)
     if cfg.get("nemochonk_derisked") or cfg["checkpoint"] != "nemochonk":
         parser.error("Select the Preview GGUF for this benchmark")

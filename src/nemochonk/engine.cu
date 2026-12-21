@@ -4,6 +4,9 @@
 #include "shards.hpp"
 #include "runtime.cuh"
 #include "index.cuh"
+#include "s8.cuh"
+#include "topk.cuh"
+#include "priors.hpp"
 #include "expert_kernel.cuh"
 #include "strata/nc_elastic.hpp"
 #include <dlfcn.h>
@@ -32,7 +35,7 @@ struct Connection {
 };
 struct Block {
     Connection attn{}, ffn{};
-    BF *input{}, *output{}, *up{}, *down{};
+    Matrix input{},output{},up{},down{};
     BF *conv{}, *gated{}, *cstate{}, *chist{};
     float *decay{}, *bias{}, *state{}, *history{};
     BF *qi{}, *qn{}, *qb{}, *kn{}, *kb{};
@@ -81,6 +84,7 @@ struct Session {
     size_t compared=0;
     Clock::time_point start, first;
     Controller controller;
+    Suffix suffix;
     std::mt19937_64 rng;
     Request& req() { return job->request; }
     bool more() {
@@ -161,7 +165,10 @@ struct Model final : Engine {
     bool learn=false;
     uint64_t bulk_hits=0, bulk_routes=0, swaps=0;
     Block blocks[40];
-    BF *emb{}, *head{}, *final_norm{};
+    BF *emb{}, *draft_head{}, *final_norm{};
+    Matrix head{};
+    S8 s8;
+    TopK top;
     float* readout{};
     Draft draft{};
     std::unique_ptr<Helper> helper;
@@ -239,6 +246,28 @@ struct Model final : Engine {
         check(cudaMemcpy(dest,tmp.data(),size*2,cudaMemcpyHostToDevice));
         return dest;
     }
+    Matrix projection(size_t count,bool quantize) {
+        if (!quantize) return {arena.device<BF>(count)};
+        return {nullptr,arena.device<int8_t>(count),arena.device<float>(count/64)};
+    }
+    void fill(Matrix dst,size_t offset,const std::string& name,int n,int k,bool shortlist=false) {
+        if (dst.bf) {
+            matrix(name,n,k,dst.bf+offset);
+            if (shortlist) draft_head=dst.bf;
+            return;
+        }
+        // Both readers supply the canonical BF16 matrix, including any
+        // per-block FP8 scaling and row permutations in the shards.
+        std::vector<BF> tmp(size_t(n)*k);
+        read_matrix(name,tmp.data(),n,k);
+        if (shortlist) draft_head=arena.upload(tmp.data(),size_t(opts.vocab)*H);
+        encode_s8(dst,tmp.data(),tmp.size(),offset);
+    }
+    Matrix dense(const std::string& name,int n,int k,bool quantize,bool shortlist=false) {
+        auto dst=projection(size_t(n)*k,quantize);
+        fill(dst,0,name,n,k,shortlist);
+        return dst;
+    }
     void read_vector(const std::string& name,float* out,int n) {
         if (shards) return shards->vector(name,out,n);
         tensor(name,out,n*4,0);
@@ -272,15 +301,15 @@ struct Model final : Engine {
         b.attn=connection(p,"attn");
         bool gdp=has(p+"ssm_a.weight");
         int off=0;
-        b.input=arena.device<BF>(H*(gdp ? 18528 : 4740));
+        b.input=projection(H*(gdp ? 18528 : 4740),opts.quantize);
         auto add=[&](std::string name,int n) {
-            matrix(p+name+".weight",n,H,b.input+off);
+            fill(b.input,off,p+name+".weight",n,H);
             off+=n*H;
         };
         add("attn_q",gdp ? 3072 : 4096);
         add("attn_k",gdp ? 9216 : 256);
         add("attn_v",gdp ? 4608 : 256);
-        b.output=matrix(p+"attn_output.weight",H,gdp ? 1536 : 4096);
+        b.output=dense(p+"attn_output.weight",H,gdp ? 1536 : 4096,opts.quantize);
         if (gdp) {
             add("attn_gate",1536);
             add("ssm_alpha",24);
@@ -307,13 +336,13 @@ struct Model final : Engine {
         if (!has(p+"ffn_norm.weight")) return;
         b.ffn=connection(p,"ffn");
         if (has(p+"ffn_up.weight")) {
-            b.up=matrix(p+"ffn_up.weight",12288,H);
-            b.down=matrix(p+"ffn_down.weight",H,12288);
+            b.up=dense(p+"ffn_up.weight",12288,H,opts.quantize);
+            b.down=dense(p+"ffn_down.weight",H,12288,opts.quantize);
             return;
         }
         b.moe=experts++;
-        b.up=matrix(p+"ffn_up_shexp.weight",I,H);
-        b.down=matrix(p+"ffn_down_shexp.weight",H,I);
+        b.up=dense(p+"ffn_up_shexp.weight",I,H,opts.quantize);
+        b.down=dense(p+"ffn_down_shexp.weight",H,I,opts.quantize);
         b.gate=matrix(p+"ffn_gate_inp.weight",E,H);
         b.shortcut=floats(p+"hc_moe_read.weight",3);
         b.router_bias=floats(p+"exp_probs_b.bias",E);
@@ -355,7 +384,13 @@ struct Model final : Engine {
         }
         if (helper) b.mapped=helper->map(mem,layer_bytes);
         b.slot.fill(-1);
-        std::iota(b.order.begin(),b.order.end(),0);
+        std::array<bool,E> seeded{};
+        int next=0;
+        for (int id:warm_experts[b.moe]) {
+            b.order[next++]=id;
+            seeded[id]=true;
+        }
+        for (int id=0;id<E;++id) if (!seeded[id]) b.order[next++]=id;
     }
 
     static constexpr size_t rank_bytes=28*expert_bytes;
@@ -567,7 +602,7 @@ struct Model final : Engine {
             auto so=std::filesystem::canonical("/proc/self/exe").parent_path()/"libmantic_nemo_hip.so";
             lib=dlopen(so.c_str(),RTLD_LOCAL|RTLD_NOW);
             if (!lib) throw std::runtime_error(dlerror());
-            auto make=reinterpret_cast<MakeHelper>(dlsym(lib,"nemo_helper_v4"));
+            auto make=reinterpret_cast<MakeHelper>(dlsym(lib,"nemo_helper_v5"));
             require(make,"missing Radeon helper");
             helper.reset(make(n,edges.data()));
         }
@@ -578,7 +613,8 @@ struct Model final : Engine {
             read_matrix("token_embd.weight",table,V,H);
             check(cudaHostGetDevicePointer(&emb,table,0));
         } else emb=matrix("token_embd.weight",V,H);
-        head=matrix("output.weight",V,H);
+        if (opts.quantize) s8.init(arena,n);
+        head=dense("output.weight",V,H,opts.quantize,true);
         final_norm=norm("output_norm.weight",H);
         readout=floats("hc_head_read.weight",3);
         draft.load(arena,opts.drafter,s,blas,n,opts.vocab,opts.parallel);
@@ -616,6 +652,7 @@ struct Model final : Engine {
         latent=arena.device<BF>(n*L);
         sum=arena.device<float>(n*L);
         logits=arena.device<float>(V*W);
+        top.init(arena);
 
         argmax=arena.device<int>(W*nc_argmax_stride);
         max_val=arena.device<float>(W*nc_argmax_stride);
@@ -626,6 +663,7 @@ struct Model final : Engine {
         local=arena.device<float>(n*K*L);
         remote=arena.device<float>(n*K*L);
         cpu_out=arena.host<float>(n*K*L);
+        if (helper && opts.prefill=="ordered") helper->share_output(cpu_out,n*K*L*sizeof(float));
         cpu_inter.resize(n*K*I);
         inter=arena.device<float>(n*K*I);
         local_mask=arena.device<int>(n*K);
@@ -646,6 +684,16 @@ struct Model final : Engine {
             if constexpr (std::is_same_v<T,BF>)
                 nc_bf16_linear(blas,x+r*k,w,out+r*n,m,n,k,s);
             else nc_bf16_linear_f32(blas,x+r*k,w,out+r*n,m,n,k,s);
+            r+=m;
+        }
+    }
+
+    template<class T>
+    void linear(BF* x,Matrix w,T* out,int n,int k) {
+        if (w.bf) return linear(x,w.bf,out,n,k);
+        for (int r=0;r<rows;) {
+            int m=verify ? std::min(rows-r,8) : rows;
+            s8.linear(x+r*k,w,out+r*n,m,n,k,s);
             r+=m;
         }
     }
@@ -833,13 +881,7 @@ struct Model final : Engine {
             }
             g->slots[g->count++]=r;
             g->single=verify || g->count==1;
-            // Keep the reference's expert-ID order even across devices.
-            int at=r;
-            while (rows>1 && !verify && at%K && host.ids[mask[at-1]>>1]>id) {
-                mask[at]=mask[at-1];
-                --at;
-            }
-            mask[at]=(r<<1)|(slot>=0);
+            mask[r]=(r<<1)|(slot>=0);
             if (slot>=0) width=std::max(width,g->count);
             if (verify) {
                 auto& stats=batch[owners[r/K]]->stats;
@@ -860,11 +902,7 @@ struct Model final : Engine {
                 for (int j=0;j<g.count;++j) offsets[g.slots[j]]=transferred++;
             }
         }
-        for (int i=0;i<rows*K;++i) {
-            int route=mask[i]>>1;
-            int index=ordered && !(mask[i]&1) ? offsets[route] : route;
-            mask[i]|=index<<16;
-        }
+        if (!hip.empty()) helper->start(hip.data(),hip.size(),host.latent,rows,ordered,verify);
         if (count) {
             bool bulk=ordered && (verify || rows>W);
             Widths counts{};
@@ -876,7 +914,21 @@ struct Model final : Engine {
             else if (bulk) launch_grouped(resident,counts.data(),device.latent,sum,rows,inter,local,s);
             else launch_experts(resident,count,width,device.latent,inter,local,s,ordered);
         }
-        if (!hip.empty()) helper->start(hip.data(),hip.size(),host.latent,rows,ordered,verify);
+        // Sort the merge mask while both GPUs are working. Sorting the
+        // route/group list would change which operations use isolated math.
+        if (!verify && rows>1) for (int r=0;r<rows*K;++r) {
+            int entry=mask[r],at=r;
+            while (at%K && host.ids[mask[at-1]>>1]>host.ids[r]) {
+                mask[at]=mask[at-1];
+                --at;
+            }
+            mask[at]=entry;
+        }
+        for (int i=0;i<rows*K;++i) {
+            int route=mask[i]>>1;
+            int index=ordered && !(mask[i]&1) ? offsets[route] : route;
+            mask[i]|=index<<16;
+        }
         if (verify && copies && !opts.compare_placement && hot.size()>=8) stage_decode(b,demand);
         // A victim with no routes can be replaced while local experts
         // run. Otherwise wait for the last local reader on the compute
@@ -896,6 +948,7 @@ struct Model final : Engine {
             check(cudaMemcpyAsync(hot[victim]+b.moe*expert_bytes,data,expert_bytes,
                                   cudaMemcpyHostToDevice,copies));
         }
+        check(cudaMemcpyAsync(local_mask,mask,rows*K*4,cudaMemcpyHostToDevice,s));
         cpu_experts(cpu.data(),cpu.size(),host.latent,cpu_inter.data(),cpu_out,opts.threads);
         if (!hip.empty()) helper->finish(cpu_out);
         if (uploads) check(cudaStreamSynchronize(copies));
@@ -915,7 +968,6 @@ struct Model final : Engine {
                 check(cudaStreamWaitEvent(s,promoted,0));
             }
         }
-        check(cudaMemcpyAsync(local_mask,mask,rows*K*4,cudaMemcpyHostToDevice,s));
         sum_routes<<<dim3(3,rows),256,0,s>>>(local,remote,local_mask,device.weight,sum);
         nc_rmsnorm_f32_to_bf16(sum,b.routed_norm,latent,rows,L,eps,s);
         linear(latent,b.latent_up,extra,H,L);
@@ -949,7 +1001,11 @@ struct Model final : Engine {
         nc_wide_read_rmsnorm(wide,readout,final_norm,normed,rows,H,3,eps,s,true);
         tap(4);
         if (verify) linear(normed,head,logits,V,H);
-        else if (need_logits) nc_bf16_linear_f32(blas,normed+(rows-1)*H,head,logits,1,V,H,s);
+        else if (need_logits) {
+            auto last=normed+(rows-1)*H;
+            if (head.bf) nc_bf16_linear_f32(blas,last,head.bf,logits,1,V,H,s);
+            else s8.linear(last,head,logits,1,V,H,s);
+        }
         check(cudaGetLastError());
     }
 
@@ -975,14 +1031,34 @@ struct Model final : Engine {
         return c.req().mode.empty() ? opts.mode : c.req().mode;
     }
     int best[W];
-    void prepare(int count) {
-        nc_argmax_f32(logits,count,V,argmax,max_val,s);
-        check(cudaMemcpyAsync(best,argmax,count*4,cudaMemcpyDeviceToHost,s));
-        check(cudaStreamSynchronize(s));
+    bool shortlist(const Session& c) const {
+        int k=c.job->request.sampling.top_k;
+        return c.sampling && k>0 && k<=64;
+    }
+    void prepare(int count,bool greedy,bool compact) {
+        if (greedy) {
+            nc_argmax_f32(logits,count,V,argmax,max_val,s);
+            check(cudaMemcpyAsync(best,argmax,count*4,cudaMemcpyDeviceToHost,s));
+        }
+        if (compact) top.select(logits,count,s);
+        if (greedy || compact) check(cudaStreamSynchronize(s));
+    }
+    int sample_shortlist(Session& c,int row) {
+        auto list=top.host+row*64;
+        require(list->id>=0,"nonfinite target logits");
+        auto& sp=c.req().sampling;
+        float cut=sp.min_p>0 ? list->value+sp.temp*std::log(sp.min_p) : -1e30f;
+        std::vector<std::pair<float,int>> items;
+        for (int j=0;j<sp.top_k && list[j].value>=cut;++j)
+            items.emplace_back(list[j].value,list[j].id);
+        if (items.empty()) return list->id;
+        NcSamplingDist d;
+        nc_finish_dist(items,list->value,sp,d);
+        return nc_sample_dist(d,c.rng);
     }
     void draw(Session& c,int row) {
         auto& req=c.req();
-        if (opts.check_rows || c.sampling) {
+        if (opts.check_rows || (c.sampling && !shortlist(c))) {
             logit_row.resize(V);
             check(cudaMemcpyAsync(logit_row.data(),logits+row*V,V*4,cudaMemcpyDeviceToHost,s));
             check(cudaStreamSynchronize(s));
@@ -998,13 +1074,22 @@ struct Model final : Engine {
         // Exactly one target draw per visited node. Other sessions and
         // rejected branches never advance this request's random stream.
         if (!c.sampling && best[row]<0) throw std::runtime_error("nonfinite target logits");
-        if (c.thinking && req.budget>0 && c.thought>=req.budget) c.pending=35;
+        if (!req.forced.empty()) c.pending=req.forced[c.stats.generated];
+        else if (c.thinking && req.budget>0 && c.thought>=req.budget) c.pending=35;
         else if (!c.sampling) c.pending=best[row];
-        else c.pending=nc_sample_logits(logit_row.data(),V,req.sampling,c.rng);
+        else if (shortlist(c)) {
+            if (opts.check_rows) {
+                auto rng=c.rng;
+                int ref=nc_sample_logits(logit_row.data(),V,req.sampling,rng);
+                c.pending=sample_shortlist(c,row);
+                require(c.pending==ref && c.rng==rng,"GPU shortlist changed sampling");
+            } else c.pending=sample_shortlist(c,row);
+        } else c.pending=nc_sample_logits(logit_row.data(),V,req.sampling,c.rng);
         if (c.pending==2) { c.stats.finish="stop"; return; }
         if (c.pending==34) c.thinking=true;
         if (c.thinking) ++c.thought;
         if (c.pending==35) c.thinking=false;
+        if (mode(c)=="auto") c.suffix.append(c.pending);
         c.job->send("T "+std::to_string(c.pending));
         ++c.stats.generated;
     }
@@ -1082,6 +1167,7 @@ struct Model final : Engine {
         c.start=Clock::now();
         c.stats={};
         c.controller={};
+        if (mode(c)=="auto") c.suffix.reset(ids);
         c.decoding=false;
         c.layer=c.chunk=c.thought=c.compared=0;
         c.sampling=req.sampling.temp>0;
@@ -1129,7 +1215,7 @@ struct Model final : Engine {
             out.write(reinterpret_cast<char*>(logit_row.data()),V*4);
             require(bool(out),"logits write failed");
         }
-        if (!c.sampling) prepare(1);
+        prepare(1,!c.sampling,shortlist(c));
         draw(c,0);
         c.stats.pp=elapsed(c.start);
         c.first=Clock::now();
@@ -1228,6 +1314,7 @@ struct Model final : Engine {
         auto before=Clock::now();
         DraftInput inputs[max_sessions]{};
         Proposal plans[max_sessions]{};
+        bool copied[max_sessions]{};
         Controller* models[max_sessions]{};
         int limits[max_sessions]{}, budget=opts.width, total_positions=0;
         for (int j=0;j<n;++j) {
@@ -1246,17 +1333,29 @@ struct Model final : Engine {
         }
         auto count=depths(models,limits,n,budget);
         int drafts=0, map[max_sessions]{};
-        bool greedy=false;
+        bool greedy=false,compact=false;
         for (int j=0;j<n;++j) {
             auto& c=*batch[j];
             greedy|=!c.sampling;
+            compact|=shortlist(c);
             bool automatic=mode(c)=="auto";
             int depth=n>1 ? count[j] : std::min(limits[j],automatic ? c.controller.choose().depth : limits[j]);
-            if (mode(c)=="off") {
-                plans[j].size=1;
-                plans[j].ids[0]=c.pending;
-                plans[j].parent[0]=-1;
-                plans[j].paths[0].size=1;
+            std::span<const int> suffix;
+            if (automatic) {
+                if (c.controller.suffix_cooldown) --c.controller.suffix_cooldown;
+                else suffix=c.suffix.match(n==1 ? limits[j] : depth);
+            }
+            copied[j]=!suffix.empty();
+            if (copied[j] || mode(c)=="off" || (automatic && n==1 && c.controller.plain())) {
+                auto& plan=plans[j];
+                plan.size=1+suffix.size();
+                for (int t=0;t<plan.size;++t) {
+                    plan.ids[t]=t ? suffix[t-1] : c.pending;
+                    plan.parent[t]=t-1;
+                    if (t) plan.paths[t]=plan.paths[t-1];
+                    plan.paths[t].rows[t]=t;
+                    plan.paths[t].size=t+1;
+                }
             } else {
                 map[drafts]=j;
                 inputs[drafts++]={c.id,c.pending,c.pos,depth,automatic ? depth>2 : mode(c)=="tree"};
@@ -1265,10 +1364,14 @@ struct Model final : Engine {
         if (drafts) {
             Proposal proposed[max_sessions]{};
             upload_decode();
-            draft.propose(inputs,drafts,emb,head,proposed);
+            draft.propose(inputs,drafts,emb,draft_head,proposed);
             finish_decode();
             for (int j=0;j<drafts;++j) plans[map[j]]=proposed[j];
-        } else pending_count=0;
+        } else {
+            // No draft to overlap with. A synchronous upload here would
+            // cost more than resolving the next round's misses on HIP.
+            pending_count=0;
+        }
         phase=(phase+1)%pace;
         double draft_ms=elapsed(before);
         auto verify_start=Clock::now();
@@ -1298,7 +1401,7 @@ struct Model final : Engine {
         embed(packed.ids);
         for (int i=0;i<40;++i) block(i);
         output();
-        if (greedy) prepare(rows);
+        prepare(rows,greedy,compact);
         Draft::Commit commits[max_sessions];
         for (int j=0;j<n;++j) {
             auto& c=*batch[j];
@@ -1312,7 +1415,9 @@ struct Model final : Engine {
                 row=child;
             }
             commits[j]=commit(c,p,spans[j].first,row);
-            if (c.more() && p.size>1) {
+            if (copied[j]) {
+                if (!row) c.controller.suffix_cooldown=4;
+            } else if (c.more() && p.size>1) {
                 bool had_child=std::find(p.parent+row+1,p.parent+p.size,row)!=p.parent+p.size;
                 c.controller.observe(p.paths[row].size-1,had_child);
             }
@@ -1327,8 +1432,10 @@ struct Model final : Engine {
             c.stats.verify+=verify_ms;
             c.stats.joint+=n>1;
             c.stats.peak=std::max(n,c.stats.peak);
-            if (n==1 && c.more() && mode(c)=="auto") {
+            if (n==1 && c.more() && mode(c)=="auto" && !copied[j]) {
                 auto& choice=c.controller;
+                if (!drafts) choice.plain_ms+=.25*(total-choice.plain_ms);
+                else choice.draft_cost+=.25*(total/commits[j].rows-choice.draft_cost);
                 for (auto& shape:choice.choices)
                     if (shape.depth==plans[j].size-1) shape.ms+=.2*(total-shape.ms);
             }

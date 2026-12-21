@@ -1802,7 +1802,9 @@ def make_handler(svc: Service):
                 if svc.default_effort:
                     rec['reasoning_effort'] = effort_level(svc.default_effort) or svc.default_effort
                 reloading = svc.reloading()
-                self._json(200, {'status': 'reloading' if reloading else 'ok', 'max_context': svc.engine.max_context, 'model': svc.model, 'images': svc.vision is not None, 'api_key': bool(svc.api_key), 'defaults': rec, 'version': MANTIC_VERSION, 'mcp_tools': False, 'service': 'mantic', 'config': svc.label.get('config'), 'load': load_progress() if reloading else None})
+                precision = (getattr(svc.engine, "info", None) or {}).get("precision")
+                self._json(200, {**({"precision": precision} if precision else {}),
+                                 'status': 'reloading' if reloading else 'ok', 'max_context': svc.engine.max_context, 'model': svc.model, 'images': svc.vision is not None, 'api_key': bool(svc.api_key), 'defaults': rec, 'version': MANTIC_VERSION, 'mcp_tools': False, 'service': 'mantic', 'config': svc.label.get('config'), 'load': load_progress() if reloading else None})
             else:
                 if path == '/status':
                     with svc.status_lock:

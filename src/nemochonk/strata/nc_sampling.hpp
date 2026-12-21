@@ -35,22 +35,8 @@ inline int nc_argmax_logits(const float* logits, int V) {
 float nc_sample_candidates(const float* logits, int V, const NcSamplingParams& sp,
                            std::vector<std::pair<float, int>>& out);
 
-inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
-    d.ids.clear();
-    d.w.clear();
-    d.total = 0.0;
-    d.greedy = false;
-    auto set_greedy = [&]() {
-        d.ids.assign(1, nc_argmax_logits(logits, V));
-        d.w.assign(1, 1.0);
-        d.total = 1.0;
-        d.greedy = true;
-    };
-    if (sp.temp <= 0.0f) { set_greedy(); return; }
-
-    std::vector<std::pair<float, int>> cands;
-    const float max_l = nc_sample_candidates(logits, V, sp, cands);
-    if (cands.empty()) { set_greedy(); return; }
+inline void nc_finish_dist(const std::vector<std::pair<float, int>>& cands, float max_l,
+                           const NcSamplingParams& sp, NcSamplingDist& d) {
     const float inv_t = 1.0f / sp.temp;
 
     double sum = 0.0;
@@ -77,6 +63,25 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
         d.w[i] = probs[i];
         d.total += probs[i];
     }
+}
+
+inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+    d.ids.clear();
+    d.w.clear();
+    d.total = 0.0;
+    d.greedy = false;
+    auto set_greedy = [&]() {
+        d.ids.assign(1, nc_argmax_logits(logits, V));
+        d.w.assign(1, 1.0);
+        d.total = 1.0;
+        d.greedy = true;
+    };
+    if (sp.temp <= 0.0f) { set_greedy(); return; }
+
+    std::vector<std::pair<float, int>> cands;
+    const float max_l = nc_sample_candidates(logits, V, sp, cands);
+    if (cands.empty()) { set_greedy(); return; }
+    nc_finish_dist(cands,max_l,sp,d);
 }
 
 inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {

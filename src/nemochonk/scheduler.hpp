@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <span>
+#include <vector>
 #include "program/session_choice.hpp"
 
 namespace mantic::nemo {
@@ -83,6 +84,39 @@ inline bool keep_draft_chunk(unsigned remaining, unsigned ring) {
     return remaining < ring;
 }
 
+// A bounded request-local index. A candidate is read only after an exact
+// six-token match. Neither hash collisions nor a slot's previous owner can
+// supply tokens. Keep proposed control tokens out of copied text.
+struct Suffix {
+    static constexpr int length=6, buckets=8192;
+    std::array<int,buckets> ends{};
+    std::vector<int> history;
+    int bucket(int end) const {
+        unsigned key=0;
+        for (int j=end-length;j<end;++j) key=key*16777619u ^ unsigned(history[j]);
+        return key%buckets;
+    }
+    void append(int token) {
+        int n=history.size();
+        if (n>=length) ends[bucket(n)]=n;
+        history.push_back(token);
+    }
+    void reset(std::span<const int> ids) {
+        history.clear();
+        ends.fill(0);
+        for (int token:ids.last(std::min<size_t>(ids.size(),buckets))) append(token);
+    }
+    std::span<const int> match(int limit) const {
+        int n=history.size();
+        if (n<=length) return {};
+        int j=ends[bucket(n)];
+        if (!j || !std::equal(history.end()-length,history.end(),history.begin()+j-length)) return {};
+        int count=0;
+        while (count<limit && j+count<n && history[j+count]>=1000) ++count;
+        return std::span(history).subspan(j,count);
+    }
+};
+
 struct Choice {
     int depth;
     bool tree;
@@ -94,6 +128,20 @@ struct Choice {
 struct Controller {
     Choice choices[4]={{1,false,22},{2,false,24},{5,true,31},{7,true,35}};
     double accepted=2.5, trials=4;
+    int suffix_cooldown=0, plain_rounds=0;
+    double plain_ms=15, draft_cost=0;
+    // Probe a short plain stretch only after sustained expensive misses.
+    // Periodically retry DFlash so a different part of an answer recovers.
+    bool plain() {
+        if (plain_rounds) { --plain_rounds; return true; }
+        if (trials>7 && accepted/trials<.23 && draft_cost>plain_ms) {
+            plain_rounds=3;
+            trials=4;
+            accepted=2.5;
+            return true;
+        }
+        return false;
+    }
 
     double expected(int depth) const {
         double n=1, p=1;

@@ -250,7 +250,7 @@ def site_env(cfg):
     return env
 
 
-def load(path=None, *, ablate=False, port=None, model=None, engram=None):
+def load(path=None, *, ablate=False, port=None, model=None, engram=None, quantize=False):
     path = Path(path or ROOT / "mantic.yaml").resolve()
     if not path.is_file():
         hint = " (copy mantic.example.yaml to mantic.yaml first)" if path == ROOT / "mantic.yaml" else ""
@@ -304,6 +304,10 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
     cfg["model"] = model
     folder = Path(cfg["model_dir"])
     nemo = model in added and ((folder / nemochonk.GGUF).is_file() or nemochonk.is_derisked(folder))
+    if "quantize" in raw or "nemochonk_quantize" in raw:
+        raise ValueError("Use the --quantize launch flag instead of a configuration setting")
+    if quantize and not nemo:
+        raise ValueError("--quantize requires a NemoChonk model")
     cfg["layout_1214"] = flash1214.identify(folder, model) if model in added and not nemo else None
     cfg["checkpoint"] = "1214" if cfg["layout_1214"] else "1017"
     if cfg["layout_1214"]:
@@ -371,7 +375,7 @@ def load(path=None, *, ablate=False, port=None, model=None, engram=None):
     if nemo:
         if chosen != OWN_ENGRAM:
             raise ValueError("NemoChonk has no Engram table")
-        return nemochonk.configure(cfg, ROOT, resolve)
+        return nemochonk.configure(cfg, ROOT, resolve, quantize=quantize)
     if cfg["model_name"] != "ds41":
         raise ValueError("the supported served model name is ds41")
     pack = pack_dir(cfg)

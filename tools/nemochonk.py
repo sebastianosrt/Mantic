@@ -57,7 +57,7 @@ def label(cfg):
     return DERISKED_LABEL if cfg.get("nemochonk_derisked") else LABEL
 
 
-def configure(cfg, root, resolve):
+def configure(cfg, root, resolve, *, quantize=False):
     folder = Path(cfg["model_dir"])
     draft = resolve(cfg.get("nemochonk_draft_dir", str(folder.parent / DRAFT)))
     context = min(262144, cfg["max_context"])
@@ -81,6 +81,9 @@ def configure(cfg, root, resolve):
                env=dict(CUDA_VISIBLE_DEVICES="0", HIP_VISIBLE_DEVICES="0", OMP_PROC_BIND="close",
                         OMP_PLACES="cores", OMP_WAIT_POLICY="PASSIVE"),
                allow_shutdown=False, fit_max_tokens=True)
+    cfg["precision"] = "s8_k" if quantize else "bf16"
+    if quantize:
+        cfg["args"].append("--quantize")
     cfg.setdefault("api_key", os.environ.get("MANTIC_API_KEY", ""))
     cfg["sampling"] = {**dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005, max_tokens=context),
                        **(cfg.get("sampling") or {})}

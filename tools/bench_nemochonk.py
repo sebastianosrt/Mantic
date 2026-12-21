@@ -141,7 +141,8 @@ def run(cfg, args, folder):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--binary-dir", type=Path, help="frozen engine and HIP helper under the checkout")
     parser.add_argument("--config")
     parser.add_argument("--model", default="nemochonk")
@@ -160,7 +161,7 @@ def main():
         parser.error("--check-rows requires paired requests of at most 512 tokens")
     if (args.prefill == "ordered") != (args.decode == "ordered"):
         parser.error("Use the ordered layout for both phases or neither")
-    cfg = load(args.config, model=args.model)
+    cfg = load(args.config, quantize=args.quantize, model=args.model)
     if cfg["checkpoint"] != "nemochonk" or not 1 <= args.tokens <= 4096:
         parser.error("Select NemoChonk and a token count from 1 through 4096")
     if args.contexts and cfg["max_context"] < 262144:

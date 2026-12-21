@@ -16,10 +16,11 @@ struct Options {
     int parallel=1, width=0, slice=65;
     int cache_mib=0;
     bool compare_placement=false;
+    bool quantize=false;
     bool graphs=true, benchmark=false, check_rows=false;
 };
 struct Request {
-    std::vector<int> prompt;
+    std::vector<int> prompt, forced;
     int limit=128;
     Sampling sampling{1.f,1.f,.005f,0};
     uint64_t seed=42;

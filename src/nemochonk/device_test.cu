@@ -1,8 +1,71 @@
 // Explicit GPU qualification only. Run with serving stopped under the shared lock.
 #include "runtime.cuh"
+#include "topk.cuh"
+#include "s8.cuh"
+#include <numeric>
+#include <random>
 #include <limits>
 
 namespace mantic::nemo {
+void check_shortlist(Arena& arena) {
+    std::vector<float> logits(W*V);
+    std::mt19937 rng(44);
+    for (auto& f:logits) f=int(rng()%2048)-1024;
+    for (int j=0;j<V;++j) logits[j]=j%2 ? -0.f : 0.f;
+    logits[2*V+1]=-INFINITY;
+    logits[4*V-1]=NAN;
+    TopK t;
+    t.init(arena);
+    t.select(arena.upload(logits.data(),logits.size()),W,nullptr);
+    check(cudaDeviceSynchronize());
+    for (int r=0;r<W;++r) {
+        auto list=t.host+r*64;
+        if (r==2 || r==3) {
+            require(list[0].id<0,"missed invalid score");
+            continue;
+        }
+        auto x=logits.data()+V*r;
+        std::vector<int> ids(V);
+        std::iota(ids.begin(),ids.end(),0);
+        std::partial_sort(ids.begin(),ids.begin()+64,ids.end(),[&](int a,int b) {
+            return x[a]==x[b] ? a<b : x[a]>x[b];
+        });
+        for (int j=0;j<64;++j)
+            require(list[j].id==ids[j] && list[j].value==x[ids[j]],"GPU top-k mismatch");
+    }
+}
+
+void check_s8(Arena& arena) {
+    S8 s8;
+    s8.init(arena,65);
+    for (int k:{1536,3072,4096,12288}) {
+        constexpr int n=132;
+        std::vector<BF> matrix(n*k), data(65*k);
+        std::mt19937 rng(2);
+        for (auto& value:matrix) value=float(int(rng()%31)-15)/64;
+        for (int i=0;i<k;++i) data[i]=float(int(rng()%31)-15)/64;
+        for (int i=k;i<65*k;++i) data[i]=data[i%k];
+        Matrix w{nullptr,arena.device<int8_t>(n*k),arena.device<float>(n*k/64)};
+        encode_s8(w,matrix.data(),matrix.size(),0);
+        auto x=arena.upload(data.data(),data.size());
+        auto y=arena.device<BF>(65*n);
+        BF ref[n], result[65*n];
+        for (int m:{1,2,3,4,5,6,7,8,9,65}) {
+            s8.linear(x,w,y,m,n,k,nullptr);
+            check(cudaMemcpy(result,y,m*n*sizeof(BF),cudaMemcpyDeviceToHost));
+            if (m==1) memcpy(ref,result,n*sizeof(BF));
+            if (m<=8) for (int r=0;r<m;++r)
+                require(!memcmp(ref,result+r*n,n*sizeof(BF)),"S8_K row drift");
+            for (int j=0;j<n;++j) {
+                float dot=0;
+                for (int i=0;i<k;++i) dot+=float(matrix[j*k+i])*float(data[i]);
+                for (int r=0;r<m;++r)
+                    require(std::abs(dot-float(result[r*n+j]))<.12f,"S8_K dot product mismatch");
+            }
+        }
+    }
+}
+
 void check_greedy(Arena& arena) {
     std::vector<float> logits(W*V,-3.f);
     for (int r=0;r<W;++r) {
@@ -74,5 +137,7 @@ int main(int argc, char** argv) {
     require(argc==1,"unexpected arguments");
     Arena arena;
     check_greedy(arena);
+    check_shortlist(arena);
+    check_s8(arena);
     check_selector(arena);
 }

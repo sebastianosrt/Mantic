@@ -17,6 +17,7 @@ class Radeon final : public Helper {
     std::vector<int> slots;
     std::vector<Group> grouped;
     int packed=0;
+    float* direct=nullptr;
 public:
     void init(int chunk) {
         hipDeviceProp_t prop{};
@@ -47,6 +48,15 @@ public:
         void* p;
         hip_check(hipHostGetDevicePointer(&p,base,0));
         return static_cast<const uint8_t*>(p);
+    }
+    void share_output(float* output,size_t bytes) override {
+        if (hipHostRegister(output,bytes,hipHostRegisterDefault)==hipSuccess) {
+            registered.push_back(output);
+            direct=output;
+        } else {
+            // Some drivers cannot register another runtime's pinned pages.
+            (void)hipGetLastError();
+        }
     }
     void start(const Group* jobs, int n, const void* x, int rows, bool ordered, bool verify) override {
         int width=1;
@@ -85,15 +95,15 @@ public:
             launch_grouped(groups,counts.data(),input,tiled,rows,inter,result,stream);
         else launch_experts(groups,n,width,latent,inter,result,stream,false);
         hip_check(hipGetLastError());
-        hip_check(hipMemcpyAsync(staging,result,(packed ? packed : rows*10)*768*4,hipMemcpyDeviceToHost,stream));
+        hip_check(hipMemcpyAsync(packed && direct ? direct : staging,result,(packed ? packed : rows*10)*768*4,hipMemcpyDeviceToHost,stream));
     }
     void finish(float* out) override {
         hip_check(hipStreamSynchronize(stream));
-        if (packed) memcpy(out,staging,packed*768*4);
+        if (packed && !direct) memcpy(out,staging,packed*768*4);
         for (int slot : slots) memcpy(out+slot*768,staging+slot*768,768*4);
     }
 };
-extern "C" __attribute__((visibility("default"))) Helper* nemo_helper_v4(int chunk,const unsigned* edges) {
+extern "C" __attribute__((visibility("default"))) Helper* nemo_helper_v5(int chunk,const unsigned* edges) {
     auto* helper=new Radeon;
     try {
         helper->init(chunk);

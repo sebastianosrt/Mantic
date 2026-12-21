@@ -96,6 +96,9 @@ struct Helper {
     virtual const uint8_t* map(void*, size_t) = 0;
     // Ordered routes transfer the original BF16 bits. CPU, mixed and
     // unordered HIP controls continue to pass expanded FP32 latents.
+    // Optionally DMA ordered results directly into the CUDA-pinned return
+    // buffer. Both devices are fenced before a later layer can reuse it.
+    virtual void share_output(float*,size_t) = 0;
     virtual void start(const Group*, int, const void*, int, bool, bool) = 0;
     virtual void finish(float*) = 0;
 };

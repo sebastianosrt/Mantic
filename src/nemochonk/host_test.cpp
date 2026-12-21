@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "strata/s8_codec.hpp"
 #include "scheduler.hpp"
 #include "strata/nc_sampling.hpp"
 #include <bit>
@@ -6,6 +7,45 @@
 #include <stdexcept>
 
 namespace {
+void check_codec() {
+    using namespace mantic::nemo::s8codec;
+    float x[256]{}, reconstructed[256];
+    uint8_t bytes[262];
+    encode_s8k_sb(x,bytes);
+    for (auto v:bytes) assert(v==0);
+    for (int i=0;i<256;++i) x[i]=(i*37%251-125)/128.f;
+    fwht128_inplace(x,256);
+    encode_s8k_sb(x,bytes);
+    // FNV-1a of all 262 bytes from upstream nemochonk_codecs.hpp.
+    uint64_t hash=14695981039346656037ull;
+    for (auto b:bytes) hash=(hash^b)*1099511628211ull;
+    assert(hash==0x99972e0f6f9788dbull);
+    decode_s8k_sb(bytes,reconstructed);
+    for (int i=0;i<256;++i) assert(std::abs(x[i]-reconstructed[i])<.02f);
+}
+
+void check_suffix() {
+    using namespace mantic::nemo;
+    Suffix s;
+    std::vector<int> prefix{1001,1002,1003,1004,1005,1006};
+    s.reset(prefix);
+    assert(s.match(7).empty());
+    s.append(1300);
+    s.append(1400);
+    s.append(4);
+    for (int x:prefix) s.append(x);
+    assert(s.match(7).size()==2 && s.match(7)[1]==1400);
+    assert(s.match(1).size()==1 && s.match(1)[0]==1300);
+    s.reset(prefix);
+    assert(s.match(7).empty());
+    Controller controller;
+    controller.trials=10;
+    controller.accepted=1;
+    controller.draft_cost=25;
+    for (int i=0;i<4;++i) assert(controller.plain());
+    assert(!controller.plain());
+}
+
 void check_clamp_edges() {
     using namespace mantic::nemo;
     std::vector<unsigned> edges(clamp_bins);
@@ -337,6 +377,8 @@ void check_shards();
 
 int main() {
     check_shards();
+    check_codec();
+    check_suffix();
     check_clamp_edges();
     check_prompt_cache();
     check_admission();

@@ -446,13 +446,18 @@ def watch_load(ui, log, stop):
             return
 
 
-def set_up(ui, config, row, table, port=None):
+def set_up(ui, config, row, table, port=None, quantize=False):
     """What the picked model still needs with the picked Engram, then its start (detached): -> its configuration."""
     name, engram = row["name"], table["name"]
     said = name if engram == OWN_ENGRAM else f"{name} with the {table['quant'] or engram} Engram"
     ui.model((f"{name} ({row['quant']})" if row["quant"] else name) +
              (f" · Engram {table['quant'] or engram}" if table["quant"] or engram != OWN_ENGRAM else ""))
     cfg = load(config, model=name, port=port, engram=engram)
+    if quantize:
+        if cfg.get("checkpoint") != "nemochonk":
+            ui.fail("--quantize requires NemoChonk", "Choose Preview or Derisked")
+        cfg = load(config, model=name, port=port, engram=engram, quantize=True)
+        said += " (S8_K)"
     steps = list(table["steps"])
     if "pack" in steps:
         ui.step(PACK, "Pack")
@@ -495,14 +500,14 @@ def set_up(ui, config, row, table, port=None):
     ui.step(START, "Start")
     ui.say(f"Starting Mantic with {said} ...")
     code = command(ui, [sys.executable, "-m", "cli.main", "--config", config, "serve", "--model", name,
-                        "--engram", engram, *(["--port", port] if port else []), "--detach", "--no-wait"])
+                        "--engram", engram, *(["--quantize"] if quantize else []), *(["--port", port] if port else []), "--detach", "--no-wait"])
     if code:
         ui.fail(f"Mantic did not start (exit code {code})", "the output above says why: a GPU in use, a missing file")
     ui.ok(f"Mantic runs with {said}: the model is loading")
     return cfg
 
 
-def flow(ui, config, port=None):
+def flow(ui, config, port=None, quantize=False):
     """The whole of ./mantic.sh: a running Mantic's dashboard - or pick a model, set it up, start it, its dashboard;
     after a stop on the screen, the picker again.  Returns when Quit is picked."""
     last = None
@@ -521,7 +526,7 @@ def flow(ui, config, port=None):
             except Quit:
                 return 0
             last = row["name"]
-            cfg = set_up(ui, config, row, table, port)
+            cfg = set_up(ui, config, row, table, port, quantize)
         ui.serve(["podman", "logs", "--follow", "--tail", "400", SERVICE], service_info(cfg))
         if not ui.stop_asked.is_set():   # it ended, and not from this screen
             if ui.ask("Mantic stopped. The Log tab (Tab) has its last output.", ["Pick a model", "Quit"],
@@ -1156,9 +1161,10 @@ def run(body, log_path: Path | None = None) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="mantic.sh", description="Pick or download a model, set it up, start it and watch it.")
+    ap = argparse.ArgumentParser(prog="mantic.sh", allow_abbrev=False, description="Pick or download a model, set it up, start it and watch it.")
     ap.add_argument("--config", help="another configuration than mantic.yaml")
     ap.add_argument("--port", type=int, help="serve on another port than the configuration's")
+    ap.add_argument("--quantize", action="store_true", help="launch NemoChonk with S8_K target projections")
     a = ap.parse_args(argv)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("mantic.sh draws a screen and needs a terminal; without one: ./mantic serve --model <name>",
@@ -1171,7 +1177,7 @@ def main(argv=None) -> int:
         print(f"mantic: {e}", file=sys.stderr)
         return 1
     (root() / "logs").mkdir(exist_ok=True)
-    return run(lambda ui: flow(ui, config, a.port), root() / "logs/setup.log")
+    return run(lambda ui: flow(ui, config, a.port, a.quantize), root() / "logs/setup.log")
 
 
 if __name__ == "__main__":

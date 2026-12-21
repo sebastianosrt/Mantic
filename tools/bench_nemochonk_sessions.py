@@ -469,7 +469,8 @@ class Bench:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--quantize", action="store_true", help="run with S8_K target projections")
     parser.add_argument("--suite", choices=["parity", "anchor", "spill", "cancel", "solo", "cached", "capacity", "mixed", "sustained", "agents", "throughput"], required=True)
     parser.add_argument("--config")
     parser.add_argument("--model", default="nemochonk")
@@ -504,7 +505,7 @@ def main():
         parser.error("--document requires --suite throughput, sustained or parity")
     if args.export_controls and args.suite not in ("parity", "anchor"):
         parser.error("--export-controls requires parity or anchor")
-    cfg = load(args.config, model=args.model)
+    cfg = load(args.config, quantize=args.quantize, model=args.model)
     if cfg["checkpoint"] != "nemochonk":
         parser.error("Select a NemoChonk model")
     validate_assets(cfg, binary=not (args.staged or args.binary_dir))

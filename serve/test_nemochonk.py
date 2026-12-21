@@ -30,6 +30,23 @@ class Configuration(unittest.TestCase):
         self.target.mkdir()
         (self.target / nemochonk.GGUF).touch()
 
+    def test_quantize_is_per_launch(self):
+        for model in ("nemochonk", nemochonk.DERISKED_ID):
+            if model == nemochonk.DERISKED_ID:
+                (self.root / nemochonk.DERISKED).mkdir()
+                (self.root / nemochonk.DERISKED / nemochonk.INDEX).touch()
+            fast = config.load(self.config, model=model, quantize=True)
+            plain = config.load(self.config, model=model)
+            self.assertEqual(fast["args"], [*plain["args"], "--quantize"])
+            self.assertEqual(fast["precision"], "s8_k")
+            self.assertEqual(plain["precision"], "bf16")
+        with self.assertRaisesRegex(ValueError, "requires a NemoChonk"):
+            config.load(self.config, model="base", quantize=True)
+        with self.config.open("a") as out:
+            out.write("\nquantize: true\n")
+        with self.assertRaisesRegex(ValueError, "launch flag"):
+            config.load(self.config, model="nemochonk")
+
     def test_isolation(self):
         self.assertEqual(config.load(self.config)["model_name"], "ds41")
         cfg = config.load(self.config, model="nemochonk")

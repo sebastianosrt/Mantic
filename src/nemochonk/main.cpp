@@ -16,6 +16,7 @@ Options parse(int argc,char** argv) {
     Options o;
     for (int i=1;i<argc;++i) {
         std::string k=argv[i];
+        if (k=="--quantize") { o.quantize=true; continue; }
         if (k=="--serve") continue;
         if (k=="--check-rows") { o.check_rows=true; continue; }
         if (k=="--compare-placement") { o.compare_placement=true; continue; }
@@ -74,7 +75,15 @@ Request request(const std::string& line,const Options& options) {
         }
         auto k=word.substr(0,sep),v=word.substr(sep+1);
         if (k=="rid") continue;
-        if (k=="control" && options.benchmark) {
+        if (k=="force" && options.benchmark) {
+            std::istringstream tokens(v);
+            while (std::getline(tokens,word,',')) {
+                int id=std::stoi(word);
+                require(id>=0 && id<262144,"invalid forced token");
+                r.forced.push_back(id);
+            }
+            require(int(r.forced.size())==r.limit,"forced token count differs from limit");
+        } else if (k=="control" && options.benchmark) {
             r.control=std::stoi(v);
             require(r.control>=0 && r.control<max_sessions,"invalid control");
         } else if (k=="fresh" && options.benchmark) {
@@ -131,7 +140,7 @@ int main(int argc,char** argv) try {
         std::cout<<line<<std::endl;
     };
     std::cout<<"INFO family=nemochonk draft=dflash2 kv=bf16 prefill="<<o.prefill<<" decode="<<o.decode
-             <<" sessions="<<o.parallel<<std::endl;
+             <<" precision="<<(o.quantize ? "s8_k" : "bf16")<<" sessions="<<o.parallel<<std::endl;
     std::cout<<"READY "<<o.context<<" stop mux="<<o.parallel<<std::endl;
     // Register the cancellation flag before reading the next command. Only
     // the scheduler thread owns model state, even while the inbox fills.
