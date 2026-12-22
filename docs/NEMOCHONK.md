@@ -652,6 +652,25 @@ A cancellation after overwriting a partial checkpoint correctly forced
 a fresh read. The separate 64 MiB cache test moved 16 MiB of KV to host
 memory and reclaimed it when the long history was replaced.
 
+For a timing comparison against `6c9b9ab`, each of three trials per
+precision primed two slots together. With one peer decoding, the test
+cancelled a 96-token extension after a partial block and retried it.
+The original worker reused zero tokens. The updated worker reused
+4,096 every time. The first score vector and all 12 answer tokens
+matched in each pair.
+
+| Median time to first token on retry | Before | After |
+| --- | ---: | ---: |
+| BF16 | 2,338 ms | 98 ms |
+| S8_K | 2,440 ms | 92 ms |
+
+With the device cache limited to 300 MiB, four histories between 8,160
+and 8,288 tokens exercised the DMTP-5 ring boundary. Host KV peaked at
+216 MiB and returned to zero after all four histories were replaced.
+The run included a cold arrival during decoding and a partial rewind
+to token 7,680. All 328 plain score vectors per precision matched
+`6c9b9ab` byte for byte.
+
 Unequal-length sessions exercised 17, 511 and 512-token chunks and
 context limits of 103, 2,057 and 4,099 tokens. The 2,057-token controls
 matched byte for byte with CUDA graphs enabled and disabled. Mixed
