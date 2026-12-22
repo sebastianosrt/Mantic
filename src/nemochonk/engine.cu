@@ -1581,8 +1581,7 @@ struct Model final : Engine {
             c.stats.peak=std::max(n,c.stats.peak);
             if (n==1 && c.more() && mode(c)=="auto" && !copied[j]) {
                 auto& choice=c.controller;
-                if (!drafts) choice.plain_ms+=.25*(total-choice.plain_ms);
-                else choice.draft_cost+=.25*(total/commits[j].rows-choice.draft_cost);
+                choice.solo_cost(drafts!=0,commits[j].rows,total);
                 for (auto& shape:choice.choices)
                     if (shape.depth==plans[j].size-1) shape.ms+=.2*(total-shape.ms);
             }

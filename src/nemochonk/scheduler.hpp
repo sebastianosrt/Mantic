@@ -128,14 +128,26 @@ struct Choice {
 struct Controller {
     Choice choices[4]={{1,false,22},{2,false,24},{5,true,31},{7,true,35}};
     double accepted=2.5, trials=4;
-    int suffix_cooldown=0, plain_rounds=0;
+    int suffix_cooldown=0, plain_rounds=0, empty_rounds=0;
     double plain_ms=15, draft_cost=0;
+    void solo_cost(bool drafted,int committed,double ms) {
+        if (!drafted) {
+            plain_ms+=.25*(ms-plain_ms);
+            return;
+        }
+        draft_cost+=.25*(ms/committed-draft_cost);
+        // A round with just the root can be a rejection or an abstention.
+        // Count both for latency without inventing offers in the hit rate.
+        empty_rounds=committed==1 ? empty_rounds+1 : 0;
+    }
     // Probe a short plain stretch only after sustained expensive misses.
-    // Periodically retry DFlash so a different part of an answer recovers.
+    // With only misses the decayed trial count approaches 1/(1-.85),
+    // below seven. Track a full run of empty rounds independently.
     bool plain() {
         if (plain_rounds) { --plain_rounds; return true; }
-        if (trials>7 && accepted/trials<.23 && draft_cost>plain_ms) {
+        if ((empty_rounds>=8 || (trials>7 && accepted/trials<.23)) && draft_cost>plain_ms) {
             plain_rounds=3;
+            empty_rounds=0;
             trials=4;
             accepted=2.5;
             return true;

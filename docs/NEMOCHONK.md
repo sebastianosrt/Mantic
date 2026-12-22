@@ -406,7 +406,11 @@ shared with at least one other decoder.
   pair selector. These bounds apply only to proposals.
 * Automatic decoding can copy a continuation of an exact four-token
   suffix of the current request, or briefly probe target-only decoding
-  after costly misses. Copied candidates go through normal verification.
+  after costly misses. Eight consecutive solo draft rounds that commit
+  only the root can trigger four target-only rounds if the measured cost
+  per token exceeds the target-only estimate. A declined proposal counts
+  toward this streak without adding a fictitious offer to acceptance stats.
+  Copied candidates go through normal verification.
   Only committed tokens enter the suffix index. A new job resets it.
 * The target checks a linear path or a best-first tree. Each row sees
   only its ancestors. After rejection, the engine restores recurrence and

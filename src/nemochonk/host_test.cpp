@@ -71,6 +71,27 @@ void check_suffix() {
     controller.draft_cost=25;
     for (int i=0;i<4;++i) assert(controller.plain());
     assert(!controller.plain());
+
+    for (bool offered:{false,true}) {
+        Controller choice;
+        for (int i=0;i<8;++i) {
+            assert(!choice.plain());
+            if (offered) choice.observe(0,true);
+            choice.solo_cost(true,1,25);
+        }
+        for (int i=0;i<4;++i) {
+            assert(choice.plain());
+            choice.solo_cost(false,1,14);
+        }
+        assert(!choice.plain());
+    }
+    Controller fast;
+    for (int i=0;i<20;++i) {
+        fast.solo_cost(true,1,10);
+        assert(!fast.plain());
+    }
+    fast.solo_cost(true,2,60);
+    assert(!fast.plain() && fast.empty_rounds==0);
 }
 
 void check_clamp_edges() {
