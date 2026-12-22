@@ -765,6 +765,13 @@ class Service:
         result = self._render_prompt(messages, tools, kwargs, max_new)
         _, _, _, size, thinking, _ = result
         room = self.engine.max_context - CTX_SLACK - size
+        if self.nemo and kwargs.get("_force_tool") is not None:
+            # Keep the stable header wherever the forced turn fits. At the
+            # window edge the shorter rendering still includes the tool prefix.
+            required = 1 if self.fit_max_tokens else max(1, max_new or 0)
+            if room < required:
+                return self._render_prompt(messages, tools, {**kwargs, "enable_thinking": False}, max_new)
+            return result
         # A fitted request may have less room than its original limit suggested.
         if thinking and self.think_budget != 0 and room <= self.short_limit and (
                 max_new is None or max_new <= 0 or self.fit_max_tokens):
@@ -777,7 +784,7 @@ class Service:
                 return self._render_prompt(messages, tools, {**kwargs, "enable_thinking": False}, max_new)
         # At a full window the stable header and empty THINK pair can
         # consume the last answer tokens. Retain the compact rendering there.
-        if (self.nemo and kwargs.get("_force_tool") is None and self.think_budget != 0 and
+        if (self.nemo and self.think_budget != 0 and
                 max_new and 0 < max_new <= self.short_limit and
                 result[3] + max_new + CTX_SLACK > self.engine.max_context):
             return self._render_prompt(messages, tools, {**kwargs, "enable_thinking": False}, max_new)

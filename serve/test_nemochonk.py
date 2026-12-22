@@ -557,6 +557,24 @@ class LocalTokenizer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no room"):
             svc.prepare(messages, None, {}, 64)
 
+    def test_forced_call_at_context_edge(self):
+        messages = [dict(role="user", content="Time?")]
+        tools = [dict(name="clock", parameters={"type": "object"})]
+        for fit in (True, False):
+            for name in ("clock", ""):
+                svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl, fit_max_tokens=fit)
+                expected = {"_force_tool": name, "enable_thinking": False}
+                compact = svc.prepare(messages, tools, expected, 3)[0]
+                stable = svc.prepare(messages, tools, {"_force_tool": name}, 3)[0]
+                self.assertGreater(len(stable), len(compact))
+                svc.engine.max_context = len(compact) + CTX_SLACK + 3
+                kw = {"_force_tool": name}
+                self.assertEqual(svc.prepare(messages, tools, kw, 64 if fit else 3), (compact, False, 3))
+                self.assertEqual(kw["_prefill"], expected["_prefill"])
+                self.assertEqual(kw["_prefill"], "[TOOL_CALLS]" + ("clock[ARGS]" if name else ""))
+                svc.engine.max_context = len(stable) + CTX_SLACK + 3
+                self.assertEqual(svc.prepare(messages, tools, kw, 3), (stable, False, 3))
+
     def test_incomplete_or_invalid_call(self):
         for anth in (True, False):
             for cutoff in (True, False):
