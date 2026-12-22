@@ -5,6 +5,9 @@
 #include "index.cuh"
 #include "s8.cuh"
 #include "strata/mtp.cuh"
+#include <dlfcn.h>
+#include <filesystem>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <limits>
@@ -69,6 +72,71 @@ void check_grouped_mx(Arena& arena) {
         return bytes;
     };
     require(run(true)==run(false),"grouped MXFP4 activation or output drift");
+}
+
+// Compare the actual HIP helper with CUDA, including packed result offsets
+// after sorting mixed widths and nonconsecutive verification routes.
+void check_hip(Arena& arena) {
+    auto so=std::filesystem::canonical("/proc/self/exe").parent_path()/"libmantic_nemo_hip.so";
+    void* lib=dlopen(so.c_str(),RTLD_LOCAL|RTLD_NOW);
+    if (!lib) throw std::runtime_error(dlerror());
+    auto make=reinterpret_cast<MakeHelper>(dlsym(lib,"nemo_helper_v5"));
+    require(make,"missing Radeon helper");
+    constexpr int chunk=129, capacity=chunk*K;
+    std::mt19937 rng(347);
+    unsigned edges[clamp_bins];
+    build_clamp_edges(edges);
+    check(cudaMemcpyToSymbol(clamp_edges,edges,sizeof(edges)));
+    std::vector<uint8_t> weights(2*expert_bytes);
+    for (size_t i=0;i<weights.size();++i)
+        weights[i]=i%matrix_bytes<L*I/2 ? rng()%256 : 116+rng()%10;
+    auto local=arena.upload(weights.data(),weights.size());
+    std::unique_ptr<Helper> helper(make(chunk,edges));
+    auto remote=helper->map(weights.data(),weights.size());
+    std::vector<BF> latent(chunk*L);
+    for (auto& x:latent) x=BF(float(int(rng()%2049)-1024)/512);
+    // CUDA receives expanded values, HIP receives their original BF16 bits.
+    std::vector<float> expanded(latent.begin(),latent.end());
+    auto x=arena.upload(expanded.data(),expanded.size());
+    auto tile=arena.device<float>(chunk*L/2);
+    auto hidden=arena.device<float>(capacity*I/2);
+    auto output=arena.device<float>(capacity*L);
+    auto packed=arena.host<float>(capacity*L);
+    std::vector<float> expected(capacity*L);
+    for (bool direct:{false,true}) {
+        if (direct) helper->share_output(packed,capacity*L*sizeof(float));
+        for (int rows:{16,chunk}) {
+            std::vector<int> routes(rows*K);
+            std::iota(routes.begin(),routes.end(),0);
+            std::shuffle(routes.begin(),routes.end(),rng);
+            std::vector<Group> groups;
+            for (int r=0;r<rows*K;) {
+                Group g{};
+                g.w=remote+(groups.size()%2)*expert_bytes;
+                g.output=r;
+                g.count=std::min<int>(1+groups.size()%group_size,rows*K-r);
+                std::copy_n(routes.data()+r,g.count,g.slots);
+                groups.push_back(g);
+                r+=g.count;
+            }
+            bool verify=rows==16;
+            std::fill_n(packed,rows*K*L,NAN);
+            helper->start(groups.data(),groups.size(),latent.data(),rows,true,verify);
+            helper->finish(packed);
+            for (size_t i=0;i<groups.size();++i) groups[i].w=local+(i%2)*expert_bytes;
+            std::vector<Group> sorted(groups.size());
+            auto counts=group_by_width(groups.data(),groups.size(),sorted.data());
+            auto jobs=arena.upload(sorted.data(),sorted.size());
+            if (verify) launch_grouped<true>(jobs,counts.data(),x,tile,rows,hidden,output,cudaStream_t{});
+            else launch_grouped(jobs,counts.data(),x,tile,rows,hidden,output,cudaStream_t{});
+            check(cudaMemcpy(expected.data(),output,rows*K*L*sizeof(float),cudaMemcpyDeviceToHost));
+            for (int r=0;r<rows*K;++r)
+                require(!memcmp(packed+r*L,expected.data()+routes[r]*L,L*sizeof(float)),
+                        "HIP and CUDA expert outputs differ at packed route "+std::to_string(r));
+        }
+    }
+    helper.reset();
+    dlclose(lib);
 }
 
 void check_prompt_index(Arena& arena) {
@@ -285,12 +353,14 @@ int main(int argc, char** argv) {
     }
     require(caught,"missing cuBLAS failure");
     if (argc==2 && std::string(argv[1])=="--host-only") return 0;
-    require(argc==1,"unexpected arguments");
+    bool hip=argc==2 && std::string(argv[1])=="--compare-hip";
+    require(argc==1 || hip,"unexpected arguments");
     Arena arena;
     check_mx(arena);
     check_grouped_mx<2>(arena);
     check_grouped_mx<3>(arena);
     check_grouped_mx<group_size>(arena);
+    if (hip) check_hip(arena);
     check_greedy(arena);
     check_prompt_index(arena);
     check_shortlist(arena);

@@ -1297,8 +1297,11 @@ these 128-token output limits.
 
 For the explicit GPU regression test, build `nemochonk_device_test` in
 the same pinned CMake environment as `mantic-nemochonk`. It checks greedy
-reductions and a poisoned draft row in one of four sessions in both linear
-and tree mode. With serving stopped, use the normal GPU lock and container.
+reductions, draft selection, invalid DMTP scores, S8_K projections and
+grouped MXFP4 operations. Add `--compare-hip` to compare CUDA and Radeon
+expert results byte for byte for all eight group widths, shuffled routes,
+prompt and verification kernels, and both staged and shared result buffers.
+With serving stopped, use the normal GPU lock and container.
 
 ```bash
 .venv/bin/python - <<'PYTHON'
@@ -1308,7 +1311,7 @@ from tools import launch
 from tools.setup_model import gpu
 with gpu():
     test = ROOT / "build-dev/src/nemochonk/nemochonk_device_test"
-    subprocess.run(launch.tool_command(load(model="nemochonk"), "mantic-nemo-test", [test]), check=True)
+    subprocess.run(launch.tool_command(load(model="nemochonk"), "mantic-nemo-test", [test, "--compare-hip"]), check=True)
 PYTHON
 ```
 
