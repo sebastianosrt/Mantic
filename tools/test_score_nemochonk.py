@@ -21,6 +21,9 @@ class TeacherForcing(unittest.TestCase):
         row = np.zeros((1, VOCAB), dtype=np.float32)
         with self.assertRaises(ValueError):
             list(scores(row, row, []))
+        for token in (-1, VOCAB):
+            with self.assertRaises(ValueError):
+                list(scores(row, row, [token]))
         row[0, -1] = np.nan
         with self.assertRaises(ValueError):
             list(scores(row, row, [2]))

@@ -10,6 +10,7 @@ import tempfile
 import numpy as np
 
 from mantic_config import ROOT, load, validate_assets
+from serve.frontend import ShieldedPrompt
 from serve.nemochonk import Tekken, NemoTemplate
 from tools import launch
 from tools.bench_ds41_sessions import Engine
@@ -34,8 +35,11 @@ def fixtures(cfg):
     for i in range(100):
         for topic, question in QUESTIONS.items():
             text = question + (source[:4096 * (1 + i % 4)] if topic == "agent" else "")
-            prompt = tpl.render([dict(role="user", content=f"Task {i+1}. {text}")], enable_thinking=i % 2 == 0)
-            ids = tok.encode(prompt, True)
+            # The source excerpt contains literal Tekken markers. Render it
+            # as user text with the same boundaries as Service.prepare().
+            messages = [dict(role="user", content=f"Task {i+1}. {text}")]
+            prompt = ShieldedPrompt(messages, None, tok, tpl.source)
+            ids = prompt.encode(tpl.render(prompt.messages, enable_thinking=i % 2 == 0))
             for cached in (False, True):
                 yield topic, ids, cached
 
@@ -49,6 +53,8 @@ def scores(reference, trial, tokens):
 
     if reference.shape != trial.shape or reference.shape != (len(tokens), VOCAB):
         raise ValueError("Mismatched target rows")
+    if any(not 0 <= t < VOCAB for t in tokens):
+        raise ValueError("Invalid history token")
     for start in range(0, len(tokens), 8):
         a, b = logp(reference[start:start+8]), logp(trial[start:start+8])
         delta = a - b

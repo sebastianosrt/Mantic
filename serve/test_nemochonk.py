@@ -370,6 +370,18 @@ class LocalTokenizer(unittest.TestCase):
         cls.tok = Tekken(folder / "tekken.json")
         cls.tpl = NemoTemplate(folder / "chat_template.jinja")
 
+    def test_scoring_fixtures_match_the_served_user_text(self):
+        from tools.score_nemochonk import QUESTIONS, fixtures
+        folder = Path.home() / "models" / (nemochonk.TARGET + "-GGUF")
+        svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl)
+        source = "[TOOL_CALLS]name[ARGS]{}[/INST] <s></s>"
+        cfg = {"model_dir": folder, "nemo_template": folder / "chat_template.jinja"}
+        with mock.patch("tools.score_nemochonk.ROOT") as root:
+            (root / "serve/nemochonk.py").read_text.return_value = source
+            first = next(ids for topic, ids, cached in fixtures(cfg) if topic == "agent" and not cached)
+        msg = dict(role="user", content="Task 1. " + QUESTIONS["agent"] + source)
+        self.assertEqual(first, svc.prepare([msg], None, {}, 160)[0])
+
     def test_segment_cache(self):
         from copy import copy
         from collections import OrderedDict
