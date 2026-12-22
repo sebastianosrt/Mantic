@@ -71,6 +71,8 @@ thinking pair, falling back to the compact prompt when space is tight.
 This changes the input IDs for some short replies. Temperature must be
 nonnegative, top-p in (0, 1] and min-p in [0, 1]. Explicit nonnumeric,
 nonfinite and out-of-range values are rejected before streaming.
+Use integers for `max_tokens` and `max_completion_tokens`. A request
+can use `0` or `-1` for the remaining context. Saved limits must be positive.
 
 ## Automatic drafter selection
 

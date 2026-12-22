@@ -874,14 +874,26 @@ class Service:
             raise ValueError(f"a request may carry {MAX_IMAGES} images, this one has {len(sources)}")
         return [picture_bytes(source) for source in sources]
 
+    def output_limit(self, req: dict, *, openai=True) -> int:
+        # Zero and -1 reserve the remaining window. Truncating a fraction
+        # to zero would silently request a full-context generation.
+        if self.nemo:
+            keys = ("max_completion_tokens", "max_tokens") if openai else ("max_tokens",)
+            for key in keys:
+                value = req.get(key)
+                if value is not None and (type(value) is not int or value < -1):
+                    raise ValueError(f"{key} must be an integer >= -1")
+        return int((openai and req.get("max_completion_tokens")) or req.get("max_tokens") or 0)
+
     def count_tokens(self, req: dict) -> dict:
         """How many tokens this chat request's prompt takes - the same template, thinking level, tools and tokenizer
         as prepare(), with nothing run: a picture counts the rows of its block, which its size decides
         (serve/vision.py block_rows), so the count is exact without the encoder.  (Abyss's web app asked for it at
         POST /api/tokens; Mantic routes no such endpoint.)"""
+        req = self.with_shared(req, "openai")
         messages, tools, kw = openai_to_messages(req, dsv4=getattr(self.template, "dsv4", False),
                                                 nemo=self.nemo)
-        limit = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
+        limit = self.output_limit(req)
         _, pictures, _, size, _, _ = self._prompt(messages, tools, kw, limit)
         return {"tokens": size, "images": len(pictures), "approximate": False, "max_context": self.engine.max_context}
 
@@ -1963,7 +1975,7 @@ def make_handler(svc: Service):
             req["_api"] = "openai"   # the Monitor's request table
             messages, tools, kw = openai_to_messages(req, dsv4=getattr(svc.template, "dsv4", False),
                                                     nemo=svc.nemo)
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+            max_new = svc.output_limit(req)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
             req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -2002,7 +2014,7 @@ def make_handler(svc: Service):
             req["_api"] = "anthropic"
             messages, tools, kw = anthropic_to_messages(req, dsv4=getattr(svc.template, "dsv4", False),
                                                        nemo=svc.nemo)
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
+            max_new = svc.output_limit(req, openai=False)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new)
             req.update(_received_at=self._received_at, _images=kw["_images"], _prefill=kw["_prefill"])
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
@@ -2194,6 +2206,9 @@ def clean_shared_defaults(d, *, nemo=False) -> dict:
             value = effort_level(value)
         elif nemo and key in NEMO_SAMPLING:
             value = nemo_sampler_value(key, value)
+        elif nemo and key == "max_tokens":
+            if type(value) is not int or value <= 0:
+                raise ValueError("max_tokens must be a positive integer")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")

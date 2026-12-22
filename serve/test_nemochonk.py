@@ -537,6 +537,10 @@ class LocalTokenizer(unittest.TestCase):
         self.assertEqual(svc.prepare(messages, None, dict(reasoning_effort="none"), 64), off)
         self.assertTrue(svc.prepare(*openai_to_messages(svc.with_shared(dict(messages=messages), "openai"),
                                                        nemo=True), 64)[1])
+        svc.set_shared({"reasoning_effort": "none", "max_tokens": 4})
+        self.assertEqual(svc.count_tokens({"messages": messages})["tokens"], len(off[0]))
+        for value in (None, 0, -1):
+            self.assertEqual(svc.output_limit({"max_tokens": value}), value or 0)
 
     def test_context_fit_when_only_compact_header_fits(self):
         svc = Service(MockEngine(self.tok, ["hi"]), self.tok, self.tpl, fit_max_tokens=True)
@@ -623,8 +627,8 @@ class LocalTokenizer(unittest.TestCase):
         self.addCleanup(http.shutdown)
 
         def post(path, **kwargs):
-            body = dict(model="nemochonk", messages=[dict(role="user", content="time")],
-                        max_tokens=50, **kwargs)
+            body = {"model": "nemochonk", "messages": [dict(role="user", content="time")],
+                    "max_tokens": 50, **kwargs}
             req = urllib.request.Request(f"http://127.0.0.1:{http.server_address[1]}/v1/{path}",
                                          json.dumps(body).encode(), {"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=10) as response:
@@ -633,11 +637,20 @@ class LocalTokenizer(unittest.TestCase):
                             if line.startswith(b"data:") and b"[DONE]" not in line]
                 return json.load(response)
 
-        for key, bad in (("temperature", "0"), ("temperature", -1), ("top_p", True), ("top_p", 0), ("min_p", 2)):
+        for key, bad in (("temperature", "0"), ("temperature", -1), ("top_p", True), ("top_p", 0), ("min_p", 2),
+                         ("max_tokens", .5), ("max_tokens", False), ("max_tokens", -2),
+                         ("max_tokens", "5"), ("max_tokens", float("inf"))):
             for path in ("chat/completions", "messages"):
                 with self.assertRaises(urllib.error.HTTPError) as err:
                     post(path, stream=True, **{key: bad})
                 self.assertEqual(err.exception.code, 400)
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            post("chat/completions", stream=True, max_completion_tokens=0.1)
+        self.assertEqual(err.exception.code, 400)
+        with self.assertRaises(ValueError):
+            svc.count_tokens(dict(messages=[dict(role="user", content="time")], max_tokens=0.1))
+        with self.assertRaises(ValueError):
+            svc.set_shared(dict(max_tokens=float("inf")))
         choice = post("chat/completions")["choices"][0]
         self.assertEqual(choice["message"]["content"], "54")
         self.assertEqual(choice["message"]["reasoning_content"], "check")
