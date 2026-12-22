@@ -21,6 +21,9 @@ use the original Preview GGUF. The [post-release expert scheduling and
 MXFP4 checks](NEMOCHONK.md#preview-expert-scheduling-and-mxfp4-measurements)
 cover Preview with DMTP-5, including cache resizing and full score
 comparisons against v0.3.0 in both precisions.
+The [22 December correctness checks](NEMOCHONK.md#preview-correctness-checks-on-22-december-2026)
+cover cancelled extensions, concurrent score comparisons, nonstandard
+chunk sizes and CUDA and HIP agreement on mixed expert groups.
 The [prompt and decode measurements](NEMOCHONK.md#preview-prompt-and-decode-measurements)
 cover 4K–32K traffic with DMTP-5, the DFlash2 comparison at 4K and
 default sampling during sustained arrivals.

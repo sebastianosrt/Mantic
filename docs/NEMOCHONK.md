@@ -464,6 +464,7 @@ from timing.
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite parity --compare-placement
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite parity --cache-mib 96 --lengths 4092
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite anchor
+.venv/bin/python -m tools.bench_nemochonk_sessions --suite cancel --compare-placement
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite spill
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite mixed
 .venv/bin/python -m tools.bench_nemochonk_sessions --suite cached --arrivals
@@ -630,6 +631,44 @@ order, including any terminal draw. A baseline predating the export
 option needs the export instrumentation alone. Speculative draws are
 checked against the corresponding plain rows in each process.
 Keep these checks separate from the timing runs.
+
+## Preview correctness checks on 22 December 2026
+
+The post-release checks used the original Preview GGUF with DMTP-5 on the
+RTX 3090 and Radeon 8060S. Each target precision has its own reference.
+The comparison includes all 262,144 FP32 scores for every visited draw,
+including EOS. The checks exercise both greedy and seeded sampling.
+
+| Comparison | BF16 reference draws | S8_K reference draws | Result |
+| --- | ---: | ---: | --- |
+| Ordered placement against v0.3.0 | 576 | 541 | Byte-identical |
+| Radeon controls against v0.3.0 | 576 | 541 | Byte-identical |
+| 940 MiB cache, including a repeated short prompt | 768 | 733 | Byte-identical |
+| Restored boundaries against the preceding post-release build | 304 | 304 | Byte-identical |
+
+With three other sessions decoding, a retry after cancellation reused
+all 4,096 tokens of an intact checkpoint and matched a cold replay.
+A cancellation after overwriting a partial checkpoint correctly forced
+a fresh read. The separate 64 MiB cache test moved 16 MiB of KV to host
+memory and reclaimed it when the long history was replaced.
+
+Unequal-length sessions exercised 17, 511 and 512-token chunks and
+context limits of 103, 2,057 and 4,099 tokens. The 2,057-token controls
+matched byte for byte with CUDA graphs enabled and disabled. Mixed
+MXFP4 groups of one through eight routes matched on both GPUs.
+Compute Sanitizer reported no memory, initialization, synchronization
+or race errors in the native device tests. The DFlash2 selector was
+tested with synthetic inputs only.
+
+For the separate quantization comparison, the agent fixtures now
+encode control spellings in source code as literal user text. The
+runner replayed the same prompts, cache states and BF16 token histories
+through S8_K. Top-1 agreed at 7,405 of 7,492 positions (98.84%). Mean
+KL(BF16 || S8_K) was 0.00154 nats. This corpus differs from earlier
+score runs that interpreted source literals as template controls.
+
+These runs did not exercise the Derisked checkpoint or four simultaneous
+full 262,144-token windows.
 
 ## Preview expert scheduling and MXFP4 measurements
 
